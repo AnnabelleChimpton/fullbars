@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.irlsupreme.engine.CameraPhase
 import app.irlsupreme.engine.EngineState
+import app.irlsupreme.engine.Facing
 import app.irlsupreme.ui.Hairline
 import app.irlsupreme.ui.theme.FbLiveType
 import app.irlsupreme.ui.theme.FbShape
@@ -62,7 +63,8 @@ internal fun detailRows(state: EngineState, cameraLink: String?): List<DetailRow
     add(DetailRow("DROPPED FRAMES", "${state.droppedFrames}", true))
     add(DetailRow("ENCODER RECOVERIES", "${state.encoderRecoveries}", true))
     add(DetailRow("RECONNECTS", "${state.reconnectAttempt}", true))
-    val onAir = when (state.activeSource) { "camera" -> "Camera link"; "phone" -> "Phone camera"; else -> "Card (no camera)" }
+    val phone = if (state.cameraFacing == Facing.USB) "USB camera" else "Phone camera"
+    val onAir = when (state.activeSource) { "camera" -> "Camera link"; "phone" -> phone; else -> "Card (no camera)" }
     add(DetailRow("CAMERA", "$onAir · phone camera ${cameraLabel(state.camera)}", false))
     (cameraLink ?: state.externalCamera)?.let { add(DetailRow("CAMERA LINK", it, false)) }
     add(DetailRow("TEMPERATURE", thermalLabel(state.thermalStatus), false))

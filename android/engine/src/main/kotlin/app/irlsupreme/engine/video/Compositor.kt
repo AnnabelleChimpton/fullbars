@@ -289,7 +289,7 @@ class Compositor(
      */
     fun restartCamera() { restartRequested = true }
 
-    /** Back or front phone camera; kept for the rest of the stream. */
+    /** Back, front or USB camera; kept for the rest of the stream. */
     fun setCameraFacing(facing: Facing) {
         wantedFacing = facing
         camera?.setFacing(facing)
@@ -299,6 +299,8 @@ class Compositor(
     fun setZoom(ratio: Float) { camera?.setZoom(ratio) }
 
     val cameraFacing: Facing get() = camera?.facing ?: wantedFacing
+    /** A USB camera is plugged in (known once the phone camera source exists). */
+    val usbCamera: Boolean get() = camera?.usbAvailable == true
     val zoomRatio: Float get() = camera?.zoomRatio ?: 1f
 
     val measuredBitrate: Long get() = encoder?.measuredBitrate ?: 0

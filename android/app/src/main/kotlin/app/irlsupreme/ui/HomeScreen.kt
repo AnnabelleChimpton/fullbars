@@ -107,6 +107,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.irlsupreme.engine.Facing
 import app.irlsupreme.engine.SessionSummary
 import app.irlsupreme.engine.audio.PcmClip
 import app.irlsupreme.service.ExternalCamera
@@ -354,7 +355,7 @@ private fun FirstRun(c: SetupController, nav: Navigator, reduced: Boolean) {
 /** "Phone camera · this phone's connection · 1080p": what a first stream would use, in one unchecked row. */
 private fun defaultsLine(c: SetupController): String {
     val camera = when (c.cameraKind) {
-        ExternalCamera.Kind.PHONE -> "Phone camera"
+        ExternalCamera.Kind.PHONE -> if (c.startFacing == Facing.USB) "USB camera" else "Phone camera"
         ExternalCamera.Kind.POCKET -> "Camera link"
         ExternalCamera.Kind.RTMP -> "Other camera"
     }

@@ -13,6 +13,7 @@ import app.irlsupreme.twitch.ChatMessage
 import app.irlsupreme.ui.live.FLIP_RESERVE_DP
 import app.irlsupreme.ui.live.OncePerStream
 import app.irlsupreme.ui.live.chatSheetStatus
+import app.irlsupreme.ui.live.facingShort
 import app.irlsupreme.ui.live.facingSpoken
 import app.irlsupreme.ui.live.flipped
 import app.irlsupreme.ui.live.startFacingChange
@@ -317,6 +318,17 @@ class LiveScreenLogicTest {
         assertEquals(Facing.BACK, flipped(Facing.FRONT))
         assertEquals("Front camera", facingSpoken(Facing.FRONT))
         assertEquals("Back camera", facingSpoken(Facing.BACK))
+    }
+
+    @Test fun `with a USB camera plugged in the flip goes back, front, USB, back`() {
+        assertEquals(Facing.FRONT, flipped(Facing.BACK, usb = true))
+        assertEquals(Facing.USB, flipped(Facing.FRONT, usb = true))
+        assertEquals(Facing.BACK, flipped(Facing.USB, usb = true))
+        // Unplugged while on it: the engine is already on the back camera, but a stale USB state still goes on.
+        assertEquals(Facing.BACK, flipped(Facing.USB, usb = false))
+        assertEquals("USB camera", facingSpoken(Facing.USB))
+        assertEquals("USB", facingShort(Facing.USB))
+        assertEquals("Back", facingShort(Facing.BACK))
     }
 
     @Test fun `a stream starts on the chosen side of the phone camera`() {

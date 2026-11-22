@@ -63,7 +63,7 @@ internal fun sceneConsequence(scene: Scene, muted: Boolean, musicMicOff: Boolean
 /**
  * The sheet body. [scenes]: the ones to offer, the built-ins then the streamer's own that exist. [thumbs]: the last
  * camera frame for Live and the engine's card for the rest (null while drawing).
- * [flipValue]: "Back"/"Front", or null when the phone camera isn't the one being sent (the row is then disabled).
+ * [flipValue]: "Back"/"Front"/"USB", or null when the phone camera isn't the one being sent (the row is then disabled).
  */
 @Composable
 internal fun ScenesSheet(

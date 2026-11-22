@@ -136,6 +136,10 @@ class CameraSource(
     private var aeRangeIsSessionKey = false
     private var zoomRange: Range<Float>? = null
     private var zoom = 1f
+    /** The capture template in use: RECORD, or PREVIEW for a camera that doesn't offer RECORD (some USB cameras). */
+    private var template = CameraDevice.TEMPLATE_RECORD
+    /** Opens of the USB camera in a row that failed; at [USB_GIVE_UP] the back camera is used until it's replugged. */
+    private var usbFailures = 0
 
     private val debuggable = ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
     @Volatile private var dumpPending: String? = null
@@ -149,6 +153,9 @@ class CameraSource(
         private set
     /** Zoom ratio in use (1 = none). */
     @Volatile var zoomRatio = 1f
+        private set
+    /** A USB camera is plugged in and Android lists it (kept up to date from CameraManager's availability callback). */
+    @Volatile var usbAvailable = false
         private set
     /** System.nanoTime of the last flip, until the new camera's first frame arrives (0 otherwise). */
     @Volatile var switchingSinceNs = 0L
@@ -214,9 +221,48 @@ class CameraSource(
         }
     }
 
+    /**
+     * Camera thread. Fires as cameras come and go and as any app opens or closes one, so it re-reads the list rather
+     * than trusting the id it's told about. A USB camera plugged in while it's the one wanted is switched to; one
+     * pulled out while in use is noticed by its device disconnecting ([lost]), and the retry then opens the back camera.
+     */
+    private val availability = object : CameraManager.AvailabilityCallback() {
+        override fun onCameraAvailable(cameraId: String) = usbCheck()
+        override fun onCameraUnavailable(cameraId: String) = usbCheck()
+    }
+
     init {
         st.setOnFrameAvailableListener({ cadence.onArrival(System.nanoTime()); frameAvailable.set(true) }, handler)
         updateTransform("start")
+        // Registering also reports every camera present now, so [usbAvailable] starts out right.
+        runCatching { ctx.getSystemService(CameraManager::class.java).registerAvailabilityCallback(executor, availability) }
+            .onFailure { Log.w(TAG, "camera availability callback failed", it) }
+    }
+
+    /** Camera thread: the cameras Android lists now, id to LENS_FACING. */
+    private fun cameras(cm: CameraManager): List<Pair<String, Int?>> =
+        cm.cameraIdList.map { it to runCatching { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) }.getOrNull() }
+
+    private fun usbCheck() {
+        val cm = ctx.getSystemService(CameraManager::class.java) ?: return
+        val now = runCatching { cameras(cm).any { it.second == CameraPolicy.LENS_EXTERNAL } }.getOrDefault(false)
+        if (now == usbAvailable) return
+        usbAvailable = now
+        Log.i(TAG, if (now) "USB camera plugged in" else "USB camera unplugged")
+        if (!now) return
+        usbFailures = 0
+        if (wanted && wantedFacing == Facing.USB && facing != Facing.USB) reopen()
+    }
+
+    /** Camera thread: closes the camera and opens the one [wantedFacing] now picks; the compositor holds the last frame. */
+    private fun reopen() {
+        zoom = 1f
+        zoomRatio = 1f
+        switchingSinceNs = System.nanoTime()
+        measureAfresh = true
+        closeNow()
+        retryDelayMs = 500
+        openNow()
     }
 
     /**
@@ -292,7 +338,8 @@ class CameraSource(
             else -> CameraGeometry.defaultDisplayRotation(nw, nh, width, height)
         }
         appliedRotation = rot
-        val turn = CameraGeometry.rotationForDisplay(rot, front)
+        // A USB camera isn't fixed to the phone: its picture is upright as it comes, however the phone is held.
+        val turn = if (facing == Facing.USB) 0 else CameraGeometry.rotationForDisplay(rot, front)
         val t = CameraGeometry.texTransform(nw, nh, turn, width, height, mirror = front)
         previewTransform = if (front) CameraGeometry.mirrorOutput(t) else t
         transform = t
@@ -322,21 +369,22 @@ class CameraSource(
     }
 
     /**
-     * Switches between the back and front cameras: closes the current one and opens the other into the same
-     * SurfaceTexture, so the compositor just holds the last frame for a moment. Zoom goes back to 1.
+     * Switches between the back, front and USB cameras: closes the current one and opens the other into the same
+     * SurfaceTexture, so the compositor just holds the last frame for a moment. Zoom goes back to 1. [Facing.USB]
+     * opens the back camera while no USB camera is plugged in, and switches over when one is.
      */
     fun setFacing(f: Facing) {
         handler.post {
             if (wantedFacing == f) return@post
             wantedFacing = f
-            zoom = 1f
-            zoomRatio = 1f
-            if (!wanted) { facing = f; return@post } // closed (Pocket mode): opens on this side next time
-            switchingSinceNs = System.nanoTime()
-            measureAfresh = true
-            closeNow()
-            retryDelayMs = 500
-            openNow()
+            if (f == Facing.USB) usbFailures = 0 // asked for again: worth another try
+            if (!wanted) { // closed (Pocket mode): opens on this side next time
+                zoom = 1f
+                zoomRatio = 1f
+                facing = if (f == Facing.USB && !usbAvailable) Facing.BACK else f
+                return@post
+            }
+            reopen()
         }
     }
 
@@ -383,15 +431,13 @@ class CameraSource(
         if (!wanted || device != null || phase == CameraPhase.OPENING) return
         val cm = ctx.getSystemService(CameraManager::class.java)
         try {
-            val lens = if (wantedFacing == Facing.FRONT) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-            val ids = cm.cameraIdList
-            val id = ids.firstOrNull { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == lens }
-                ?: ids.firstOrNull {
-                    cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-                } ?: ids.first()
+            val all = cameras(cm)
+            usbAvailable = all.any { it.second == CameraPolicy.LENS_EXTERNAL }
+            val id = CameraPolicy.pickCamera(wantedFacing, all, usbUsable = usbFailures < USB_GIVE_UP) ?: all.first().first
             val chars = cm.getCameraCharacteristics(id)
-            facing = if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) Facing.FRONT else Facing.BACK
-            if (facing != wantedFacing) Log.w(TAG, "no $wantedFacing camera; using the $facing one")
+            facing = CameraPolicy.facingOf(chars.get(CameraCharacteristics.LENS_FACING))
+            if (facing != wantedFacing) Log.w(TAG, "no $wantedFacing camera${if (wantedFacing == Facing.USB && usbAvailable) " that opens" else ""}; using the $facing one")
+            if (facing == Facing.USB) Log.i(TAG, "USB camera $id: ${describeUsb(chars)}")
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             // Ask for a size the camera really produces (an unsupported one is rounded to who-knows-what aspect).
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -426,6 +472,7 @@ class CameraSource(
             }
             measureAfresh = true
             zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            template = CameraDevice.TEMPLATE_RECORD
             phase = CameraPhase.OPENING
             val gen = ++generation
             cm.openCamera(id, executor, object : CameraDevice.StateCallback() {
@@ -444,14 +491,16 @@ class CameraSource(
             // A camera service that never answers would leave the source OPENING for good.
             handler.postDelayed({
                 if (gen == generation && device == null && phase == CameraPhase.OPENING) {
-                    Log.w(TAG, "camera didn't open in ${OPEN_TIMEOUT_MS / 1000} s; trying again")
+                    Log.w(TAG, "camera ($facing) didn't open in ${OPEN_TIMEOUT_MS / 1000} s; trying again")
+                    countUsbFailure()
                     generation++
                     phase = CameraPhase.LOST
                     scheduleRetry()
                 }
             }, OPEN_TIMEOUT_MS)
         } catch (e: Exception) {
-            Log.w(TAG, "camera open failed", e)
+            Log.w(TAG, "camera open failed ($facing)", e)
+            countUsbFailure()
             phase = CameraPhase.LOST
             scheduleRetry()
         }
@@ -472,6 +521,7 @@ class CameraSource(
                         startRepeating(d, s, "start")
                         phase = CameraPhase.LIVE
                         retryDelayMs = 500
+                        if (facing == Facing.USB) usbFailures = 0
                     } catch (e: Exception) {
                         lost(d, gen, "request failed: $e")
                     }
@@ -483,7 +533,7 @@ class CameraSource(
         // set up for the high rate at configure time instead of reconfiguring on the first request.
         val range = fpsRange
         if (cameraFps > 30 && aeRangeIsSessionKey && range != null) runCatching {
-            cfg.sessionParameters = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+            cfg.sessionParameters = createRequest(d).apply {
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             }.build()
         }
@@ -495,7 +545,7 @@ class CameraSource(
     }
 
     /** Camera thread: the repeating request for the current fps, stabilisation and zoom. */
-    private fun buildRequest(d: CameraDevice): CaptureRequest = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+    private fun buildRequest(d: CameraDevice): CaptureRequest = createRequest(d).apply {
         addTarget(surface)
         (cappedRange() ?: fpsRange)?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabMode)
@@ -528,6 +578,31 @@ class CameraSource(
         }
     }
 
+    /**
+     * Camera thread: a request builder from the RECORD template, or PREVIEW where the camera refuses RECORD (a USB
+     * camera may offer only the basic templates). Remembered for this camera until it's next opened.
+     */
+    private fun createRequest(d: CameraDevice): CaptureRequest.Builder = try {
+        d.createCaptureRequest(template)
+    } catch (e: IllegalArgumentException) {
+        if (template == CameraDevice.TEMPLATE_PREVIEW) throw e
+        Log.w(TAG, "camera ($facing) has no RECORD template; using PREVIEW")
+        template = CameraDevice.TEMPLATE_PREVIEW
+        d.createCaptureRequest(template)
+    }
+
+    /** What the session log says about a USB camera: its sizes and rates, so a field report shows what it offered. */
+    private fun describeUsb(chars: CameraCharacteristics): String {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.sortedByDescending { it.width * it.height }?.take(6)
+            ?.joinToString(" ") { sz ->
+                val ns = runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, sz) }.getOrDefault(0L)
+                "${sz.width}x${sz.height}" + if (ns > 0) "@${1_000_000_000L / ns}" else ""
+            }
+        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.joinToString(" ") { "[${it.lower},${it.upper}]" }
+        return "sizes $sizes, fps $ranges, sensor ${chars.get(CameraCharacteristics.SENSOR_ORIENTATION)}°"
+    }
+
     /** Camera thread: re-issues the repeating request after a setting changed (no-op while the camera isn't up). */
     private fun applyRequest(why: String) {
         val d = device ?: return
@@ -541,13 +616,21 @@ class CameraSource(
 
     private fun lost(d: CameraDevice, gen: Int, why: String) {
         if (gen != generation) { runCatching { d.close() }; return } // an old device closing: expected
-        Log.w(TAG, "camera lost: $why")
+        Log.w(TAG, "camera lost ($facing): $why")
+        countUsbFailure()
         runCatching { session?.close() }
         runCatching { d.close() }
         session = null
         device = null
         phase = CameraPhase.LOST
         scheduleRetry()
+    }
+
+    /** Camera thread: a USB camera that keeps failing while still plugged in gives way to the back camera until it's replugged. */
+    private fun countUsbFailure() {
+        if (facing == Facing.USB && ++usbFailures == USB_GIVE_UP) {
+            Log.w(TAG, "USB camera failed $USB_GIVE_UP times; using the back camera until it's plugged in again")
+        }
     }
 
     private fun scheduleRetry() {
@@ -579,6 +662,7 @@ class CameraSource(
         val closed = CountDownLatch(1)
         handler.post { closeNow(); closed.countDown() }
         closed.await(2, TimeUnit.SECONDS)
+        runCatching { ctx.getSystemService(CameraManager::class.java).unregisterAvailabilityCallback(availability) }
         thread.quitSafely()
         thread.join(2000)
         surface.release()
@@ -588,6 +672,8 @@ class CameraSource(
 
     private companion object {
         const val OPEN_TIMEOUT_MS = 5_000L
+        /** Failed opens in a row before a plugged-in USB camera gives way to the back camera. */
+        const val USB_GIVE_UP = 3
         /** Capture results are sampled this often. */
         const val CAPTURE_SAMPLE_NS = 1_000_000_000L
         /** The boot-minus-monotonic offset is re-read this often (it grows whenever the phone sleeps). */
