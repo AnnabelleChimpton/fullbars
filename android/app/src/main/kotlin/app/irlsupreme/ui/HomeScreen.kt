@@ -1009,6 +1009,7 @@ private fun StreamInfoSheet(c: SetupController) {
                         }
                     }
                 }
+                (c.signIn as? SignIn.SignedIn)?.login?.let { login -> GoLiveNotification(login) }
             }
             c.streamInfoError?.let { InlineError(it) }
             Row(
@@ -1029,6 +1030,30 @@ private fun StreamInfoSheet(c: SetupController) {
                 )
             }
         }
+    }
+}
+
+/**
+ * The go-live notification: Twitch doesn't let apps change it (its API stops at the title and category), so this opens
+ * the streamer's Stream Manager in a browser, where Edit Stream Info has it. A browser, not Twitch's app, which claims
+ * dashboard links and opens its own home screen instead.
+ */
+@Composable
+private fun GoLiveNotification(login: String) {
+    val colors = LocalFbColors.current
+    val ctx = LocalContext.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Text("Go-live notification", style = FbType.row, color = colors.text)
+        Text(
+            "Twitch only lets you change it on its site: Stream Manager › Edit Stream Info.",
+            style = FbType.help, color = colors.text2, modifier = Modifier.padding(top = 4.dp),
+        )
+        FbButton(
+            "Change it on Twitch",
+            onClick = { openInBrowser(ctx, twitchStreamManagerUrl(login)) },
+            modifier = Modifier.padding(top = 8.dp),
+            kind = FbButtonKind.Secondary,
+        )
     }
 }
 

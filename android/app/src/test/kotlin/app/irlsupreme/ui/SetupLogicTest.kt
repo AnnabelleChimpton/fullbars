@@ -171,6 +171,12 @@ class SetupLogicTest {
         assertEquals("Starts with your Pocket 3 at 720p. Change it in Settings.", firstRunDefaults(Kind.POCKET, Quality.HD720))
     }
 
+    @Test fun `the go-live notification opens the streamer's own Stream Manager`() {
+        assertEquals("https://dashboard.twitch.tv/u/some_streamer99/stream-manager", twitchStreamManagerUrl(" Some_Streamer99 "))
+        // Anything that can't be in a login is left out rather than sent along.
+        assertEquals("https://dashboard.twitch.tv/u/abc/stream-manager", twitchStreamManagerUrl("a/b?c"))
+    }
+
     @Test fun `warnings and failures say why and are never ready`() {
         val weak = readyVerdict(null, preflight(readings(upKbps = 5_000)), Quality.HD1080)
         assertFalse(weak.ready)

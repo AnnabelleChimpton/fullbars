@@ -220,6 +220,14 @@ internal fun normalizeStreamKey(v: String): String {
 /** Twitch's own tool for seeing a test stream arrive: nobody, the streamer included, can watch a bandwidth test. */
 const val TWITCH_INSPECTOR_URL = "https://inspector.twitch.tv/"
 
+/**
+ * [login]'s Stream Manager on Twitch's dashboard, where "Edit Stream Info" holds the go-live notification. Twitch's API
+ * can set the title and category but not that text, so this is the only place it changes. Pure, for tests.
+ */
+internal fun twitchStreamManagerUrl(login: String): String =
+    // Twitch logins are letters, digits and underscores; anything else can't be part of one.
+    "https://dashboard.twitch.tv/u/" + login.trim().lowercase().filter { it in 'a'..'z' || it in '0'..'9' || it == '_' } + "/stream-manager"
+
 private const val TAG = "Setup"
 
 /** SecretStore key for a Twitch sign-in waiting for approval (see SetupController.resumePendingSignIn). */
