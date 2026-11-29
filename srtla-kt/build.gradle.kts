@@ -29,6 +29,8 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // More bonding-lab seeds before a release: ./gradlew test -Dbondlab.seeds=30
+    System.getProperty("bondlab.seeds")?.let { systemProperty("bondlab.seeds", it) }
     testLogging {
         events("passed", "failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL

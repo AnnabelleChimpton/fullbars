@@ -171,17 +171,120 @@ internal class LinkState(val id: Int, val label: String, private val config: Srt
     /** Packets sent while this link was already at its in-flight cap (all links were full). */
     var overCapSent = 0L
         private set
+    /** Packets (or their ACKs) this link lost: never acknowledged, though packets sent after them were. */
+    var lostOnLink = 0L
+        private set
+
+    // --- Fit with the SRT latency. Kept across resetCongestion: a link that flaps must not start over clean. ---
+    /** Why this link gets no data (its delay doesn't fit the latency, or it keeps flapping); null when it fits. */
+    var excludedReason: String? = null
+        private set
+    /**
+     * No link fits the latency (every one is too slow for it): the best of them carry the stream anyway, since an
+     * unplayable stream beats none. Set by the core every tick.
+     */
+    var fallback = false
+    /** Since when the link's delay has fit again (it must stay that way a while before it is readmitted). */
+    private var fitSinceMs = NEVER
+    private var lastExcludedMs = NEVER
+    private var lastReadmittedMs = NEVER
+    /** Exclusions that followed a readmission within [REPEAT_EXCLUSION_MS]: each one doubles the wait to come back. */
+    private var repeatExclusions = 0
+    /** When the link last became CONNECTED. */
+    var upSinceMs = NEVER
+    private val downTimes = LongArray(FLAP_DOWNS) { NEVER }
+    private var downIdx = 0
+
+    /** The link's delay with empty queues: from its data while it carries any, else from keepalive echoes. -1 unknown. */
+    fun baseDelayMs(): Long = when {
+        minRttMs >= 0 -> minRttMs
+        srttMs >= 0 -> srttMs.toLong()
+        else -> -1
+    }
 
     /**
-     * In-flight cap in packets: ~2x bandwidth-delay product at the best recent delivery rate, plus the receiver's
-     * ACK batching (it acknowledges every ~10 packets per link), never below [MIN_CAP_PACKETS]. Doubling the BDP
-     * lets the link ramp up (the cap grows as delivery grows) while bounding its queue to ~one base RTT.
+     * How long until a packet sent on this link now reaches the receiver, roughly: what is in flight drains at the
+     * rate the link has shown, then half a round trip; plus how overdue its ACKs already are. -1 when the link has no
+     * delay or rate figures yet.
+     */
+    fun expectedArrivalMs(nowMs: Long): Long {
+        val base = baseDelayMs()
+        val rate = maxDeliveredBps
+        if (base < 0 || rate <= 0) return -1
+        val drain = (ownInFlight * AVG_PACKET_BYTES * 8_000 / rate).toLong()
+        return max(base, drain) - base / 2 + overdueMs(nowMs)
+    }
+
+    fun onUp(nowMs: Long) {
+        upSinceMs = nowMs
+    }
+
+    fun onDown(nowMs: Long) {
+        downTimes[downIdx] = nowMs
+        downIdx = (downIdx + 1) % FLAP_DOWNS
+    }
+
+    /** Went down [FLAP_DOWNS] times within [FLAP_WINDOW_MS], and hasn't stayed up [PROBATION_MS] since. */
+    fun onProbation(nowMs: Long): Boolean {
+        for (t in downTimes) if (t == NEVER || nowMs - t > FLAP_WINDOW_MS) return false
+        return upSinceMs == NEVER || nowMs - upSinceMs < PROBATION_MS
+    }
+
+    /**
+     * Excludes or readmits the link. Its base delay over [EXCLUDE_SHARE] of the latency excludes it at once; it comes
+     * back once its delay has stayed under [READMIT_SHARE] for a while, longer each time it was excluded again soon
+     * after coming back (3, 6, 12, then 60 s). A link on flap probation is excluded until that ends.
+     */
+    fun updateFit(nowMs: Long, latencyMs: Int) {
+        val base = baseDelayMs()
+        val probation = onProbation(nowMs)
+        if (excludedReason == null) {
+            val why = when {
+                base >= 0 && base > latencyMs * EXCLUDE_SHARE -> "delay ${base} ms, over ${(latencyMs * EXCLUDE_SHARE).toInt()} ms for ${latencyMs} ms latency"
+                probation -> "flapping"
+                else -> null
+            } ?: return
+            repeatExclusions = if (lastReadmittedMs != NEVER && nowMs - lastReadmittedMs < REPEAT_EXCLUSION_MS) repeatExclusions + 1 else 0
+            excludedReason = why
+            lastExcludedMs = nowMs
+            fitSinceMs = NEVER
+            return
+        }
+        val fits = base >= 0 && base <= latencyMs * READMIT_SHARE && !probation
+        if (!fits) {
+            fitSinceMs = NEVER
+            return
+        }
+        if (fitSinceMs == NEVER) fitSinceMs = nowMs
+        if (nowMs - fitSinceMs >= readmitHoldMs()) {
+            excludedReason = null
+            lastReadmittedMs = nowMs
+        }
+    }
+
+    private fun readmitHoldMs(): Long = when (repeatExclusions) {
+        0 -> 3_000L
+        1 -> 6_000L
+        2 -> 12_000L
+        else -> 60_000L
+    }
+
+    /** Carries data: connected, the receiver hears it, and its delay fits the latency (or it is a fallback). */
+    fun isUsable(nowMs: Long): Boolean = isProven(nowMs) && (excludedReason == null || fallback)
+
+    /**
+     * In-flight cap in packets: the bandwidth-delay product at the best recent delivery rate, plus room for a standing
+     * queue of one base RTT but no more than a twentieth of the SRT latency, plus the receiver's ACK batching (it
+     * acknowledges every ~10 packets per link), never below [MIN_CAP_PACKETS]. The headroom lets the link ramp up (the
+     * cap grows as delivery grows) while bounding its queue: to ~one RTT on a quick link (2x BDP), and to ~100 ms (at
+     * 2 s latency) on a slow one, whose full queue would otherwise read as congestion of the whole bond.
      * [capScale] shrinks it for a link that should carry less.
      */
     fun capPackets(): Int {
         val rtt = minRttMs
+        val headroom = min(rtt, config.latencyMs / CAP_QUEUE_LATENCY_DIVISOR.toLong())
         val full = if (rtt < 0 || maxDeliveredBps <= 0) MIN_CAP_PACKETS
-        else max(MIN_CAP_PACKETS, (2 * (maxDeliveredBps / 8.0 * rtt / 1000.0 / AVG_PACKET_BYTES)).toInt() + ACK_BATCH_PACKETS)
+        else max(MIN_CAP_PACKETS, (maxDeliveredBps / 8.0 * (rtt + headroom) / 1000.0 / AVG_PACKET_BYTES).toInt() + ACK_BATCH_PACKETS)
         return if (capScale >= 1.0) full else max(ACK_BATCH_PACKETS, (full * capScale).toInt())
     }
 
@@ -334,11 +437,27 @@ internal class LinkState(val id: Int, val label: String, private val config: Srt
         return true
     }
 
-    /** Returns true if this link carried [seq]. */
+    /**
+     * Returns true if this link carried [seq]. [nowMs] is given only when the ACK came in on this link (the receiver
+     * acknowledges a packet on the link it arrived on): only then is it this link's delivery and delay sample. An ACK
+     * that came in on another link (a copy this link also sent) only clears the entries.
+     */
     fun onSrtlaAckSpecific(seq: Int, nowMs: Long = NEVER): Boolean {
         val k = seq.toLong()
         val sent = sentLog.remove(k, ABSENT)
-        if (sent != ABSENT && nowMs != NEVER) onDelivered((sent and NO_SAMPLE.inv()) ushr 12, (sent and 0xfff).toInt(), nowMs, sent and NO_SAMPLE == 0L)
+        if (sent != ABSENT && nowMs != NEVER) {
+            val sentMs = (sent and NO_SAMPLE.inv()) ushr 12
+            val clean = sent and NO_SAMPLE == 0L
+            onDelivered(sentMs, (sent and 0xfff).toInt(), nowMs, clean)
+            // A link delivers in order: what it sent well before a packet the receiver just acknowledged, and is still
+            // unacknowledged, was lost (or its ACK was). Left in the log it would count as in flight and its ACK as
+            // overdue for seconds, so a lossy link looked full and deeply queued and the whole bond backed off. Only a
+            // clean copy's send time says where the link is: a resend's copy was sent later than its ACK implies.
+            while (clean && sentLog.size > 0 && ((sentLog.value(sentLog.first()) and NO_SAMPLE.inv()) ushr 12) < sentMs - REORDER_SLACK_MS) {
+                sentLog.removeFirst()
+                lostOnLink++
+            }
+        }
         if (log.remove(k, ABSENT) == ABSENT) return sent != ABSENT
         if (inFlight.toLong() * Srtla.WINDOW_MULT > window) {
             window = min(window + Srtla.WINDOW_INCR - 1, MAX_WINDOW)
@@ -394,7 +513,8 @@ internal class LinkState(val id: Int, val label: String, private val config: Srt
 
     /** Also called from tick so an idle link's delivery rate decays to 0 and lost packets age out. */
     fun updateDelivered(nowMs: Long) {
-        while (sentLog.size > 0 && nowMs - ((sentLog.value(sentLog.first()) and NO_SAMPLE.inv()) ushr 12) > SENT_LOG_MAX_AGE_MS) {
+        val maxAge = max(SENT_LOG_MAX_AGE_MS, config.latencyMs + 500L)
+        while (sentLog.size > 0 && nowMs - ((sentLog.value(sentLog.first()) and NO_SAMPLE.inv()) ushr 12) > maxAge) {
             sentLog.removeFirst()
         }
         if (ackedWindowStartMs == NEVER) return
@@ -453,6 +573,8 @@ internal class LinkState(val id: Int, val label: String, private val config: Srt
         private const val DELIVERY_WINDOW_MS = 500L
         private const val WINDOW_HALF_MS = 5_000L
         const val MIN_CAP_PACKETS = 20
+        /** A link's standing queue at its cap is at most the SRT latency over this (100 ms at 2 s). */
+        const val CAP_QUEUE_LATENCY_DIVISOR = 20
         private const val SENT_LOG_MAX_AGE_MS = 3_000L
         private const val OVERDUE_MARGIN_MS = 100L
         const val SILENT_MIN_MS = 1_000L
@@ -461,6 +583,18 @@ internal class LinkState(val id: Int, val label: String, private val config: Srt
         /** Flag bit in [sentLog] entries (above any realistic send time << 12). */
         private const val NO_SAMPLE = 1L shl 62
         const val ACK_BATCH_PACKETS = 10
+        /** How far out of order a link may deliver before an unacknowledged older packet counts as lost. */
+        const val REORDER_SLACK_MS = 20L
+        /** A link whose base delay (a round trip) is over this share of the SRT latency gets no data... */
+        const val EXCLUDE_SHARE = 0.45
+        /** ...until it is back under this share for a while. */
+        const val READMIT_SHARE = 0.35
+        /** Excluded again this soon after being readmitted: the wait to come back doubles. */
+        const val REPEAT_EXCLUSION_MS = 30_000L
+        /** Down this many times within [FLAP_WINDOW_MS] is flapping: no data until up [PROBATION_MS]. */
+        const val FLAP_DOWNS = 2
+        const val FLAP_WINDOW_MS = 60_000L
+        const val PROBATION_MS = 10_000L
         private const val AVG_PACKET_BYTES = 1316.0
     }
 }

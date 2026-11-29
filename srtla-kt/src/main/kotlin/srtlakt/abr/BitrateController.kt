@@ -2,6 +2,7 @@
 package srtlakt.abr
 
 import srtlakt.LinkPhase
+import srtlakt.LinkStats
 import srtlakt.SenderStats
 import kotlin.math.max
 import kotlin.math.min
@@ -35,8 +36,10 @@ enum class DelayPreset(val srtLatencyMs: Int, val backOffQueueMs: Int, val rampQ
  * the sender's stats and the media bitrate actually produced, and feed [targetBps] to the encoder.
  *
  * Signals (seen by the sender before anything is lost):
- *  - queue delay: how far each link's send->ack delay sits above its own minimum, weighted by traffic. Cellular
- *    buffers are deep, so loss arrives seconds too late; delay rises first;
+ *  - queue delay: how far each link's send->ack delay sits above its own minimum. The bond is congested only when
+ *    even its least-queued link (of those carrying the stream) queues: one link stalling or bloating is the
+ *    scheduler's problem, which moves traffic off it, not a reason to lower the bitrate. Cellular buffers are deep,
+ *    so loss arrives seconds too late; delay rises first;
  *  - overhead: bytes on the links / media bytes. Normally ~1.1-1.25 (SRT headers, ordinary resends). Across links
  *    with different delays, packets arrive reordered and the SRT receiver asks for resends of packets that weren't
  *    lost; past a point that feeds itself (a retransmission spiral), and overhead jumps to 1.6-2.5x at once, with queueing;
@@ -121,8 +124,20 @@ class BitrateController(
      * that reads as ordinary; a real storm's resends push it past [STORM_OVERHEAD] either way.
      */
     private var stormOverhead: Double = 1.0
+    /** The bond's congestion signal at the last [update]: the least-queued usable link's queue, ms. */
+    var saturationQueueMs: Int = 0
+        private set
+    /** What the usable links delivered over the last ~0.5 s at the last [update], in media terms (bits/s). */
+    var deliveredMediaBps: Long = 0
+        private set
     /** NAKed packets per packet sent over the last ~2 s (0 before there are enough packets to tell). */
     var nakRate: Double = 0.0
+        private set
+    /**
+     * Packets the network really lost (never acknowledged on their link, though later ones were) per packet sent over
+     * the last ~2 s, on the links carrying the stream.
+     */
+    var lossRate: Double = 0.0
         private set
 
     private var lastUpdateMs = Long.MIN_VALUE
@@ -131,6 +146,15 @@ class BitrateController(
     private var episodeStartMs = Long.MIN_VALUE
     /** Where the last episode began; probing well past it means the cliff has moved. */
     private var episodeLimitBps = 0
+    /**
+     * The last episode was a resend storm below capacity (overhead high, links not full). Only a storm's cliff is
+     * worth sitting under for [SETTLE_MS]: past a capacity limit the queue rises and the ramp stops on its own.
+     */
+    private var episodeStorm = false
+    /** How long after this episode began to sit under its cliff before probing past it again. */
+    private var episodeSettleMs = 0L
+    /** Capacity episodes in a row at about the same level, each within [REPEAT_WINDOW_MS] of the one before. */
+    private var repeatHits = 0
     private var congestedSinceMs = Long.MIN_VALUE
     private var silentSinceMs = Long.MIN_VALUE
     private var silenceEndedMs = Long.MIN_VALUE
@@ -164,10 +188,16 @@ class BitrateController(
 
     // NAK and packet deltas per tick over ~2 s.
     private val nakDeltas = LongArray(LOSS_TICKS)
+    private val lostDeltas = LongArray(LOSS_TICKS)
     private val packetDeltas = LongArray(LOSS_TICKS)
     private var lossIdx = 0
-    private var lastNaks = -1L
     private var lastPackets = -1L
+    // Each link's NAK and packet counters as of the last tick, by id (fixed arrays: no allocation per tick).
+    private val counterIds = IntArray(MAX_TRACKED_LINKS) { -1 }
+    private val counterNaks = LongArray(MAX_TRACKED_LINKS)
+    private val counterPackets = LongArray(MAX_TRACKED_LINKS)
+    private val counterLost = LongArray(MAX_TRACKED_LINKS)
+    private var counterNext = 0
 
     // Unrecovered loss in 1 s buckets; bit i of lossHistory = the bucket i seconds ago was bad.
     private var bucketStartMs = Long.MIN_VALUE
@@ -199,7 +229,9 @@ class BitrateController(
             lastAction = "hold (no links)"
             return targetBps
         }
-        val queue = stats.queueDelayMs
+        val queue = saturationQueue(stats)
+        saturationQueueMs = queue
+        deliveredMediaBps = currentDeliveredMediaBps(stats)
         // Back from a long gap with no links, or a restarted SRT session: the fresh links' delay and delivery figures
         // need a moment to become valid, and the old target may be far above what they carry.
         val gapEnded = noLinksSinceMs != Long.MIN_VALUE && nowMs - noLinksSinceMs > RESUME_AFTER_NO_LINKS_MS
@@ -218,24 +250,28 @@ class BitrateController(
         }
         // A link that carried a real share left: take its share off at once.
         val lost = lostShare(stats)
+        val joined = linkJoined(stats)
         rememberShares(stats)
         if (lost > LINK_LOSS_MIN_SHARE) {
             val old = targetBps
             rememberAway(nowMs)
-            targetBps = max(minBps.toDouble(), targetBps * (1 - min(lost, LINK_LOSS_MAX_SHARE)) * LINK_LOSS_MARGIN)
-                .roundToInt().coerceIn(minBps, maxBps)
-            startEpisode(nowMs, old)
+            // Shares follow the scheduler, not capacity: the links that stay may carry far more than they did. Never
+            // below what they have shown they carry.
+            val byShare = targetBps * (1 - min(lost, LINK_LOSS_MAX_SHARE)) * LINK_LOSS_MARGIN
+            val remaining = demonstratedMediaBps(stats) * ANCHOR_MARGIN
+            targetBps = min(targetBps.toDouble(), max(byShare, remaining)).roundToInt().coerceIn(minBps, maxBps)
+            startEpisode(nowMs, old, storm = false)
             lastDecreaseMs = nowMs
             queueAtLastCut = queue
             congestedSinceMs = nowMs
             deliveredRing.fill(0) // the old figures include the link that left
-            lastAction = "down (link lost, carried ${(lost * 100).roundToInt()}%)"
+            lastAction = "down (a link carrying ${(lost * 100).roundToInt()}% left the stream)"
             return targetBps
         }
         if (awayCount > 0) {
             if (nowMs - awaySinceMs > LINK_RETURN_MS) {
                 awayCount = 0
-            } else if (allBack(stats)) {
+            } else if (allBack(stats) && queue <= preset.backOffQueueMs) {
                 // Back before anything else went wrong: the cut was for a link that is carrying again. Return to where
                 // things were (no higher than the fast-ramp ceiling), as if it had never left.
                 val restored = min(awayTargetBps, (awayLimitBps * NEAR_LIMIT).roundToInt())
@@ -250,6 +286,13 @@ class BitrateController(
                 lastAction = "up (link back, ${targetBps / 1000} kbps)"
                 return targetBps
             }
+        }
+        // A link joined the stream (Wi-Fi back after a while, a helper arriving): the bond can carry more than when
+        // the last cliff was found, so climb as before any congestion instead of probing 1% at a time. A storm's cliff
+        // stays: it isn't about capacity.
+        if (joined && episodeStartMs != Long.MIN_VALUE && !episodeStorm) {
+            episodeStartMs = Long.MIN_VALUE
+            repeatHits = 0
         }
         recordDelivered(nowMs, stats)
         // Every link silent: overdue ACKs say nothing gets through, not that the bond is congested. Hold everything.
@@ -275,12 +318,15 @@ class BitrateController(
 
         if (queue > preset.backOffQueueMs || storm) {
             if (congestedSinceMs == Long.MIN_VALUE) congestedSinceMs = nowMs
-            congested(nowMs, stats, queue, mediaBps, sinceDecrease)
+            congested(nowMs, stats, queue, mediaBps, sinceDecrease, storm)
         } else if (lossHistory.countOneBits() >= LOSS_BAD_SECONDS) {
             congestedSinceMs = Long.MIN_VALUE
-            if (sinceDecrease >= DECREASE_INTERVAL_MS) {
-                if (sinceDecrease >= EPISODE_GAP_MS) startEpisode(nowMs, targetBps)
-                targetBps = (targetBps * DECREASE_FACTOR).roundToInt().coerceIn(minBps, maxBps)
+            val to = (targetBps * DECREASE_FACTOR).roundToInt().coerceIn(minBps, maxBps)
+            if (to == targetBps) {
+                lastAction = "hold (loss, at floor)"
+            } else if (sinceDecrease >= DECREASE_INTERVAL_MS) {
+                if (sinceDecrease >= EPISODE_GAP_MS) startEpisode(nowMs, targetBps, storm = false)
+                targetBps = to
                 lastDecreaseMs = nowMs
                 queueAtLastCut = queue
                 lossHistory = 0
@@ -296,7 +342,7 @@ class BitrateController(
         return targetBps
     }
 
-    private fun congested(nowMs: Long, stats: SenderStats, queue: Int, mediaBps: Long, sinceDecrease: Long) {
+    private fun congested(nowMs: Long, stats: SenderStats, queue: Int, mediaBps: Long, sinceDecrease: Long, storm: Boolean) {
         val emergency = queue > preset.srtLatencyMs / 3
         val newEpisode = sinceDecrease >= EPISODE_GAP_MS
         // Only delivery measured after the congestion began counts: a window from before it shows what the links
@@ -318,6 +364,19 @@ class BitrateController(
             (deliveredMedia * ANCHOR_MARGIN).roundToInt()
         } else Int.MAX_VALUE
         val afterSilence = silenceEndedMs != Long.MIN_VALUE && nowMs - silenceEndedMs < SILENCE_GRACE_MS
+        // Resends well past the ordinary, or congestion well below what the links have shown they carry: this
+        // episode's cliff is a resend storm, not the bond running out of capacity.
+        // A storm: resends past the ordinary, or congestion well below what the links have shown they carry while
+        // resends run high. Keyframe bursts alone can lift the ratio for a moment, so plain capacity congestion with
+        // ordinary overhead never counts.
+        val demonstrated = demonstratedMediaBps(stats) * ANCHOR_MARGIN
+        val belowCapacity = stormOverhead > STORM_OVERHEAD || (overhead > STORMY_OVERHEAD && targetBps < demonstrated)
+        // Later in an episode the send ratio is no guide (after a cut the encoder sends at the old rate for a while),
+        // but delivery during the drain can still show the cliff sat well below capacity.
+        if (episodeStartMs != Long.MIN_VALUE && overhead > STORMY_OVERHEAD && episodeLimitBps < demonstrated && !episodeStorm) {
+            episodeStorm = true
+            episodeSettleMs = max(episodeSettleMs, SETTLE_MS)
+        }
         val factor = if (emergency) EMERGENCY_FACTOR else DECREASE_FACTOR
         when {
             // Nothing at all has come back for a few hundred ms: overdue ACKs, not congestion (with traffic flowing,
@@ -331,8 +390,15 @@ class BitrateController(
             newEpisode -> {
                 // The first cut of an episode never anchors to delivery: before congestion the links were carrying
                 // only what the encoder gave them, which says nothing about what they could carry.
-                startEpisode(nowMs, targetBps)
-                cut(nowMs, queue, if (emergency) min((targetBps * factor).roundToInt(), anchor) else (targetBps * factor).roundToInt(), "down")
+                val to = if (emergency) min((targetBps * factor).roundToInt(), anchor) else (targetBps * factor).roundToInt()
+                if (to.coerceIn(minBps, maxBps) == targetBps) {
+                    // Already at the floor: a cut that changes nothing marks no cliff (marking one here is how the
+                    // limit once sat at the floor for eleven minutes).
+                    lastAction = "hold (at floor, queue ${queue}ms)"
+                } else {
+                    startEpisode(nowMs, targetBps, storm = belowCapacity)
+                    cut(nowMs, queue, to, "down")
+                }
             }
             else -> {
                 // Within an episode. Delivering well under what is asked: the bond is falling behind, cut every half
@@ -356,8 +422,11 @@ class BitrateController(
                 // storm's resends still count against what the links deliver.
                 val emergencyAgain = emergency && growing &&
                     (delivered <= 0L || delivered / max(overhead, OVERHEAD_CLAMP_MIN) < targetBps)
-                if ((again && sinceDecrease >= interval) || (emergencyAgain && sinceDecrease >= DESCENT_INTERVAL_MS)) {
-                    cut(nowMs, queue, min((targetBps * factor).roundToInt(), anchor), "down")
+                val to = min((targetBps * factor).roundToInt(), anchor).coerceIn(minBps, maxBps)
+                if (to == targetBps) {
+                    lastAction = "hold (at floor, queue ${queue}ms)"
+                } else if ((again && sinceDecrease >= interval) || (emergencyAgain && sinceDecrease >= DESCENT_INTERVAL_MS)) {
+                    cut(nowMs, queue, to, "down")
                 } else {
                     lastAction = "hold (draining)"
                 }
@@ -366,18 +435,34 @@ class BitrateController(
     }
 
     private fun cut(nowMs: Long, queue: Int, to: Int, verb: String) {
-        awayCount = 0 // congested after a link left: the lower level was real, don't undo it if the link returns
+        // Congestion after a link left is the rest of the bond carrying its traffic: still undone if it returns.
         targetBps = to.coerceIn(minBps, maxBps)
         lastDecreaseMs = nowMs
         queueAtLastCut = queue
         lastAction = "$verb (queue ${queue}ms, overhead ${"%.2f".format(overhead)})"
     }
 
-    /** Only an episode's first cut marks where the cliff is. */
-    private fun startEpisode(nowMs: Long, levelBps: Int) {
+    /**
+     * Only an episode's first cut marks where the cliff is, and only one that changes the target. A storm's cliff is
+     * worth sitting under for [SETTLE_MS]. A capacity limit hit once (a stall, a dip) needs no wait: the ramp is fast
+     * back up and the queue stops it. Hit again and again at about the same level, it is the bond's real limit, and
+     * probing past it each time only pumps the picture: wait 15 s, then 30, then 60 before probing again.
+     */
+    private fun startEpisode(nowMs: Long, levelBps: Int, storm: Boolean) {
+        val repeat = episodeStartMs != Long.MIN_VALUE && nowMs - episodeStartMs < REPEAT_WINDOW_MS &&
+            levelBps <= episodeLimitBps * (1 + REPEAT_LEVEL_SPREAD) && levelBps >= episodeLimitBps * (1 - REPEAT_LEVEL_SPREAD)
+        repeatHits = if (repeat) repeatHits + 1 else 0
         knownLimitBps = levelBps
         episodeLimitBps = levelBps
         episodeStartMs = nowMs
+        episodeStorm = storm
+        val capacitySettle = when (repeatHits) {
+            0 -> 0L
+            1 -> 15_000L
+            2 -> 30_000L
+            else -> 60_000L
+        }
+        episodeSettleMs = if (storm) max(SETTLE_MS, capacitySettle) else capacitySettle
     }
 
     private fun clear(nowMs: Long, stats: SenderStats, queue: Int, dtMs: Long, sinceDecrease: Long) {
@@ -388,21 +473,28 @@ class BitrateController(
             lastAction = "hold (not sending at target yet)"
             return
         }
-        if ((receiverReorderTolerant && nakRate > NAK_HOLD_RATE) || (lossHistory and 1) != 0) {
-            lastAction = "hold (loss)" // loss isn't a cut by itself, but it is no time to ask for more
+        // Real loss isn't a cut by itself, but it is no time to ask for more. NAKs are no guide here: across links with
+        // different delays most of them are reordering (a 400 ms link's packets are NAKed as missing before they land).
+        if (lossRate > LOSS_HOLD_RATE || (lossHistory and 1) != 0) {
+            lastAction = "hold (loss)"
             return
         }
         if (queue >= preset.rampQueueMs || sinceDecrease < HOLD_AFTER_DECREASE_MS) {
             lastAction = "hold (queue ${queue}ms)"
             return
         }
+        // What the usable links have shown they carry, in media terms: after a capacity cut the limit never sits below
+        // it, so the ramp is fast back up to there. A storm's cliff sits below capacity, so after a storm the limit
+        // stays at the cliff until probing shows it has moved.
+        val shown = (demonstratedMediaBps(stats) * ANCHOR_MARGIN).roundToInt()
+        if (shown > knownLimitBps && !(episodeStorm && episodeStartMs != Long.MIN_VALUE)) knownLimitBps = min(shown, maxBps)
         // Probed well past where the last episode began without trouble: that cliff has moved (the links got better),
         // so climb like before any congestion instead of 1% at a time.
         if (episodeStartMs != Long.MIN_VALUE && targetBps > episodeLimitBps * REPROBE_ABOVE_LIMIT) episodeStartMs = Long.MIN_VALUE
         val fast = targetBps < knownLimitBps * NEAR_LIMIT
         // Past a bond's cliff, storms start at random (the bond is bistable); every probe risks one. So after an
         // episode, sit just under the cliff for a while before probing again.
-        val mayProbe = episodeStartMs == Long.MIN_VALUE || nowMs - episodeStartMs >= SETTLE_MS
+        val mayProbe = episodeStartMs == Long.MIN_VALUE || nowMs - episodeStartMs >= episodeSettleMs
         if (!fast && !mayProbe) {
             lastAction = "hold (settled under ${knownLimitBps / 1000} kbps)"
             return
@@ -432,11 +524,59 @@ class BitrateController(
         }
     }
 
+    /**
+     * The bond's congestion signal: the queue of the least-queued usable link among those carrying a real share of the
+     * stream. Only when even that one queues is there nowhere left to put more. A link that stalled or bloated sits
+     * out of the minimum. Links not usable at all count only when no link is.
+     */
+    private fun saturationQueue(stats: SenderStats): Int {
+        var total = 0L
+        for (i in stats.links.indices) {
+            val l = stats.links[i]
+            if (usable(l)) total += l.txBitsPerSec
+        }
+        var best = Int.MAX_VALUE
+        for (i in stats.links.indices) {
+            val l = stats.links[i]
+            if (!usable(l)) continue
+            if (total > 0 && l.txBitsPerSec < total * SATURATION_MIN_SHARE) continue
+            if (l.queueDelayMs < best) best = l.queueDelayMs
+        }
+        if (best == Int.MAX_VALUE) {
+            for (i in stats.links.indices) {
+                val l = stats.links[i]
+                if (l.phase == LinkPhase.CONNECTED && l.queueDelayMs < best) best = l.queueDelayMs
+            }
+        }
+        return if (best == Int.MAX_VALUE) 0 else best
+    }
+
+    /** What the usable links have recently shown they deliver, in media terms (0 when unknown). */
+    private fun demonstratedMediaBps(stats: SenderStats): Double {
+        var c = 0L
+        for (i in stats.links.indices) {
+            val l = stats.links[i]
+            if (usable(l)) c += l.maxDeliveredBps
+        }
+        return c / overhead.coerceIn(OVERHEAD_CLAMP_MIN, OVERHEAD_CLAMP_MAX)
+    }
+
+    private fun currentDeliveredMediaBps(stats: SenderStats): Long {
+        var d = 0L
+        for (i in stats.links.indices) {
+            val l = stats.links[i]
+            if (usable(l)) d += l.deliveredBps
+        }
+        return (d / overhead.coerceIn(OVERHEAD_CLAMP_MIN, OVERHEAD_CLAMP_MAX)).toLong()
+    }
+
+    private fun usable(l: LinkStats) = l.phase == LinkPhase.CONNECTED && l.usable
+
     private fun recordDelivered(nowMs: Long, stats: SenderStats) {
         var d = 0L
         for (i in stats.links.indices) {
             val l = stats.links[i]
-            if (l.phase == LinkPhase.CONNECTED) d += l.deliveredBps
+            if (usable(l)) d += l.deliveredBps
         }
         deliveredRing[deliveredIdx] = d
         deliveredAtMs[deliveredIdx] = nowMs
@@ -470,11 +610,17 @@ class BitrateController(
         return any
     }
 
-    /** Every connected link is at its in-flight cap or queueing past the back-off threshold (its ACKs overdue). */
+    /**
+     * Every usable link carrying a real share of the stream is at its in-flight cap or queueing past the back-off
+     * threshold (its ACKs overdue). The same links as [saturationQueue]: a helper with a sliver of the traffic and room
+     * left can't take the excess, and mustn't hide that the bond is full.
+     */
     private fun allFull(stats: SenderStats): Boolean {
+        var total = 0L
+        for (i in stats.links.indices) if (usable(stats.links[i])) total += stats.links[i].txBitsPerSec
         for (i in stats.links.indices) {
             val l = stats.links[i]
-            if (l.phase != LinkPhase.CONNECTED) continue
+            if (!usable(l) || (total > 0 && l.txBitsPerSec < total * SATURATION_MIN_SHARE)) continue
             if (l.ownInFlight < l.capPackets && l.queueDelayMs <= preset.backOffQueueMs) return false
         }
         return true
@@ -484,13 +630,13 @@ class BitrateController(
         var total = 0L
         for (i in stats.links.indices) {
             val l = stats.links[i]
-            if (l.phase == LinkPhase.CONNECTED) total += l.txBitsPerSec
+            if (usable(l)) total += l.txBitsPerSec
         }
         shareCount = 0
         if (total <= 0) return
         for (i in stats.links.indices) {
             val l = stats.links[i]
-            if (l.phase != LinkPhase.CONNECTED || shareCount == MAX_TRACKED_LINKS) continue
+            if (!usable(l) || shareCount == MAX_TRACKED_LINKS) continue
             shareIds[shareCount] = l.id
             shares[shareCount] = l.txBitsPerSec.toDouble() / total
             shareCount++
@@ -504,7 +650,10 @@ class BitrateController(
     private fun rememberAway(nowMs: Long) {
         if (awayCount == 0) {
             awaySinceMs = nowMs
-            awayTargetBps = targetBps
+            // A link that stalls shows as congestion first (its ACKs overdue) and leaves a moment later: the level
+            // to return to is where that episode began.
+            val recent = episodeStartMs != Long.MIN_VALUE && nowMs - episodeStartMs < EPISODE_GAP_MS
+            awayTargetBps = if (recent) max(targetBps, episodeLimitBps) else targetBps
             awayLimitBps = knownLimitBps
             awayEpisodeStartMs = episodeStartMs
             awayEpisodeLimitBps = episodeLimitBps
@@ -519,11 +668,24 @@ class BitrateController(
             var back = false
             for (i in stats.links.indices) {
                 val l = stats.links[i]
-                if (l.id == awayIds[k] && l.phase == LinkPhase.CONNECTED) { back = true; break }
+                if (l.id == awayIds[k] && usable(l)) { back = true; break }
             }
             if (!back) return false
         }
         return true
+    }
+
+    /** A usable link that wasn't among the usable ones at the last tick (none counts before there were any). */
+    private fun linkJoined(stats: SenderStats): Boolean {
+        if (shareCount == 0) return false
+        for (i in stats.links.indices) {
+            val l = stats.links[i]
+            if (!usable(l)) continue
+            var known = false
+            for (k in 0 until shareCount) if (shareIds[k] == l.id) { known = true; break }
+            if (!known) return true
+        }
+        return false
     }
 
     /**
@@ -537,7 +699,7 @@ class BitrateController(
             var still = false
             for (i in stats.links.indices) {
                 val l = stats.links[i]
-                if (l.id == shareIds[k] && l.phase == LinkPhase.CONNECTED) { still = true; break }
+                if (l.id == shareIds[k] && usable(l)) { still = true; break }
             }
             if (!still) {
                 lost += shares[k]
@@ -548,23 +710,54 @@ class BitrateController(
     }
 
     private fun trackLoss(nowMs: Long, stats: SenderStats, dtMs: Long, unrecoveredLossPerSec: Double) {
-        var naks = 0L
         var packets = 0L
+        var total = 0L
         for (i in stats.links.indices) {
-            naks += stats.links[i].naks
             packets += stats.links[i].packetsSent
+            if (usable(stats.links[i])) total += stats.links[i].txBitsPerSec
         }
         // Counters restart with a new session (or a link leaving takes its counts along): a drop is a restart, not
         // negative traffic.
-        val dNaks = if (lastNaks < 0 || naks < lastNaks) 0L else naks - lastNaks
         val dPackets = if (lastPackets < 0 || packets < lastPackets) 0L else packets - lastPackets
-        lastNaks = naks
         lastPackets = packets
+        // NAKs only count from the links that carry the stream: a helper far slower than the rest has its packets
+        // NAKed as reordering, which says nothing about whether the bond can take more.
+        var dNaks = 0L
+        var dLost = 0L
+        var dMain = 0L
+        for (i in stats.links.indices) {
+            val l = stats.links[i]
+            var k = 0
+            while (k < MAX_TRACKED_LINKS && counterIds[k] != l.id) k++
+            if (k == MAX_TRACKED_LINKS) {
+                k = counterNext
+                counterNext = (counterNext + 1) % MAX_TRACKED_LINKS
+                counterIds[k] = l.id
+                counterNaks[k] = l.naks
+                counterPackets[k] = l.packetsSent
+                counterLost[k] = l.lostPackets
+                continue
+            }
+            val n = l.naks - counterNaks[k]
+            val p = l.packetsSent - counterPackets[k]
+            val lo = l.lostPackets - counterLost[k]
+            counterNaks[k] = l.naks
+            counterPackets[k] = l.packetsSent
+            counterLost[k] = l.lostPackets
+            if (n < 0 || p < 0 || lo < 0) continue
+            if (usable(l) && (total <= 0 || l.txBitsPerSec >= total * SATURATION_MIN_SHARE)) {
+                dNaks += n
+                dLost += lo
+                dMain += p
+            }
+        }
         nakDeltas[lossIdx] = dNaks
-        packetDeltas[lossIdx] = dPackets
+        lostDeltas[lossIdx] = dLost
+        packetDeltas[lossIdx] = dMain
         lossIdx = (lossIdx + 1) % LOSS_TICKS
         val sentRecently = packetDeltas.sum()
         nakRate = if (sentRecently >= NAK_MIN_PACKETS) nakDeltas.sum().toDouble() / sentRecently else 0.0
+        lossRate = if (sentRecently >= NAK_MIN_PACKETS) lostDeltas.sum().toDouble() / sentRecently else 0.0
 
         if (bucketStartMs == Long.MIN_VALUE) bucketStartMs = nowMs
         bucketLost += max(0.0, unrecoveredLossPerSec) * dtMs / 1000.0
@@ -617,9 +810,14 @@ class BitrateController(
          */
         const val RAMP_STARTUP_CLEAN_PER_S = 0.10
         const val CLEAN_OVERHEAD = 1.3
+        /** Overhead past this, with congestion below what the links have shown they carry, marks a storm's cliff. */
+        const val STORMY_OVERHEAD = 1.2
         /** Ramp only while the links carry at least this share of the target. */
         const val APP_LIMITED_SHARE = 0.5
         const val SETTLE_MS = 30_000L
+        /** Capacity episodes this close together, at levels within [REPEAT_LEVEL_SPREAD] of each other, are the same limit. */
+        const val REPEAT_WINDOW_MS = 120_000L
+        const val REPEAT_LEVEL_SPREAD = 0.15
         /** Probing this far past where the last episode began, without trouble, means that cliff has moved. */
         const val REPROBE_ABOVE_LIMIT = 1.1
         /** Before any congestion, the "known limit" sits this far above the start bitrate. */
@@ -644,12 +842,14 @@ class BitrateController(
          */
         const val LINK_LOSS_MAX_SHARE = 0.7
         const val LINK_LOSS_MARGIN = 0.9
+        /** Links carrying less than this share of the stream don't count toward the congestion signal. */
+        const val SATURATION_MIN_SHARE = 0.05
         /** A link back within this long of a link-loss cut, with no congestion since, undoes the cut. */
         const val LINK_RETURN_MS = 10_000L
         private const val MAX_TRACKED_LINKS = 16
         private const val DELIVERED_TICKS = 4
-        /** NAK rate above this (with a reorder-tolerant receiver) stops the ramp; it never cuts by itself. */
-        const val NAK_HOLD_RATE = 0.015
+        /** Loss on the links carrying the stream above this stops the ramp; it never cuts by itself. */
+        const val LOSS_HOLD_RATE = 0.03
         private const val NAK_MIN_PACKETS = 50L
         private const val LOSS_TICKS = 8
         private const val LOSS_BUCKET_MS = 1_000L

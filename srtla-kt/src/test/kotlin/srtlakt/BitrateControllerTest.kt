@@ -98,15 +98,37 @@ class BitrateControllerTest {
     }
 
     @Test
-    fun `after an episode it settles under the cliff before probing again`() {
+    fun `after a storm it settles under the cliff before probing again`() {
         val c = controller()
         run(c, 1.0, queueMs = 20)
-        run(c, 0.25, queueMs = 400)
+        run(c, 0.25, queueMs = 400, overhead = 2.5)
         val limit = c.knownLimitBps
         run(c, 20.0, queueMs = 20)
         assertTrue(c.targetBps <= limit * 0.88, "settled under ~85% of the cliff: ${c.targetBps} vs $limit")
         run(c, 20.0, queueMs = 20) // past SETTLE_MS: probing resumes
         assertTrue(c.targetBps > limit * 0.88, "probing again: ${c.targetBps}")
+    }
+
+    @Test
+    fun `after running out of capacity it probes again without sitting out a settle`() {
+        // Past a capacity limit the queue rises and the ramp stops by itself; only a storm's cliff is worth avoiding.
+        val c = controller()
+        run(c, 1.0, queueMs = 20)
+        run(c, 0.25, queueMs = 400)
+        val limit = c.knownLimitBps
+        run(c, 20.0, queueMs = 20)
+        assertTrue(c.targetBps > limit * 0.88, "probing again: ${c.targetBps} vs $limit")
+    }
+
+    @Test
+    fun `a cut at the floor marks no cliff, so the limit never sticks there`() {
+        val c = controller()
+        run(c, 30.0, queueMs = 900) // down to the floor
+        assertEquals(1_000_000, c.targetBps)
+        run(c, 20.0, queueMs = 900) // still queueing at the floor: nothing to cut
+        assertTrue(c.lastAction.startsWith("hold (at floor"), c.lastAction)
+        run(c, 20.0, queueMs = 20)
+        assertTrue(c.targetBps > 1_600_000, "climbs straight back, no settle at the floor: ${c.targetBps}")
     }
 
     @Test
@@ -321,30 +343,46 @@ class BitrateControllerTest {
     }
 
     @Test
-    fun `a high NAK rate with a reorder-tolerant receiver holds, never cuts or probes`() {
+    fun `real loss on the links holds the ramp, NAKs alone don't`() {
+        // 5% NAKed but nothing lost (every packet's SRTLA ACK came back): reordering between links, so it ramps.
         val c = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000, receiverReorderTolerant = true)
         var naks = 0L
         var packets = 0L
         repeat(40) {
             now += 250
-            packets += 100; naks += 5 // 5% NAKed, none lost for good
+            packets += 100; naks += 5
             val tx = (c.targetBps * 1.15).toLong()
             c.update(now, stats(L(0, tx, tx, 20, naks = naks, packets = packets)), c.targetBps.toLong())
         }
-        assertEquals(3_000_000, c.targetBps, c.lastAction)
-        assertEquals("hold (loss)", c.lastAction)
         assertEquals(0.05, c.nakRate, 0.001)
-        // A stock receiver's NAKs are reordering noise: the same stream ramps.
-        val stock = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000)
-        naks = 0; packets = 0
+        assertTrue(c.targetBps > 3_000_000, c.lastAction)
+        // 5% really lost on the link (never acknowledged, though later packets were): holds, never cuts.
+        val lossy = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000, receiverReorderTolerant = true)
+        packets = 0
+        var lost = 0L
         repeat(40) {
             now += 250
-            packets += 100; naks += 5
-            val tx = (stock.targetBps * 1.15).toLong()
-            stock.update(now, stats(L(0, tx, tx, 20, naks = naks, packets = packets)), stock.targetBps.toLong())
+            packets += 100; lost += 5
+            val tx = (lossy.targetBps * 1.15).toLong()
+            lossy.update(now, statsLost(tx, packets, lost), lossy.targetBps.toLong())
         }
-        assertTrue(stock.targetBps > 3_000_000)
+        assertEquals(3_000_000, lossy.targetBps, lossy.lastAction)
+        assertEquals("hold (loss)", lossy.lastAction)
+        assertEquals(0.05, lossy.lossRate, 0.001)
     }
+
+    private fun statsLost(tx: Long, packets: Long, lost: Long) = SenderStats(
+        groupRegistered = true,
+        links = listOf(
+            LinkStats(
+                id = 0, label = "l0", phase = LinkPhase.CONNECTED, window = 20_000, inFlight = 0, rttMs = 50,
+                lastReceivedAgoMs = 0, txBitsPerSec = tx, packetsSent = packets, naks = 0, minRttMs = 50, queueDelayMs = 20,
+                deliveredBps = tx, ownInFlight = 100, capPackets = 50, lostPackets = lost,
+            ),
+        ),
+        totalTxBitsPerSec = tx,
+        droppedNoLink = 0,
+    )
 
     @Test
     fun `unrecovered loss of 1 percent for 3 s with a short queue cuts`() {
@@ -494,21 +532,45 @@ class BitrateControllerTest {
     }
 
     @Test
-    fun `delivery from links with room left can't prove a shortfall`() {
+    fun `one link queueing while another has room is the scheduler's problem, not a cut`() {
         val c = BitrateController(minBps = 500_000, maxBps = 6_000_000, startBps = 4_000_000)
         warm(c, 2.0)
-        // One link queues deep; the other has room (not full, short queue). Together they deliver little, but the
-        // light link was only given little.
-        fun congested() {
+        // One link queues deep; the other carries a real share with a short queue. The bond can still take more
+        // (the scheduler moves traffic to the light link), so nothing is cut.
+        val before = c.targetBps
+        repeat(8) {
             now += 250
             c.update(now, stats(L(0, 3_500_000, 1_000_000, 420), L(1, 1_100_000, 600_000, 20, full = false)), c.targetBps.toLong())
         }
-        val before = c.targetBps
-        congested()
-        val first = c.targetBps
-        assertEquals(before * 0.75, first.toDouble(), 1.0)
-        repeat(8) { congested() } // the queue holds at the same level
-        assertEquals(first, c.targetBps, "no delivery-driven cut: ${c.lastAction}")
+        assertTrue(c.targetBps >= before, "no cut: ${c.lastAction}")
+        // Both queueing: the bond is full, so it cuts.
+        repeat(2) {
+            now += 250
+            c.update(now, stats(L(0, 3_500_000, 1_000_000, 420), L(1, 1_100_000, 600_000, 300)), c.targetBps.toLong())
+        }
+        assertTrue(c.targetBps < before, "cut once every link queues: ${c.lastAction}")
+    }
+
+    @Test
+    fun `a helper far slower than the rest neither cuts nor stops the ramp`() {
+        // A 2%-share helper with a 1.5 s queue and every packet NAKed as reordering: the main link is clean.
+        val c = BitrateController(minBps = 500_000, maxBps = 6_000_000, startBps = 3_000_000, receiverReorderTolerant = true)
+        var naks = 0L
+        var mainPackets = 0L
+        var helperPackets = 0L
+        repeat(80) {
+            now += 250
+            val tx = (c.targetBps * 1.1).toLong()
+            mainPackets += tx / 8 / 1316 / 4
+            helperPackets += 5
+            naks += 5
+            c.update(
+                now,
+                stats(L(0, tx, tx, 15, packets = mainPackets, full = false), L(1, 100_000, 50_000, 1_500, naks = naks, packets = helperPackets)),
+                c.targetBps.toLong(),
+            )
+        }
+        assertEquals(6_000_000, c.targetBps, c.lastAction)
     }
 
     /** Wi-Fi (link 0) carries 60% of 1.15x the target, cellular the rest; [wifi] says whether Wi-Fi is up. */
@@ -544,7 +606,7 @@ class BitrateControllerTest {
     }
 
     @Test
-    fun `a link that comes back late, or after congestion, keeps the cut`() {
+    fun `a link that comes back late keeps the cut, one back soon is undone even after the rest congested`() {
         val late = BitrateController(minBps = 500_000, maxBps = 6_000_000, startBps = 4_000_000)
         repeat(8) { bond(late, wifi = true) }
         bond(late, wifi = false)
@@ -563,7 +625,10 @@ class BitrateControllerTest {
             congested.update(now, stats(L(0, 0, 0, connected = false), L(1, tx, tx / 2, 500)), congested.targetBps.toLong())
         }
         val after = congested.targetBps
+        // The survivor congested because it carried the missing link's traffic (a Wi-Fi stall looks just like this):
+        // once the link is back and the queue has drained, the cut is undone.
         bond(congested, wifi = true)
-        assertTrue(congested.targetBps <= after, "congestion since the loss: keep it (${congested.lastAction})")
+        assertTrue(congested.lastAction.startsWith("up (link back"), congested.lastAction)
+        assertTrue(congested.targetBps > after, "restored: ${congested.targetBps} vs $after")
     }
 }

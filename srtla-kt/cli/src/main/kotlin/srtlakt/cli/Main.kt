@@ -119,6 +119,9 @@ private fun describe(e: SrtlaEvent): String = when (e) {
     is SrtlaEvent.LinkUp -> "link up ${e.label}"
     is SrtlaEvent.LinkDown -> "link down ${e.label} (${e.reason})"
     is SrtlaEvent.LinkRefused -> "link refused ${e.label}"
+    is SrtlaEvent.LinkExcluded -> "link ${e.label} carries no data: ${e.reason}"
+    is SrtlaEvent.LinkReadmitted -> "link ${e.label} carries data again"
+    SrtlaEvent.LatencyTooLow -> "SRT latency too low for these links"
 }
 
 private fun hostPort(s: String): InetSocketAddress {

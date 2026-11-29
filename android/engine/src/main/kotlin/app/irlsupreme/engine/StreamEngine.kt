@@ -1015,14 +1015,18 @@ class StreamEngine(private val context: Context) {
         ctl.update(now, stats, if (comp.measuredBitrate > 0) media else ctl.targetBps.toLong())
         // The heat cap goes into the controller, so a congestion cut while warm cuts from what's really being sent.
         ctl.capAt(thermalCeiling)
-        val queue = stats.queueDelayMs
+        // The controller's own signal: the queue of the least-queued link carrying the stream. One link stalling isn't
+        // the bond backing up.
+        val queue = ctl.saturationQueueMs
         applyTarget(minOf(ctl.targetBps, thermalCeiling), ctl.lastAction, queue)
         updateDetail(now, comp)
         setWeakSignal(
             weak.update(
                 now,
                 atFloor = targetBitrate <= ctl.minBps * 21 / 20,
-                backedUp = queue > ctl.preset.backOffQueueMs,
+                // Backed up at the floor, and the links really can't carry even the floor right now: a backlog the
+                // links can drain clears by itself, and the card would only hide a picture that gets through.
+                backedUp = queue > ctl.preset.backOffQueueMs && ctl.deliveredMediaBps < ctl.minBps,
                 clear = queue < ctl.preset.rampQueueMs,
             ),
         )
@@ -1155,7 +1159,7 @@ class StreamEngine(private val context: Context) {
                 a?.usingCamera == true,
             ),
             abrAction = bondCtl?.lastAction ?: rtmpCtl?.lastAction ?: "",
-            queueMs = st?.queueDelayMs ?: out.queueDelayMs,
+            queueMs = bondCtl?.saturationQueueMs ?: st?.queueDelayMs ?: out.queueDelayMs,
             throughputBps = out.throughputBps,
             overhead = bondCtl?.overhead ?: 0.0,
             nakRate = bondCtl?.nakRate ?: 0.0,
@@ -1164,6 +1168,7 @@ class StreamEngine(private val context: Context) {
             overCapSent = st?.overCapSent ?: 0,
             droppedNoLink = st?.droppedNoLink ?: 0,
             droppedLocal = st?.droppedLocal ?: 0,
+            droppedLate = st?.droppedLate ?: 0,
             sendErrors = st?.sendErrors ?: 0,
             libraryDroppedFrames = bonded?.libraryDroppedFrames ?: 0,
             provenLinks = st?.provenLinks ?: 0,

@@ -18,6 +18,11 @@ data class SrtlaConfig(
      */
     val connTimeoutMs: Long = 4_000,
     /**
+     * The SRT latency the stream runs with. A packet that would reach the receiver too late to be played (or repaired
+     * by one resend) is never sent, and a link whose delay doesn't fit it carries no data.
+     */
+    val latencyMs: Int = 2_000,
+    /**
      * How long to wait for REG2 after sending REG1 before trying another link, before any round trip is known. Once a
      * link has an RTT the wait is 3 RTTs, but never below [reg2MinTimeoutMs] (a slow but working link would answer
      * late and leave its address tied to an orphan group on the receiver for ~10 s) nor above this.
@@ -32,7 +37,8 @@ data class SrtlaConfig(
     val silentProbeIntervalMs: Long = 250,
     val regErrBackoffMs: Long = 1_000,
     val regNakBackoffMs: Long = 5_000,
-    val maxInFlightLog: Int = 1_024,
+    /** Room for a whole latency's worth of packets at 6+ Mbps on one link (2 s x 6 Mbps / 1316 B is ~1140). */
+    val maxInFlightLog: Int = 2_048,
     /** Duplicate control packets from the receiver (it echoes SRT ACKs on every link) are dropped within this window. */
     val dedupWindowMs: Long = 500,
     /** On group loss, send the local SRT caller a SHUTDOWN so it reconnects at once (see onRegNgp). */
@@ -55,6 +61,11 @@ sealed interface SrtlaEvent {
     data class LinkUp(val linkId: Int, val label: String, val afterOutage: Boolean = false) : SrtlaEvent
     data class LinkDown(val linkId: Int, val label: String, val reason: String) : SrtlaEvent
     data class LinkRefused(val linkId: Int, val label: String) : SrtlaEvent
+    /** The link stays connected but carries no data ([reason]); [LinkReadmitted] when it does again. */
+    data class LinkExcluded(val linkId: Int, val label: String, val reason: String) : SrtlaEvent
+    data class LinkReadmitted(val linkId: Int, val label: String) : SrtlaEvent
+    /** No link's delay fits the SRT latency: the fastest carry the stream anyway, and packets will arrive late. */
+    data object LatencyTooLow : SrtlaEvent
 }
 
 data class LinkStats(
@@ -85,6 +96,11 @@ data class LinkStats(
      * link count as proven; the core always fills it in.
      */
     val proven: Boolean = phase == LinkPhase.CONNECTED,
+    /**
+     * The scheduler gives this link data: connected, proven, and its delay fits the SRT latency. A link that isn't
+     * usable carries no stream, so its queue and its leaving say nothing about the bond's capacity.
+     */
+    val usable: Boolean = proven,
     val priority: LinkPriority = LinkPriority.PRIMARY,
     /** Packets the OS refused to queue on this link's socket (send buffer full). */
     val localDrops: Long = 0,
@@ -92,6 +108,13 @@ data class LinkStats(
     val bytesSent: Long = 0,
     /** The socket send buffer the OS actually granted (Android clamps requests), 0 if unknown. */
     val sendBufferBytes: Int = 0,
+    /** Why the link carries no data (its delay doesn't fit the latency, or it keeps flapping); null when it does. */
+    val excludedReason: String? = null,
+    /**
+     * Packets the network lost on this link: never acknowledged, though later ones were. Unlike NAKs (which on a bond
+     * are mostly reordering between links with different delays), this is real loss.
+     */
+    val lostPackets: Long = 0,
 )
 
 data class SenderStats(
@@ -109,6 +132,8 @@ data class SenderStats(
     val clientSendDrops: Long = 0,
     /** The localhost socket's receive buffer the OS actually granted, 0 if unknown. */
     val clientReceiveBufferBytes: Int = 0,
+    /** Packets not sent because no link could get them to the receiver in time (they'd only arrive too late). */
+    val droppedLate: Long = 0,
 ) {
     val connectedLinks: Int get() = links.count { it.phase == LinkPhase.CONNECTED }
     /**
@@ -181,6 +206,10 @@ class SrtlaCore(
 
     private var droppedNoLink = 0L
     private var droppedLocal = 0L
+    private var droppedLate = 0L
+    /** The lowest base delay among the links carrying data, -1 when unknown: what a resend would take. */
+    private var bestBaseMs = -1L
+    private var latencyTooLow = false
     /** Between the caller's handshake induction and its first non-handshake packet. */
     private var clientHandshaking = false
     /** SRT control packets from the receiver held back during a handshake (see onSrtFromReceiver). */
@@ -287,14 +316,20 @@ class SrtlaCore(
             }
         }
         var overCap = false
-        var link = if (resend && config.steerResends) resendLink(seq, nowMs) else null
-        if (link == null) link = selectLink(nowMs, warm = seq != Srt.NO_SEQ && !resend)
+        val data = seq != Srt.NO_SEQ
+        // The caller's own control packets (ACKACK, keepalive, handshake) go on the quickest link: their round trip is
+        // how the caller measures RTT, and so how it decides which resends are still worth sending.
+        var link = if (!data) controlLink(nowMs) else if (resend && config.steerResends) resendLink(seq, nowMs) else null
+        if (link == null) link = selectLink(nowMs, warm = data && !resend)
         if (link == null) {
             link = leastLoadedLink(nowMs, null)
             overCap = link != null
         }
+        if (link == null && !data) link = anyConnectedLink(nowMs)
         if (link == null) {
-            droppedNoLink++
+            // Every link is full up to what it can deliver in time: sent now, the packet would only arrive too late,
+            // and queue in front of the packets after it. SRT resends it if there's room later.
+            if (data && anyConnected()) droppedLate++ else droppedNoLink++
             return
         }
         if (!out.toLink(link.id, buf, 0, len)) {
@@ -308,8 +343,12 @@ class SrtlaCore(
                 link = leastLoadedLink(nowMs, refused)
                 overCap = link != null
             }
-            if (link == null || !out.toLink(link.id, buf, 0, len)) {
-                link?.onRefused(nowMs)
+            if (link == null) {
+                if (data) droppedLate++ else droppedLocal++
+                return
+            }
+            if (!out.toLink(link.id, buf, 0, len)) {
+                link.onRefused(nowMs)
                 droppedLocal++
                 return
             }
@@ -335,7 +374,7 @@ class SrtlaCore(
             Srtla.TYPE_REG2 -> if (len == Srtla.REG2_LEN) onReg2(link, buf, nowMs, out)
             Srtla.TYPE_REG3 -> {
                 link.onProof(nowMs)
-                onReg3(link, out)
+                onReg3(link, nowMs, out)
             }
             Srtla.TYPE_REG_NGP -> onRegNgp(link, nowMs, out)
             Srtla.TYPE_REG_ERR -> {
@@ -370,7 +409,7 @@ class SrtlaCore(
                     } else {
                         for (i in 0 until linkList.size) {
                             val l = linkList[i]
-                            if (l !== link && l.onSrtlaAckSpecific(seq, nowMs)) break
+                            if (l !== link && l.onSrtlaAckSpecific(seq)) break
                         }
                     }
                     for (i in 0 until linkList.size) linkList[i].onSrtlaAckGlobal()
@@ -384,12 +423,16 @@ class SrtlaCore(
     /** Housekeeping: registration, keepalives, timeouts. Call every ~50–100 ms. */
     fun tick(nowMs: Long, out: SrtlaOutput) {
         for (l in linkList) {
-            if (l.phase == LinkPhase.CONNECTED && nowMs - l.lastProofMs > config.connTimeoutMs) {
-                markDown(l, if (nowMs - l.lastReceivedMs > config.connTimeoutMs) "timeout" else "uplink dead")
+            // A slow but working link proves itself late: three of its round trips, within 1-2x the base timeout.
+            val timeout = if (l.srttMs < 0) config.connTimeoutMs
+            else (3 * l.srttMs.toLong()).coerceIn(config.connTimeoutMs, 2 * config.connTimeoutMs)
+            if (l.phase == LinkPhase.CONNECTED && nowMs - l.lastProofMs > timeout) {
+                markDown(l, if (nowMs - l.lastReceivedMs > timeout) "timeout" else "uplink dead", nowMs)
             }
             l.updateRate(nowMs)
             l.updateDelivered(nowMs)
         }
+        updateFit(nowMs)
 
         if (!groupRegistered) {
             driveReg1(nowMs, out)
@@ -448,24 +491,29 @@ class SrtlaCore(
                 overCapSent = l.overCapSent,
                 proofAgoMs = l.proofAgoMs(nowMs),
                 proven = l.isProven(nowMs),
+                usable = l.isUsable(nowMs),
                 priority = l.priority,
                 localDrops = l.localDrops,
                 bytesSent = l.bytesSent,
                 sendBufferBytes = l.sendBufferBytes,
+                excludedReason = if (l.fallback) null else l.excludedReason,
+                lostPackets = l.lostOnLink,
             )
         }
         return SenderStats(
             groupRegistered, ls, ls.sumOf { it.txBitsPerSec }, droppedNoLink,
-            droppedLocal = droppedLocal, droppedDuringHandshake = droppedDuringHandshake,
+            droppedLocal = droppedLocal, droppedDuringHandshake = droppedDuringHandshake, droppedLate = droppedLate,
         )
     }
 
     // --- internals ---------------------------------------------------------------------------
 
     /**
-     * Classic SRTLA choice (best window score) among the links that are proven and under their in-flight cap, in the
-     * highest priority class that has one. With [warm], one in [SrtlaConfig.warmTrickleEvery] new packets goes to an
-     * idle link of a lower class instead (see [trickleLink]).
+     * Classic SRTLA choice (best window score) among the usable links under their in-flight cap that would get the
+     * packet there in time, in the highest priority class that has one. The score spreads load over every link in
+     * proportion to what it carries, which keeps each one's delay, rate and cap current for when it must carry more.
+     * With [warm], one in [SrtlaConfig.warmTrickleEvery] new packets goes to an idle link of a lower class instead
+     * (see [trickleLink]).
      */
     private fun selectLink(nowMs: Long, warm: Boolean): LinkState? {
         var best: LinkState? = null
@@ -473,7 +521,7 @@ class SrtlaCore(
             var bestScore = -1
             for (i in 0 until linkList.size) {
                 val l = linkList[i]
-                if (l.priority != p || l.phase != LinkPhase.CONNECTED || !l.isProven(nowMs) || l.atCap(nowMs)) continue
+                if (l.priority != p || !l.isUsable(nowMs) || l.atCap(nowMs) || !inTime(l, nowMs)) continue
                 val s = l.score()
                 if (s > bestScore) {
                     best = l; bestScore = s
@@ -497,51 +545,154 @@ class SrtlaCore(
         var best: LinkState? = null
         for (i in 0 until linkList.size) {
             val l = linkList[i]
-            if (l.priority <= active || l.phase != LinkPhase.CONNECTED || l.atCap(nowMs)) continue
+            if (l.priority <= active || !l.isUsable(nowMs) || l.atCap(nowMs) || !inTime(l, nowMs)) continue
             if (best == null || l.packetsSent < best.packetsSent) best = l
         }
         return best
     }
 
     /**
-     * Where to resend [seq]: the proven link with room that delivers soonest (base delay plus its current queue),
-     * preferring one that didn't carry it already, in the highest priority class that has one. A resend that goes
-     * back out on a slow or lossy link is often too late or lost again. Null when no link qualifies yet (no delay
-     * samples); the normal choice applies then.
+     * Where to resend [seq]: the usable link that delivers soonest (base delay plus its current queue), preferring
+     * one with room, then one that didn't carry it already, in the highest priority class that has one. A resend that
+     * goes back out on a slow or lossy link is often too late or lost again. A resend is worth more than a new packet
+     * (the receiver is already waiting for it), so a link at its cap still takes it if it arrives in time. Null when
+     * no link qualifies yet (no delay samples); the normal choice applies then.
      */
     private fun resendLink(seq: Int, nowMs: Long): LinkState? {
         var best: LinkState? = null
+        var bestRoom = false
         var bestCarried = true
         var bestCost = Long.MAX_VALUE
         for (i in 0 until linkList.size) {
             val l = linkList[i]
             val rtt = l.minRttMs
-            if (rtt < 0 || l.phase != LinkPhase.CONNECTED || !l.isProven(nowMs) || l.atCap(nowMs)) continue
+            if (rtt < 0 || !l.isUsable(nowMs) || l.isSilent(nowMs) || !inTime(l, nowMs)) continue
+            val room = !l.atCap(nowMs)
             val carried = l.hasSent(seq) || l.carried(seq)
             val cost = rtt + l.queueDelayMs(nowMs)
             val better = when {
                 best == null -> true
                 l.priority != best.priority -> l.priority < best.priority
+                room != bestRoom -> room
                 carried != bestCarried -> !carried
                 else -> cost < bestCost
             }
             if (better) {
-                best = l; bestCarried = carried; bestCost = cost
+                best = l; bestRoom = room; bestCarried = carried; bestCost = cost
+            }
+        }
+        return best
+    }
+
+    /** The quickest usable link that isn't silent, for the caller's control packets; null if none has a delay yet. */
+    private fun controlLink(nowMs: Long): LinkState? {
+        var best: LinkState? = null
+        var bestCost = Long.MAX_VALUE
+        for (i in 0 until linkList.size) {
+            val l = linkList[i]
+            val base = l.baseDelayMs()
+            if (base < 0 || !l.isUsable(nowMs) || l.isSilent(nowMs) || nowMs < l.refusedUntilMs) continue
+            val cost = base + l.queueDelayMs(nowMs)
+            if (cost < bestCost) {
+                best = l; bestCost = cost
             }
         }
         return best
     }
 
     /**
+     * Whether a packet sent on [l] now would reach the receiver in time to be played, with room for one resend if it
+     * is lost: the latency, less a round trip on the quickest link, less a margin. A link without figures yet passes.
+     */
+    private fun inTime(l: LinkState, nowMs: Long): Boolean {
+        val arrival = l.expectedArrivalMs(nowMs)
+        if (arrival < 0) return true
+        return arrival <= config.latencyMs - max(0L, bestBaseMs) - REPAIR_MARGIN_MS
+    }
+
+    /** Any connected link, least loaded first: control packets are tiny and must not be lost to a busy moment. */
+    private fun anyConnectedLink(nowMs: Long): LinkState? {
+        var best: LinkState? = null
+        for (i in 0 until linkList.size) {
+            val l = linkList[i]
+            if (l.phase != LinkPhase.CONNECTED) continue
+            if (best == null || lessLoaded(l, best, nowMs)) best = l
+        }
+        return best
+    }
+
+    private fun anyConnected(): Boolean {
+        for (i in 0 until linkList.size) if (linkList[i].phase == LinkPhase.CONNECTED) return true
+        return false
+    }
+
+    /**
+     * Excludes links whose delay doesn't fit the latency (or that keep flapping) and readmits them once they fit again
+     * (see [LinkState.updateFit]). When no connected link fits, the quickest (and any within 1.25x of its delay) carry
+     * the stream anyway.
+     */
+    private fun updateFit(nowMs: Long) {
+        var anyFits = false
+        var best = Long.MAX_VALUE
+        for (i in 0 until linkList.size) {
+            val l = linkList[i]
+            if (l.phase != LinkPhase.CONNECTED) {
+                l.fallback = false
+                continue
+            }
+            val was = l.excludedReason
+            l.updateFit(nowMs, config.latencyMs)
+            val now = l.excludedReason
+            if (was == null && now != null) onEvent(SrtlaEvent.LinkExcluded(l.id, l.label, now))
+            if (was != null && now == null) onEvent(SrtlaEvent.LinkReadmitted(l.id, l.label))
+            if (!l.isProven(nowMs)) continue
+            val base = l.baseDelayMs()
+            if (now == null) {
+                anyFits = true
+                if (base in 0 until best) best = base
+            }
+        }
+        var fallbackBest = Long.MAX_VALUE
+        if (!anyFits) {
+            for (i in 0 until linkList.size) {
+                val l = linkList[i]
+                val base = l.baseDelayMs()
+                if (l.isProven(nowMs) && base in 0 until fallbackBest) fallbackBest = base
+            }
+        }
+        val tooLow = !anyFits && fallbackBest != Long.MAX_VALUE
+        if (tooLow && !latencyTooLow) onEvent(SrtlaEvent.LatencyTooLow)
+        latencyTooLow = tooLow
+        for (i in 0 until linkList.size) {
+            val l = linkList[i]
+            val base = l.baseDelayMs()
+            l.fallback = tooLow && l.phase == LinkPhase.CONNECTED && base >= 0 && base <= fallbackBest * FALLBACK_SPREAD
+        }
+        bestBaseMs = when {
+            best != Long.MAX_VALUE -> best
+            tooLow -> fallbackBest
+            else -> -1L
+        }
+    }
+
+    /**
      * Every link is full (the stream exceeds what the bond carries right now): the least overdue link, then the one
-     * with the most relative room. Never a link whose ACKs have stopped, that has gone silent, or whose socket just
-     * refused a packet while another is still answering; higher classes first among equals.
+     * with the most relative room, among those that still get a packet there in time. Never a link whose ACKs have
+     * stopped, that has gone silent, or whose socket just refused a packet while another is still answering; higher
+     * classes first among equals. When no usable link can get it there in time, a connected one that has gone quiet
+     * for a moment (a Wi-Fi stall) takes it while its packets can still arrive in time: the stall releases them.
      */
     private fun leastLoadedLink(nowMs: Long, exclude: LinkState?): LinkState? {
         var best: LinkState? = null
         for (i in 0 until linkList.size) {
             val l = linkList[i]
-            if (l === exclude || l.phase != LinkPhase.CONNECTED) continue
+            if (l === exclude || !l.isUsable(nowMs) || !inTime(l, nowMs)) continue
+            if (best == null || lessLoaded(l, best, nowMs)) best = l
+        }
+        if (best != null) return best
+        for (i in 0 until linkList.size) {
+            val l = linkList[i]
+            if (l === exclude || l.phase != LinkPhase.CONNECTED || (l.excludedReason != null && !l.fallback) || !inTime(l, nowMs)) continue
             if (best == null || lessLoaded(l, best, nowMs)) best = l
         }
         return best
@@ -605,12 +756,13 @@ class SrtlaCore(
         }
     }
 
-    private fun onReg3(link: LinkState, out: SrtlaOutput) {
+    private fun onReg3(link: LinkState, nowMs: Long, out: SrtlaOutput) {
         if (link.phase == LinkPhase.CONNECTED) return
         if (!groupRegistered) return
         val alone = linkList.none { it.phase == LinkPhase.CONNECTED }
         link.phase = LinkPhase.CONNECTED
         link.resetCongestion()
+        link.onUp(nowMs)
         onEvent(SrtlaEvent.LinkUp(link.id, link.label, afterOutage = alone))
         // First link up after a group loss: now the caller's immediate re-handshake has a link to go out on.
         if (pendingClientReset) {
@@ -663,7 +815,7 @@ class SrtlaCore(
     fun onLinkFailed(linkId: Int, nowMs: Long, reason: String) {
         val l = links[linkId] ?: return
         if (l.phase == LinkPhase.DISCONNECTED) return
-        markDown(l, reason)
+        markDown(l, reason, nowMs)
         l.backoffUntilMs = nowMs + config.regRetryMs
     }
 
@@ -736,8 +888,9 @@ class SrtlaCore(
         return false
     }
 
-    private fun markDown(l: LinkState, reason: String) {
+    private fun markDown(l: LinkState, reason: String, nowMs: Long = LinkState.NEVER) {
         val wasConnected = l.phase == LinkPhase.CONNECTED
+        if (wasConnected && nowMs != LinkState.NEVER) l.onDown(nowMs)
         l.phase = LinkPhase.DISCONNECTED
         l.resetCongestion()
         l.lastRegSentMs = LinkState.NEVER
@@ -751,5 +904,9 @@ class SrtlaCore(
     private companion object {
         val PRIORITIES = LinkPriority.values()
         const val DEDUP_MAX = 256
+        /** Kept back from the latency for the receiver to notice a loss and ask for it (beyond one round trip). */
+        const val REPAIR_MARGIN_MS = 150L
+        /** With no link fitting the latency, links within this factor of the quickest one's delay still carry data. */
+        const val FALLBACK_SPREAD = 1.25
     }
 }

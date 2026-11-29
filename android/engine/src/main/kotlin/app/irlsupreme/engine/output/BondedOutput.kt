@@ -59,7 +59,9 @@ class BondedOutput(
     private val resume = ResumeDetector()
     private val sender = SrtlaSender(
         InetSocketAddress("127.0.0.1", 0),
-        SrtlaConfig(),
+        // The scheduler never sends a packet that would arrive too late for this latency, and keeps links whose delay
+        // doesn't fit it out of the stream.
+        SrtlaConfig(latencyMs = latencyMs),
         onEvent = { e ->
             val line = "srtla: ${describe(e)}"
             Log.i(TAG, line)
@@ -296,6 +298,9 @@ class BondedOutput(
                 localDrops = s?.localDrops ?: 0,
                 priority = (s?.priority ?: LinkPriority.PRIMARY).name.lowercase(),
                 bytesSent = s?.bytesSent ?: 0,
+                excluded = s?.excludedReason,
+                lostPackets = s?.lostPackets ?: 0,
+                baseRttMs = s?.minRttMs,
             )
         }.sortedBy { it.kind }
     }
@@ -322,6 +327,9 @@ class BondedOutput(
         is SrtlaEvent.LinkUp -> "link up ${e.label}"
         is SrtlaEvent.LinkDown -> "link down ${e.label} (${e.reason})"
         is SrtlaEvent.LinkRefused -> "link refused ${e.label}"
+        is SrtlaEvent.LinkExcluded -> "link ${e.label} carries no data: ${e.reason}"
+        is SrtlaEvent.LinkReadmitted -> "link ${e.label} carries data again"
+        SrtlaEvent.LatencyTooLow -> "SRT latency too low for these links: the quickest carry the stream anyway"
     }
 
     internal companion object {

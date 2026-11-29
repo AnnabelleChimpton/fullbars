@@ -80,6 +80,12 @@ data class LinkInfo(
     val priority: String = "primary",
     /** Bytes sent on this link since the stream started (its data use). */
     val bytesSent: Long = 0,
+    /** Why the scheduler keeps the stream off this link (its delay doesn't fit the latency, it keeps flapping); null when it carries it. */
+    val excluded: String? = null,
+    /** Packets the network lost on this link since the stream started (never acknowledged, though later ones were). */
+    val lostPackets: Long = 0,
+    /** Its base round trip with empty queues, from its data, ms; null before it carried any. */
+    val baseRttMs: Int? = null,
 )
 
 /**
@@ -277,7 +283,7 @@ data class EngineState(
     val audio: AudioCounters = AudioCounters(),
     /** Why the bitrate last changed, in the bitrate controller's own words (bonded or direct RTMP). */
     val abrAction: String = "",
-    /** The send backlog as time, ms: the bonded links' traffic-weighted queueing, or the RTMP client's queue. */
+    /** The send backlog as time, ms: bonded, the queue of the least-queued link carrying the stream (the bond's congestion signal); RTMP, the client's queue. */
     val queueMs: Int = 0,
     /** Direct RTMP: bits/s measured leaving the socket (0 for bonded). */
     val throughputBps: Long = 0,
@@ -295,6 +301,8 @@ data class EngineState(
     val droppedNoLink: Long = 0,
     /** Bonded: packets every link's socket refused (lost before leaving the phone). */
     val droppedLocal: Long = 0,
+    /** Bonded: packets not sent because no link could get them to the server in time (they'd only arrive too late). */
+    val droppedLate: Long = 0,
     /** Bonded: sends that failed with an error (a network gone). */
     val sendErrors: Long = 0,
     /** Bonded: frames the SRT client dropped from its own queue (it couldn't send them in time), video and audio. */
