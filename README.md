@@ -36,7 +36,8 @@ connection. For bonding and staying live through dropouts, set up a BRB server.
   stream key yourself. Test is the default: a Test stream goes to Twitch's bandwidth test, so nobody sees it, not
   even you. When you're ready, switch to Live.
 - **Combine connections.** Wi‑Fi, mobile data and a wired Ethernet adapter at once, bonded with SRTLA through your
-  own BRB server. If one connection drops, the others carry the stream.
+  own BRB server. If one connection drops, the others carry the stream, and a connection too slow to help is left
+  out instead of holding the others back.
 - **Stays live through dropouts.** If every connection goes, your BRB server puts your Signal lost card on stream
   after 1.5 seconds and holds the Twitch stream for up to 10 minutes. When you're back, your camera returns. When the
   connection is too weak for a moving picture, viewers see your Weak signal card and still hear you.
