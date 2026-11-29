@@ -70,7 +70,8 @@ enum class AlertSay(val title: String) {
 
 /**
  * What the streamer set for one kind, beyond its words and picture ([AlertStyles]): whether it shows at all, the
- * smallest one worth showing, how long it stays up and its colours. The defaults are how alerts have always been.
+ * smallest one worth showing, how long it stays up and its colours. The defaults are how alerts have always been;
+ * each kind's own defaults are [defaults] (Bits are said out loud from 100 bits).
  */
 data class AlertKindOptions(
     val on: Boolean = true,
@@ -90,7 +91,19 @@ data class AlertKindOptions(
     /** The smallest that's said, in [minimum]'s units; 0 says every one that shows. */
     val sayFrom: Long = 0,
 ) {
-    val isCustom: Boolean get() = this != AlertKindOptions()
+    /** Anything set beyond [k]'s own [defaults]. */
+    fun isCustom(k: AlertKind): Boolean = this != defaults(k)
+
+    companion object {
+        /**
+         * What [k] is with nothing stored. Bits: their thanks and message said out loud from 100 bits, as the old
+         * "Cheers with a message" switch did, so a 100-bit cheer is read without the streamer finding a setting.
+         */
+        fun defaults(k: AlertKind): AlertKindOptions =
+            if (k == AlertKind.BITS) AlertKindOptions(say = AlertSay.MESSAGE, sayFrom = BITS_SAY_FROM) else AlertKindOptions()
+
+        const val BITS_SAY_FROM = 100L
+    }
 }
 
 /** Every alert option: where and how big (all kinds), and each kind's own. */
@@ -99,7 +112,7 @@ data class AlertOptions(
     val size: AlertSize = AlertSize.NORMAL,
     val kinds: Map<AlertKind, AlertKindOptions> = emptyMap(),
 ) {
-    fun of(k: AlertKind): AlertKindOptions = kinds[k] ?: AlertKindOptions()
+    fun of(k: AlertKind): AlertKindOptions = kinds[k] ?: AlertKindOptions.defaults(k)
 }
 
 /** Whether an alert shows, and if not, why. */
@@ -316,6 +329,7 @@ object AlertOptionsCodec {
     )
 
     private fun decodeKind(r: SettingsReader, k: AlertKind): AlertKindOptions {
+        val d = AlertKindOptions.defaults(k)
         fun color(field: String): Int? = if (r.has(key(k, field))) AlertColors.opaque(r.int(key(k, field), 0)) else null
         return AlertKindOptions(
             on = r.bool(key(k, "on"), true),
@@ -329,13 +343,16 @@ object AlertOptionsCodec {
                 accent = enumOf(r.string(key(k, "accent")), AlertAccent.OFF),
                 accentColor = color("accent_color") ?: AlertColors.DEFAULT_ACCENT,
             ),
-            say = enumOf(r.string(key(k, "say")), AlertSay.OFF).let { if (it == AlertSay.MESSAGE && !hasMessage(k)) AlertSay.THANKS else it },
-            sayFrom = if (hasMinimum(k)) boundMinimum(k, r.long(key(k, "say_from"), 0)) else 0,
+            say = enumOf(r.string(key(k, "say")), d.say).let { if (it == AlertSay.MESSAGE && !hasMessage(k)) AlertSay.THANKS else it },
+            sayFrom = if (hasMinimum(k)) boundMinimum(k, r.long(key(k, "say_from"), d.sayFrom)) else 0,
         )
     }
 
-    /** Every key for [k] with its value; null removes the key, so a default takes no space. */
-    fun encodeKind(k: AlertKind, o: AlertKindOptions): Map<String, Any?> = mapOf(
+    /**
+     * Every key for [k] with its value; null removes the key, so a default ([AlertKindOptions.defaults]) takes no
+     * space. A value that differs from [k]'s default is stored even when it's the general one (Bits said Off, or from 0).
+     */
+    fun encodeKind(k: AlertKind, o: AlertKindOptions): Map<String, Any?> = AlertKindOptions.defaults(k).let { d -> mapOf(
         key(k, "on") to o.on.takeIf { !it },
         key(k, "min") to boundMinimum(k, o.minimum).takeIf { it > 0 && hasMinimum(k) },
         key(k, "skip_prime") to o.skipPrime.takeIf { it && k == AlertKind.SUB },
@@ -345,9 +362,9 @@ object AlertOptionsCodec {
         key(k, "text") to o.paint.text?.let(AlertColors::opaque),
         key(k, "accent") to o.paint.accent.takeIf { it != AlertAccent.OFF }?.name,
         key(k, "accent_color") to AlertColors.opaque(o.paint.accentColor).takeIf { it != AlertColors.DEFAULT_ACCENT },
-        key(k, "say") to o.say.takeIf { it != AlertSay.OFF }?.name,
-        key(k, "say_from") to boundMinimum(k, o.sayFrom).takeIf { it > 0 && hasMinimum(k) },
-    )
+        key(k, "say") to o.say.let { if (it == AlertSay.MESSAGE && !hasMessage(k)) AlertSay.THANKS else it }.takeIf { it != d.say }?.name,
+        key(k, "say_from") to boundMinimum(k, o.sayFrom).takeIf { it != d.sayFrom && hasMinimum(k) },
+    ) }
 
     fun encodeGlobal(place: AlertPlace, size: AlertSize): Map<String, Any?> = mapOf(
         PLACE to place.takeIf { it != AlertPlace.AUTO }?.name,
@@ -420,7 +437,7 @@ object AlertOptionsStore {
         update(ctx) { it.copy(size = size) }
     }
 
-    fun reset(ctx: Context, k: AlertKind) = setKind(ctx, k, AlertKindOptions())
+    fun reset(ctx: Context, k: AlertKind) = setKind(ctx, k, AlertKindOptions.defaults(k))
 
     private fun write(ctx: Context, values: Map<String, Any?>) = prefs(ctx).edit {
         values.forEach { (key, v) ->

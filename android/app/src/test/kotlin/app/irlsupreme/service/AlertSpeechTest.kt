@@ -45,6 +45,11 @@ class AlertSpeechTest {
         assertTrue(AlertFilter.says(cheer, o))
         assertFalse(AlertFilter.says(cheer.copy(bits = 99), o))
         assertFalse(AlertFilter.says(cheer, AlertKindOptions()))
+        // Bits' own default: said from 100 bits, so a 100-bit cheer is read and 99 isn't.
+        val bits = AlertKindOptions.defaults(AlertKind.BITS)
+        assertTrue(AlertFilter.says(cheer.copy(bits = 100), bits))
+        assertFalse(AlertFilter.says(cheer.copy(bits = 99), bits))
+        assertEquals("Thank you Sam for the 100 bits! you look amazing today", AlertSpeech.line(cheer.copy(bits = 100), bits.say))
         assertTrue(AlertFilter.says(TwitchAlert.Follow("f", "Sam"), AlertKindOptions(say = AlertSay.THANKS, sayFrom = 100)))
         assertTrue(AlertFilter.says(TwitchAlert.Tip("t", "Jo", "$4.20"), AlertKindOptions(say = AlertSay.THANKS, sayFrom = 400)))
         assertFalse(AlertFilter.says(TwitchAlert.Tip("t", "Jo", "$4.20"), AlertKindOptions(say = AlertSay.THANKS, sayFrom = 500)))
@@ -56,6 +61,6 @@ class AlertSpeechTest {
         assertEquals(AlertSay.THANKS, AlertOptionsCodec.normalize(AlertKind.RAID, AlertKindOptions(say = AlertSay.MESSAGE)).say)
         // A follow has no amount: its "from" isn't kept.
         assertEquals(0L, AlertOptionsCodec.normalize(AlertKind.FOLLOW, AlertKindOptions(say = AlertSay.THANKS, sayFrom = 50)).sayFrom)
-        assertEquals(emptyMap<String, Any?>(), AlertOptionsCodec.encodeKind(AlertKind.BITS, AlertKindOptions()).filterValues { it != null })
+        assertEquals(emptyMap<String, Any?>(), AlertOptionsCodec.encodeKind(AlertKind.BITS, AlertKindOptions.defaults(AlertKind.BITS)).filterValues { it != null })
     }
 }

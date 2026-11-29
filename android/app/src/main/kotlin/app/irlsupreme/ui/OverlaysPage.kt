@@ -138,7 +138,7 @@ fun OverlaysPage(c: SetupController, nav: Navigator) = PageScaffold("Overlays", 
         val alertCtx = androidx.compose.ui.platform.LocalContext.current
         val styles by AlertStyles.state(alertCtx).collectAsState()
         val options by AlertOptionsStore.state(alertCtx).collectAsState()
-        val custom = AlertKind.entries.count { k -> styles[k]?.isCustom == true || options.of(k).isCustom }
+        val custom = AlertKind.entries.count { k -> styles[k]?.isCustom == true || options.of(k).isCustom(k) }
         ValueRow(
             "Customize alerts",
             when {

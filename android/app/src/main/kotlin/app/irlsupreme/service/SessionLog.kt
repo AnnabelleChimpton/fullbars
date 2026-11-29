@@ -202,6 +202,11 @@ data class SessionStart(
     val device: String,
     /** The frame rate the streamer asked for (the config holds what the engine is asked to run). */
     val requestedFps: Int = config.fps,
+    /**
+     * The phone's own Wi-Fi as the stream starts (frequency, band, channel, standard; never names or addresses) and
+     * whether it can run a hotspot alongside; null when unknown.
+     */
+    val wifi: String? = null,
 )
 
 /** The log's words, kept apart from the file handling so they can be tested. */
@@ -262,7 +267,7 @@ internal object SessionLogText {
             "frame rate: ${c.fps} fps$fpsAsked; lip sync: offset ${signedMs(c.avOffsetNs / 1_000_000)}, automatic ${onOff(c.autoLipSync)}",
             "weak signal screen: ${onOff(c.autoWeakSignal)}",
             "app ${s.app}, ${s.device}",
-        )
+        ) + listOfNotNull(s.wifi?.let { "wifi: $it" })
     }
 
     /** Only the host of an RTMP URL: its path holds the stream key. */
@@ -318,6 +323,7 @@ internal object SessionLogText {
         if (l.hot) append(" hot")
         // Its queue, the server's resend requests per second, its in-flight cap and what went past it.
         append(" q ").append(l.queueMs).append("ms")
+        l.baseRttMs?.let { append(" base ").append(it).append("ms") }
         append(" nak ").append(String.format(Locale.ROOT, "%.1f", l.nakRate)).append("/s")
         append(" cap ").append(l.capPackets)
         if (l.overCap > 0) append(" over ").append(l.overCap)
@@ -325,6 +331,9 @@ internal object SessionLogText {
         append(" proof ").append(l.proofAgoMs?.let { "${it}ms" } ?: "never")
         if (l.priority != "primary") append(' ').append(l.priority)
         if (l.localDrops > 0) append(" drops ").append(l.localDrops)
+        if (l.lostPackets > 0) append(" lost ").append(l.lostPackets)
+        // Connected but kept out of the stream: say why, so a slow helper reads as handled, not as trouble.
+        l.excluded?.let { append(" excluded \"").append(it).append('"') }
         if (l.bytesSent > 0) append(" sent ").append(String.format(Locale.ROOT, "%.1f", l.bytesSent / 1_000_000.0)).append("MB")
     }
 

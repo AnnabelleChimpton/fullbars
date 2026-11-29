@@ -13,12 +13,12 @@ import app.irlsupreme.dji.CameraHotspot
  * about each new one through onReady. A hotspot that won't start is tried again every [RETRY_MS] (the user may turn
  * off their own hotspot, or Android may have refused while the app was briefly in the background), unless the phone
  * forbids hotspots: users hear each new reason through onFailed, then onReady once it works. Main thread only (the
- * hotspot's callbacks arrive there).
+ * hotspot's callbacks arrive there). [log]: lines for the session log (what was asked for, what came up, what failed).
  */
-class PhoneHotspot(context: Context) {
+class PhoneHotspot(context: Context, private val log: (String) -> Unit = {}) {
     private class User(val onReady: (CameraHotspot.Info) -> Unit, val onFailed: (String) -> Unit, val onLost: () -> Unit)
 
-    private val hotspot = CameraHotspot(context)
+    private val hotspot = CameraHotspot(context, log)
     private val main = Handler(Looper.getMainLooper())
     private var started = false
     private var stopped = false
@@ -48,6 +48,7 @@ class PhoneHotspot(context: Context) {
             onFailed = { why ->
                 if (stopped) return@start
                 val permanent = CameraHotspot.isPermanent(why)
+                log("camera hotspot: ${if (restarting) "restart" else "start"} failed ($why)")
                 if (!permanent) {
                     Log.w(TAG, "camera hotspot: ${if (restarting) "restart" else "start"} failed ($why); trying again in ${RETRY_MS / 1000} s")
                     main.postDelayed(::launch, RETRY_MS)
@@ -60,6 +61,7 @@ class PhoneHotspot(context: Context) {
             },
             onLost = {
                 if (stopped) return@start
+                log("camera hotspot lost; starting it again")
                 current = null
                 restarting = true
                 users.toList().forEach { it.onLost() }

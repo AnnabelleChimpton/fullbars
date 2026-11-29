@@ -240,9 +240,13 @@ class SettingsValuesTest {
             "From 5 · your sound",
             alertKindSummary(app.irlsupreme.service.AlertKind.TIP, k.copy(minimum = 500), false, app.irlsupreme.service.AlertSoundChoice.CUSTOM, true),
         )
-        assertEquals("No sound · custom look", alertKindSummary(app.irlsupreme.service.AlertKind.BITS, k, true, app.irlsupreme.service.AlertSoundChoice.NONE, false))
+        val bits = app.irlsupreme.service.AlertKindOptions.defaults(app.irlsupreme.service.AlertKind.BITS)
+        assertEquals("No sound · custom look", alertKindSummary(app.irlsupreme.service.AlertKind.BITS, bits, true, app.irlsupreme.service.AlertSoundChoice.NONE, false))
         // With Alert sounds off in Overlays, no kind's row talks about its sound.
-        assertEquals("Default", alertKindSummary(app.irlsupreme.service.AlertKind.BITS, k, false, app.irlsupreme.service.AlertSoundChoice.NONE, false, soundsOn = false))
+        assertEquals("Default", alertKindSummary(app.irlsupreme.service.AlertKind.BITS, bits, false, app.irlsupreme.service.AlertSoundChoice.NONE, false, soundsOn = false))
+        // Bits are said out loud by default: only turning that off or turning it on elsewhere is news.
+        assertEquals("Not said out loud", alertKindSummary(app.irlsupreme.service.AlertKind.BITS, bits.copy(say = app.irlsupreme.service.AlertSay.OFF), false, builtIn, false))
+        assertEquals("Said out loud", alertKindSummary(app.irlsupreme.service.AlertKind.RAID, k.copy(say = app.irlsupreme.service.AlertSay.THANKS), false, builtIn, false))
         assertEquals("", nearLimit(10, 80))
         assertEquals(" 76/80", nearLimit(76, 80))
     }

@@ -89,6 +89,11 @@ class SessionLogTest {
 
         val asked60 = SessionLogText.startLines(start(direct, test = false).copy(requestedFps = 60)).joinToString("\n")
         assertTrue(asked60, asked60.contains("frame rate: 30 fps (asked for 60, not offered here)"))
+
+        // The station Wi-Fi, when known, gets its own line; without it there's none.
+        assertFalse(d, d.contains("wifi:"))
+        val wifi = SessionLogText.startLines(start(direct, test = false).copy(wifi = "station 5500 MHz (5 GHz ch 100, DFS), Wi-Fi 6"))
+        assertEquals("wifi: station 5500 MHz (5 GHz ch 100, DFS), Wi-Fi 6", wifi.last())
     }
 
     @Test fun `a snapshot carries health, rates, links, mic and alerts`() {

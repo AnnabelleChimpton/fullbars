@@ -11,7 +11,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Binder
@@ -279,6 +281,7 @@ class StreamService : Service() {
             app = version,
             device = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}",
             requestedFps = requestedFps,
+            wifi = "${app.irlsupreme.dji.StationWifi.describe(this)}; ${app.irlsupreme.dji.StationWifi.concurrency(this)}",
         )
     }
 
@@ -384,6 +387,7 @@ class StreamService : Service() {
     private var keyframeJob: Job? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
     private var screenReceiver: BroadcastReceiver? = null
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
     /** The screen's state for the snapshots (any thread reads it). */
     @Volatile private var screenOn: Boolean? = null
     private val screenOffTime = TimeOn()
@@ -424,6 +428,40 @@ class StreamService : Service() {
             ContextCompat.registerReceiver(this, r, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         }
         if (startedTarget is OutputTarget.Bonded) startKeyframeBackstop(log)
+        startWifiWatch(log)
+    }
+
+    /**
+     * The phone's own Wi-Fi (the station) into [log] when its frequency changes: a roam to another channel, a drop, a
+     * new network. Only frequencies, never names ([app.irlsupreme.dji.StationWifi]). The hotspot isn't restarted to
+     * follow it: that would knock the camera and helpers off mid-stream for a guess. Main thread.
+     */
+    private fun startWifiWatch(log: SessionLog) {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        var last = app.irlsupreme.dji.StationWifi.describe(this)
+        fun check() {
+            val now = app.irlsupreme.dji.StationWifi.describe(this)
+            if (now != last) { last = now; log.line("wifi: now $now"); pocket?.stationChanged() }
+        }
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = check()
+            // Also every signal change: only a different frequency or set of networks is logged.
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = check()
+            // The lost network can still be listed for a moment: look again shortly after. The Pocket hears now: Android
+            // may already be moving the hotspot off the band the station kept it on.
+            override fun onLost(network: Network) {
+                pocket?.stationChanged()
+                main.postDelayed({ if (wifiCallback === this) check() }, 1_000)
+            }
+        }
+        // Wi-Fi without internet too: it shares the radio with the hotspot all the same.
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        runCatching { cm.registerNetworkCallback(request, cb, main) }
+            .onSuccess { wifiCallback = cb }
+            .onFailure { Log.w(TAG, "wifi watch failed: ${it.javaClass.simpleName}") }
     }
 
     private fun stopDeviceWatch() {
@@ -433,6 +471,8 @@ class StreamService : Service() {
         thermalListener = null
         screenReceiver?.let { runCatching { unregisterReceiver(it) } }
         screenReceiver = null
+        wifiCallback?.let { cb -> runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(cb) } }
+        wifiCallback = null
     }
 
     /** The battery's level, temperature and charging into the engine. A failed read leaves them unknown. */
@@ -659,7 +699,7 @@ class StreamService : Service() {
             HelperHotspotStatus.problem.value = ModReplies.NO_HOTSPOT_ON_WIFI
         }
         if (!forPocket && !forHelpers) return
-        val hs = PhoneHotspot(this).also { hotspot = it }
+        val hs = PhoneHotspot(this) { sessionLog?.line(it) }.also { hotspot = it }
         if (helpers == null || !forHelpers) return
         var keys: HotspotShare.Keys? = null
         // Called again with new details whenever Android restarts the hotspot mid-stream.

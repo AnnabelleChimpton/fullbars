@@ -56,8 +56,15 @@ class PocketLink(
     private val identity: String,
     private val onState: (PocketState) -> Unit,
 ) {
-    /** [hotspot]: the network is a hotspot (the phone's or Fullbars'), not a Wi‑Fi both join; it only changes words. */
-    class Settings(val ssid: String, val password: String, val url: String, val bitrateKbps: Int = 6000, val hotspot: Boolean = true)
+    /**
+     * [hotspot]: the network is a hotspot (the phone's or Fullbars'), not a Wi‑Fi both join; it only changes words.
+     * [resume]: the camera streamed earlier in this stream, so it may still be trying to carry on that livestream by
+     * itself (after its Wi-Fi went away), and is told to end it first.
+     */
+    class Settings(
+        val ssid: String, val password: String, val url: String, val bitrateKbps: Int = 6000, val hotspot: Boolean = true,
+        val resume: Boolean = false,
+    )
 
     private val thread = HandlerThread("dji-link").apply { start() }
     private val handler = Handler(thread.looper)
@@ -275,11 +282,11 @@ class PocketLink(
     }
 
     /** Write-without-response frames can be lost: each step is retried, draining any stale reply first. */
-    private fun request(frame: ByteArray, set: Int, id: Int, attempts: Int = 2): DjiMessage? {
+    private fun request(frame: ByteArray, set: Int, id: Int, attempts: Int = 2, timeoutMs: Long = STEP_TIMEOUT_MS): DjiMessage? {
         repeat(attempts) {
             synchronized(lock) { reply = null }
             write(frame)
-            await(set, id, STEP_TIMEOUT_MS)?.let { return it }
+            await(set, id, timeoutMs)?.let { return it }
             if (pairApproved && set == 0x07 && id == 0x45) return null
         }
         return null
@@ -300,7 +307,17 @@ class PocketLink(
             if (!paired) return fail("The Pocket 3 wasn't approved. Tap OK on it when it asks")
 
             emit(PocketState.Preparing)
-            val st1 = request(DjiCommands.prepareStage1(), 0x02, 0xE1)
+            // A Pocket 3 whose Wi-Fi went away mid-stream ignored "prepare" for 12–25 s afterwards (2026-11-28), most
+            // likely still carrying on its old livestream. The old link's stop goes out just before its Bluetooth
+            // closes and may be lost, so it's said again here; then "prepare" is asked every few seconds rather than
+            // twice in 16, so the camera is caught as soon as it listens.
+            val st1 = if (s.resume) {
+                val ended = request(DjiCommands.stopStream(), 0x02, 0x8E, attempts = 1, timeoutMs = RESUME_STOP_TIMEOUT_MS)
+                Log.i(TAG, "Pocket: resuming; stop ${if (ended != null) "answered" else "not answered"}")
+                request(DjiCommands.prepareStage1(), 0x02, 0xE1, attempts = RESUME_PREPARE_TRIES, timeoutMs = RESUME_PREPARE_TIMEOUT_MS)
+            } else {
+                request(DjiCommands.prepareStage1(), 0x02, 0xE1)
+            }
             if (st1 == null || st1.payload.isEmpty() || st1.payload[0].toInt() != 0) return fail("The Pocket 3 couldn't get its stream ready")
             request(DjiCommands.prepareStage2(), 0x02, 0x8E) ?: return fail("No answer from the Pocket 3 while getting ready")
 
@@ -326,6 +343,10 @@ class PocketLink(
         const val PIN = "fbrs"
         const val KEEPALIVE_MS = 1_000L
         const val STEP_TIMEOUT_MS = 8_000L
+        const val RESUME_STOP_TIMEOUT_MS = 2_000L
+        /** 7 × 4 s: about as long as the camera was seen ignoring it, asked often enough to catch it the moment it listens. */
+        const val RESUME_PREPARE_TRIES = 7
+        const val RESUME_PREPARE_TIMEOUT_MS = 4_000L
         const val PAIR_TIMEOUT_MS = 60_000L
         const val READY_TIMEOUT_MS = 15_000L
         const val NO_PERMISSION = "Allow Nearby devices so Fullbars can start your Pocket 3"

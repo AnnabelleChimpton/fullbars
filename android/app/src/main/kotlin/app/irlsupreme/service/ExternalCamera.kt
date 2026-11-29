@@ -42,9 +42,11 @@ object ExternalCamera {
         prefs(ctx).edit().putString("pocket_address", address).putString("pocket_name", name).apply()
 
     /**
-     * How the Pocket reaches the phone. The automatic private hotspot needs no setup but Android won't let an app
-     * pick its band, and on a OnePlus 12 it landed on 2.4 GHz channel 1 (20 MHz, Wi-Fi 4): the Pocket fell seconds
-     * behind even at 3.5 Mbps. The phone's own hotspot ran on 5 GHz Wi-Fi 6.
+     * How the Pocket reaches the phone. [PRIVATE] is Fullbars' own hotspot ([app.irlsupreme.dji.CameraHotspot]): no
+     * setup, and on Android 16+ it asks for 5 GHz (on the phone's own Wi-Fi channel when that's a 5 GHz channel a
+     * hotspot may share). Older Android picks the band itself, and on a OnePlus 12 it landed on 2.4 GHz channel 1
+     * (20 MHz, Wi-Fi 4): the Pocket fell seconds behind even at 3.5 Mbps. [PHONE_HOTSPOT] is the phone's own hotspot,
+     * set up by the streamer; [WIFI] a Wi-Fi network the phone and the camera are both on.
      */
     enum class CameraNet { PHONE_HOTSPOT, WIFI, PRIVATE }
 

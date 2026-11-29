@@ -14,15 +14,35 @@ class AlertOptionsCodecTest {
         assertEquals(AlertPlace.AUTO, o.place)
         assertEquals(AlertSize.NORMAL, o.size)
         for (k in AlertKind.entries) {
-            assertEquals(AlertKindOptions(), o.of(k))
-            assertFalse(o.of(k).isCustom)
+            assertEquals(AlertKindOptions.defaults(k), o.of(k))
+            assertFalse(o.of(k).isCustom(k))
+            assertEquals(AlertKindOptions.defaults(k), AlertOptions().of(k))
         }
-        assertEquals(AlertKindOptions(), AlertOptions().of(AlertKind.RAID))
+        assertEquals(AlertKindOptions(), o.of(AlertKind.RAID))
+    }
+
+    @Test fun `Bits are said with their message from 100 bits unless the streamer changes it`() {
+        val bits = decode(emptyMap()).of(AlertKind.BITS)
+        assertEquals(AlertSay.MESSAGE, bits.say)
+        assertEquals(100L, bits.sayFrom)
+        // Every other kind stays quiet by default.
+        for (k in AlertKind.entries - AlertKind.BITS) assertEquals(AlertSay.OFF, decode(emptyMap()).of(k).say)
+        // The general defaults are a change for Bits, and are stored as one.
+        assertTrue(AlertKindOptions().isCustom(AlertKind.BITS))
+        assertFalse(AlertKindOptions().isCustom(AlertKind.RAID))
+        val off = AlertKindOptions.defaults(AlertKind.BITS).copy(say = AlertSay.OFF)
+        assertEquals(mapOf<String, Any?>("alert_bits_say" to "OFF"), AlertOptionsCodec.encodeKind(AlertKind.BITS, off).filterValues { it != null })
+        assertEquals(off, AlertOptionsCodec.normalize(AlertKind.BITS, off))
+        val everyCheer = AlertKindOptions.defaults(AlertKind.BITS).copy(sayFrom = 0)
+        assertEquals(mapOf<String, Any?>("alert_bits_say_from" to 0L), AlertOptionsCodec.encodeKind(AlertKind.BITS, everyCheer).filterValues { it != null })
+        assertEquals(everyCheer, AlertOptionsCodec.normalize(AlertKind.BITS, everyCheer))
+        assertTrue(everyCheer.isCustom(AlertKind.BITS))
     }
 
     @Test fun `an install from before keeps its words and gets the defaults for the rest`() {
         val o = decode(mapOf("alert_raid_label" to "Incoming", "alert_raid_message" to "{name} is here", "alerts_on" to true))
         assertEquals(AlertKindOptions(), o.of(AlertKind.RAID))
+        assertEquals(AlertKindOptions.defaults(AlertKind.BITS), o.of(AlertKind.BITS))
     }
 
     @Test fun `what's stored reads back`() {
@@ -42,7 +62,7 @@ class AlertOptionsCodecTest {
     }
 
     @Test fun `defaults take no space`() {
-        for (k in AlertKind.entries) assertTrue(AlertOptionsCodec.encodeKind(k, AlertKindOptions()).values.all { it == null })
+        for (k in AlertKind.entries) assertTrue(AlertOptionsCodec.encodeKind(k, AlertKindOptions.defaults(k)).values.all { it == null })
         assertTrue(AlertOptionsCodec.encodeGlobal(AlertPlace.AUTO, AlertSize.NORMAL).values.all { it == null })
     }
 
@@ -76,8 +96,9 @@ class AlertOptionsCodecTest {
     @Test fun `options that don't apply to a kind are dropped`() {
         val follow = AlertOptionsCodec.normalize(AlertKind.FOLLOW, AlertKindOptions(minimum = 50, skipPrime = true, resubMonths = 4))
         assertEquals(AlertKindOptions(), follow)
-        val bits = AlertOptionsCodec.normalize(AlertKind.BITS, AlertKindOptions(minimum = 50, skipPrime = true))
-        assertEquals(AlertKindOptions(minimum = 50), bits)
+        val bitsDefault = AlertKindOptions.defaults(AlertKind.BITS)
+        val bits = AlertOptionsCodec.normalize(AlertKind.BITS, bitsDefault.copy(minimum = 50, skipPrime = true))
+        assertEquals(bitsDefault.copy(minimum = 50), bits)
         val colour = AlertOptionsCodec.normalize(AlertKind.TIP, AlertKindOptions(paint = AlertPaint(plate = 0x00ABCDEF)))
         assertEquals(0xFFABCDEF.toInt(), colour.paint.plate)
     }

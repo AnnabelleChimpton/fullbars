@@ -147,7 +147,9 @@ internal fun alertKindSummary(
             sound == AlertSoundChoice.NONE -> add("no sound")
         }
         if (lookCustom || o.paint != AlertPaint()) add("custom look")
-        if (o.say != AlertSay.OFF) add("said out loud")
+        // Against the kind's own default: Bits are said out loud unless turned off.
+        val d = AlertKindOptions.defaults(kind)
+        if (o.say != d.say) add(if (o.say == AlertSay.OFF) "not said out loud" else "said out loud")
     }
     return if (parts.isEmpty()) "Default" else parts.joinToString(" · ").replaceFirstChar { it.uppercase() }
 }
@@ -236,7 +238,7 @@ private fun AlertKindSettings(kind: AlertKind, o: AlertKindOptions, soundsOn: Bo
     PictureSection(kind, t)
     ColorsSection(kind, tier, o.paint) { set(o.copy(paint = it)) }
 
-    if (t.isCustom || o.isCustom) {
+    if (t.isCustom || o.isCustom(kind)) {
         Spacer(Modifier.height(16.dp))
         Hairline()
         FbButton(

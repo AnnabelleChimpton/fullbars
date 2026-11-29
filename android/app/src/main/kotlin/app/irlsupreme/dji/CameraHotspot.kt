@@ -8,6 +8,7 @@ import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiSsid
 import android.util.SparseIntArray
+import androidx.core.util.size
 import app.irlsupreme.service.SecretStore
 import java.security.SecureRandom
 import android.os.Build
@@ -22,7 +23,10 @@ import java.net.NetworkInterface
  * camera over Bluetooth, and the user never sees either.
  *
  * On Android 16+ the app asks for 5 GHz: left to itself Android puts this hotspot on 2.4 GHz channel 1, too slow
- * for the Pocket's video (OnePlus 12: 5 GHz gave channel 40, 80 MHz, Wi-Fi 6). It also asks for a fixed name and
+ * for the Pocket's video (OnePlus 12: 5 GHz gave channel 40, 80 MHz, Wi-Fi 6). When the phone's own Wi-Fi is on a
+ * 5 GHz channel a hotspot may share ([WifiChannels.pinFor]), it asks for that same channel first, so one radio isn't
+ * switching between two channels (a guess at the Wi-Fi stalls seen while the hotspot ran; the session log has the
+ * station's frequency and what was asked, to check). It also asks for a fixed name and
  * password of its own (kept in [SecretStore]) so the camera and helper phones can rejoin the same network; Android
  * 16.0 accepts that request but ignores it (a new "AndroidShare_NNNN" each time), so [fixedName] reports what Android
  * actually did. Older Android, or a phone that refuses 5 GHz: Android picks everything.
@@ -33,14 +37,14 @@ import java.net.NetworkInterface
  * Android only starts one while the app is in the foreground (WifiServiceImpl checks), so it's started when the user
  * taps Go live and kept for the whole stream; Android tears it down if the app process dies.
  */
-class CameraHotspot(private val context: Context) {
+class CameraHotspot(private val context: Context, private val log: (String) -> Unit = {}) {
     /** [security]: SoftApConfiguration's security type (helper phones need it to join). */
     class Info(val ssid: String, val password: String, val address: String, val staApConcurrent: Boolean, val security: Int)
 
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     private val main = Handler(Looper.getMainLooper())
 
-    /** For the log and the Inspector: "5 GHz, fixed name", "5 GHz" or "Android's choice". */
+    /** For the log and the Inspector: "5 GHz ch 36, fixed name", "5 GHz ch 36", "5 GHz, fixed name", "5 GHz" or "Android's choice". */
     var mode = ""
         private set
 
@@ -51,11 +55,16 @@ class CameraHotspot(private val context: Context) {
     @SuppressLint("MissingPermission") // NEARBY_WIFI_DEVICES is requested before the stream starts
     fun start(onReady: (Info) -> Unit, onFailed: (String) -> Unit, onLost: (String) -> Unit = {}) {
         stopping = false
-        // Best first: 5 GHz with a fixed name, then 5 GHz alone, then whatever Android picks.
+        // Best first: the station's own 5 GHz channel (with a fixed name, then without), then 5 GHz on a channel Android
+        // picks (the same two), then whatever Android picks. Never 2.4 GHz on purpose: too slow for the Pocket.
+        val pin = if (Build.VERSION.SDK_INT >= 36) channelToPin() else null
         val tries = buildList {
             if (Build.VERSION.SDK_INT >= 36) {
-                runCatching { fixedConfig(withName = true) }.getOrNull()?.let { add("5 GHz, fixed name" to it) }
-                runCatching { fixedConfig(withName = false) }.getOrNull()?.let { add("5 GHz" to it) }
+                for (ch in listOfNotNull(pin, 0)) {
+                    val band = if (ch == 0) "5 GHz" else "5 GHz ch $ch"
+                    runCatching { fixedConfig(withName = true, channel = ch) }.getOrNull()?.let { add("$band, fixed name" to it) }
+                    runCatching { fixedConfig(withName = false, channel = ch) }.getOrNull()?.let { add(band to it) }
+                }
             }
             add("Android's choice" to null)
         }.distinctBy { it.first }
@@ -66,21 +75,61 @@ class CameraHotspot(private val context: Context) {
             val (name, cfg) = tries[i]
             mode = name
             if (i == tries.lastIndex) launch(cfg, onReady, onFailed, onLost)
-            else launch(cfg, onReady, { reason -> Log.w(TAG, "camera hotspot: $name refused ($reason)"); next(i + 1) }, onLost)
+            else launch(cfg, onReady, { reason ->
+                Log.w(TAG, "camera hotspot: $name refused ($reason)")
+                log("camera hotspot: $name refused ($reason)")
+                next(i + 1)
+            }, onLost)
         }
         next(0)
     }
 
     /**
-     * 5 GHz, plus a fixed WPA2 name and password where Android has the setters (public from API 36.1; called by
-     * reflection so the app still builds against API 36). WPA2 because cameras (the Pocket 3 included) may not speak
-     * WPA3. The Pocket 3 does 5.15–5.25 and 5.725–5.85 GHz; Android avoids the radar channels in between for hotspots.
+     * The 5 GHz channel to ask for first: the station's own ([WifiChannels.pinFor]), unless Android says it won't take a
+     * hotspot there. Null: 5 GHz on a channel Android picks. Logs what it chose and why.
      */
     @androidx.annotation.RequiresApi(36)
-    private fun fixedConfig(withName: Boolean): SoftApConfiguration? {
+    private fun channelToPin(): Int? {
+        val stationMhz = StationWifi.primaryMhz(context)
+        val station = stationMhz?.let { "station ${WifiChannels.describe(it)}" } ?: "no station Wi-Fi"
+        val pin = WifiChannels.pinFor(stationMhz)
+        if (pin == null) {
+            log("camera hotspot: $station: asking for 5 GHz, Android picks the channel")
+            return null
+        }
+        // Asked before trying, where Android can answer. Its check refuses a configuration without a name, so it's
+        // asked with the fixed name (API 36.1+), and about the same configuration on any 5 GHz channel too: only a
+        // refusal of the channel itself skips it. Unanswered, or refused either way: just try (a refusal falls back).
+        val wm = context.applicationContext.getSystemService(WifiManager::class.java)
+        val verdict = runCatching {
+            val onPin = fixedConfig(withName = true, channel = pin)
+            val anyChannel = fixedConfig(withName = true, channel = 0)
+            if (onPin == null || anyChannel == null) null
+            else wm.validateSoftApConfiguration(onPin) to wm.validateSoftApConfiguration(anyChannel)
+        }.getOrNull()
+        val check = when {
+            verdict == null -> "not checked first"
+            verdict.first -> "Android's check agrees"
+            verdict.second -> {
+                log("camera hotspot: $station: Android won't take a hotspot on ch $pin; asking for 5 GHz, Android picks the channel")
+                return null
+            }
+            else -> "Android's check refuses any channel, trying anyway"
+        }
+        log("camera hotspot: $station: asking for the same channel (5 GHz ch $pin) first ($check)")
+        return pin
+    }
+
+    /**
+     * 5 GHz ([channel], or 0 for one Android picks), plus a fixed WPA2 name and password where Android has the setters
+     * (public from API 36.1; called by reflection so the app still builds against API 36). WPA2 because cameras (the
+     * Pocket 3 included) may not speak WPA3. The Pocket 3 does 5.15–5.25 and 5.725–5.85 GHz; Android avoids the radar channels in between for hotspots.
+     */
+    @androidx.annotation.RequiresApi(36)
+    private fun fixedConfig(withName: Boolean, channel: Int): SoftApConfiguration? {
         val b = SoftApConfiguration.Builder()
-            // Band 5 GHz, channel 0: Android picks the clearest 5 GHz channel.
-            .setChannels(SparseIntArray().apply { put(SoftApConfiguration.BAND_5GHZ, 0) })
+            // Band 5 GHz on [channel]; channel 0: Android picks the clearest 5 GHz channel.
+            .setChannels(SparseIntArray().apply { put(SoftApConfiguration.BAND_5GHZ, channel) })
         if (!withName) return b.build()
         val setSsid = runCatching { b.javaClass.getMethod("setWifiSsid", WifiSsid::class.java) }.getOrNull()
         val setPass = runCatching { b.javaClass.getMethod("setPassphrase", String::class.java, Int::class.javaPrimitiveType) }.getOrNull()
@@ -109,10 +158,25 @@ class CameraHotspot(private val context: Context) {
         try {
             val callback = object : WifiManager.LocalOnlyHotspotCallback() {
                 private var up = false
+                /** This hotspot's own reservation: [reservation] may already be a newer hotspot's. */
+                private var mine: WifiManager.LocalOnlyHotspotReservation? = null
+
+                /**
+                 * Closes this hotspot's reservation now, while it's still the newest request. Left to the garbage
+                 * collector, its finalizer closes it later, and a close stops whatever local-only hotspot the app has
+                 * then (Android keys them by process), so it silently killed the restarted one (2026-11-28: 3 s after
+                 * the restart, no callback, and the Pocket kept trying a network that was gone).
+                 */
+                private fun release() {
+                    val r = mine ?: return
+                    mine = null
+                    runCatching { r.close() }
+                    if (reservation === r) reservation = null
+                }
 
                 private fun lost(why: String) {
                     up = false
-                    reservation = null
+                    release()
                     if (stopping) return
                     Log.w(TAG, "camera hotspot lost: $why")
                     onLost(why)
@@ -123,13 +187,14 @@ class CameraHotspot(private val context: Context) {
                     // so close it here, or it outlives the stream and every later go-live fails "already running".
                     if (stopping) { runCatching { r.close() }; return }
                     up = true
+                    mine = r
                     reservation = r
                     val got = r.softApConfiguration
                     @Suppress("DEPRECATION")
                     val ssid = (if (Build.VERSION.SDK_INT >= 33) got.wifiSsid?.toString()?.trim('"') else got.ssid) ?: ""
                     val pass = got.passphrase ?: ""
                     fixedName = cfg != null && ssid == requestedSsid
-                    if (cfg != null && !fixedName) mode = "5 GHz"
+                    if (cfg != null && !fixedName) mode = mode.removeSuffix(", fixed name")
                     // The hotspot's interface gets its address a moment after onStarted: look for the new one.
                     fun find(tries: Int) {
                         if (stopping) return // stop() already closed the reservation
@@ -143,18 +208,24 @@ class CameraHotspot(private val context: Context) {
                                 Log.w(TAG, "camera hotspot: no address; interfaces ${ipv4ByInterface().keys}, Wi-Fi clients ${wifiClientInterfaces()}")
                                 // Let it go: holding a hotspot we can't use makes every retry fail as "already running".
                                 up = false
-                                runCatching { r.close() }
-                                reservation = null
+                                release()
                                 onFailed("The phone's hotspot started but has no address")
                             }
                         }
                     }
-                    Log.i(TAG, "camera hotspot up: $mode, \"$ssid\", security ${got.securityType} (STA+AP concurrent: $concurrent)")
+                    // What Android reports this hotspot asked for: there's no public way to read the channel it got.
+                    val asked = WifiChannels.describeRequest(
+                        WifiChannels.softApBands(got.channels.let { c -> List(c.size) { c.keyAt(it) to c.valueAt(it) } }),
+                    )
+                    // Never its name or password: logcat and the session log both stay free of them.
+                    Log.i(TAG, "camera hotspot up: $mode, asked for $asked, security ${got.securityType} (STA+AP concurrent: $concurrent)")
+                    log("camera hotspot up: $mode; asked for $asked")
                     find(20)
                 }
 
+                // Never clears [reservation] unless it's this hotspot's: a late call here mustn't drop a newer one.
                 override fun onStopped() {
-                    if (up) lost("stopped") else reservation = null
+                    if (up) lost("stopped") else release()
                 }
 
                 // Worded for anyone using it (the camera, helper phones): the Pocket and the live screen show these.
