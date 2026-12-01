@@ -107,6 +107,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.irlsupreme.engine.Facing
 import app.irlsupreme.engine.SessionSummary
 import app.irlsupreme.engine.audio.PcmClip
 import app.irlsupreme.service.ExternalCamera
@@ -347,15 +348,15 @@ private fun FirstRun(c: SetupController, nav: Navigator, reduced: Boolean) {
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(firstRunDefaults(c.cameraKind, c.quality), style = FbType.help, color = colors.text2, modifier = Modifier.weight(1f))
+        Text(firstRunDefaults(c.cameraKind, c.quality, usb = c.startFacing == Facing.USB), style = FbType.help, color = colors.text2, modifier = Modifier.weight(1f))
         FbButton("Settings", onClick = { nav.open(Screen.SETTINGS) }, kind = FbButtonKind.Text)
     }
 }
 
 /** What a first stream would use, in one line: "Starts with the phone camera at 1080p. Change it in Settings." */
-internal fun firstRunDefaults(kind: ExternalCamera.Kind, quality: Quality): String {
+internal fun firstRunDefaults(kind: ExternalCamera.Kind, quality: Quality, usb: Boolean = false): String {
     val camera = when (kind) {
-        ExternalCamera.Kind.PHONE -> "the phone camera"
+        ExternalCamera.Kind.PHONE -> if (usb) "a USB camera" else "the phone camera"
         ExternalCamera.Kind.POCKET -> "your Pocket 3"
         ExternalCamera.Kind.RTMP -> "your other camera"
     }

@@ -388,7 +388,7 @@ class StreamEngine(private val context: Context) {
         return true
     }
 
-    /** Front or back phone camera. Remembered for later streams; the engine reports the one really in use. */
+    /** Back, front or USB camera. Remembered for later streams; the engine reports the one really in use. */
     fun setCameraFacing(facing: Facing) {
         this.facing = facing
         compositor?.setCameraFacing(facing)
@@ -1138,6 +1138,7 @@ class StreamEngine(private val context: Context) {
             previewPaused = comp.previewPaused,
             cameraFacing = comp.cameraFacing,
             captions = captionStatus,
+            usbCamera = comp.usbCamera,
             zoomRatio = comp.zoomRatio,
             micMuted = a?.muted == true,
             liveSinceMs = liveSinceMs,

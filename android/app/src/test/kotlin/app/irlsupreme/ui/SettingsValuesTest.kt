@@ -36,6 +36,13 @@ class SettingsValuesTest {
     @Test fun `start on offers front, then back, in one word each`() {
         assertEquals("Front", facingTitle(Facing.FRONT))
         assertEquals("Back", facingTitle(Facing.BACK))
+        assertEquals("USB camera", facingTitle(Facing.USB))
+    }
+
+    @Test fun `the USB camera row says whether one is plugged in, and what happens if not`() {
+        assertTrue(usbCameraNote(supported = true, pluggedIn = true).startsWith("Plugged in now."))
+        assertTrue(usbCameraNote(supported = true, pluggedIn = false).contains("Until one's plugged in, the back camera."))
+        assertTrue(usbCameraNote(supported = false, pluggedIn = false).contains("doesn't say it supports USB cameras"))
     }
 
     @Test fun `combine row says ready, never the address`() {

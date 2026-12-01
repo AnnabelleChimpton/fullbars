@@ -313,11 +313,22 @@ internal fun pillSlot(widthDp: Float, reserveEndDp: Float = 0f): Float = (widthD
 /** The flip button's 48dp target plus the 8dp gap before it: what the pill's row gives up while it shows. */
 internal const val FLIP_RESERVE_DP = 56f
 
-/** The other phone camera. */
-internal fun flipped(f: Facing): Facing = if (f == Facing.FRONT) Facing.BACK else Facing.FRONT
+/** The next camera for the flip key: back, then front, then the USB camera when one is plugged in ([usb]), then back. */
+internal fun flipped(f: Facing, usb: Boolean = false): Facing = when (f) {
+    Facing.BACK -> Facing.FRONT
+    Facing.FRONT -> if (usb) Facing.USB else Facing.BACK
+    Facing.USB -> Facing.BACK
+}
 
-/** What TalkBack says after a flip to [f]: the side now in use, not the action. */
-internal fun facingSpoken(f: Facing): String = if (f == Facing.FRONT) "Front camera" else "Back camera"
+/** The camera in a word, for the Scenes sheet's Flip row ("Back", "Front", "USB"). */
+internal fun facingShort(f: Facing): String = when (f) {
+    Facing.BACK -> "Back"
+    Facing.FRONT -> "Front"
+    Facing.USB -> "USB"
+}
+
+/** What TalkBack says after a flip to [f]: the camera now in use, not the action. */
+internal fun facingSpoken(f: Facing): String = "${facingShort(f)} camera"
 
 /**
  * The camera to switch to as a stream starts, or null to leave it: the "Start on" choice ([preferred]) when the phone

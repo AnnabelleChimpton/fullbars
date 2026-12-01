@@ -209,7 +209,12 @@ enum class Scene {
 /** The mic's real state: [UNAVAILABLE] couldn't open, [FAILING] stopped delivering, [SILENCED] delivers only zeros. */
 enum class AudioInput { OK, UNAVAILABLE, FAILING, SILENCED }
 
-enum class Facing { BACK, FRONT }
+/**
+ * Which camera the phone films with: its back or front camera, or [USB], a webcam or HDMI capture adapter plugged into
+ * the USB-C port (Android's external camera support: not every phone has it). [USB] falls back to [BACK] while none
+ * is plugged in.
+ */
+enum class Facing { BACK, FRONT, USB }
 
 /**
  * [CONNECTING] covers every try before the stream first reached the server (with [EngineState.reconnectAttempt]
@@ -246,8 +251,10 @@ data class EngineState(
     val thermalRung: Int = 0,
     /** The preview is paused to save heat (the stream itself carries on). */
     val previewPaused: Boolean = false,
-    /** The phone camera in use (the back one if the phone has no front camera). */
+    /** The camera in use (the back one if the phone has no front camera, or no USB camera is plugged in). */
     val cameraFacing: Facing = Facing.BACK,
+    /** A USB camera is plugged in and Android offers it. */
+    val usbCamera: Boolean = false,
     /** The phone camera's zoom ratio (1 = no zoom). */
     val zoomRatio: Float = 1f,
     val micMuted: Boolean = false,

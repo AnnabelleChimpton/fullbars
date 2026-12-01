@@ -70,6 +70,31 @@ object CameraPolicy {
     /** The rates the camera can be held at exactly ([n, n] ranges). */
     fun exactRates(ranges: List<Pair<Int, Int>>): Set<Int> = ranges.filter { it.first == it.second }.map { it.first }.toSet()
 
+    /** Camera2's LENS_FACING values. */
+    const val LENS_FRONT = 0 // LENS_FACING_FRONT
+    const val LENS_BACK = 1 // LENS_FACING_BACK
+    const val LENS_EXTERNAL = 2 // LENS_FACING_EXTERNAL
+
+    /** What a camera with this LENS_FACING is to the app. */
+    fun facingOf(lens: Int?): Facing = when (lens) {
+        LENS_FRONT -> Facing.FRONT
+        LENS_EXTERNAL -> Facing.USB
+        else -> Facing.BACK
+    }
+
+    /**
+     * The camera to open for [wanted], from [cameras] (id to LENS_FACING, in CameraManager's order), or null when
+     * there are none. [Facing.USB] takes the first external camera unless [usbUsable] is false (it kept failing to
+     * open); otherwise, and when there isn't one, the back camera. Back and front fall back to the back camera, then
+     * any built-in one; never to a USB camera, which may be pointing anywhere.
+     */
+    fun pickCamera(wanted: Facing, cameras: List<Pair<String, Int?>>, usbUsable: Boolean = true): String? {
+        if (wanted == Facing.USB && usbUsable) cameras.firstOrNull { it.second == LENS_EXTERNAL }?.let { return it.first }
+        val lens = if (wanted == Facing.FRONT) LENS_FRONT else LENS_BACK
+        return (cameras.firstOrNull { it.second == lens } ?: cameras.firstOrNull { it.second == LENS_BACK }
+            ?: cameras.firstOrNull { it.second != LENS_EXTERNAL })?.first
+    }
+
     /**
      * Whether a [fps] stream at [width]x[height] can run off this camera: an exact AE range, and a buffer size that
      * can be produced that fast ([CameraGeometry.chooseBufferSize] with each size's minimum frame duration).
@@ -100,8 +125,9 @@ object CameraCapabilities {
 
     private fun cameraSupports(context: Context, facing: Facing, width: Int, height: Int, fps: Int): Boolean {
         val cm = context.getSystemService(CameraManager::class.java) ?: return false
-        val lens = if (facing == Facing.FRONT) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-        val id = cm.cameraIdList.firstOrNull { cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == lens } ?: return false
+        // The camera that would really open: a USB one only while plugged in, else the back camera.
+        val id = CameraPolicy.pickCamera(facing, cm.cameraIdList.map { it to cm.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) })
+            ?: return false
         val chars = cm.getCameraCharacteristics(id)
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.map { it.lower to it.upper }.orEmpty()
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false

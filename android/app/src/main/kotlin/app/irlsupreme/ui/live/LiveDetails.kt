@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.irlsupreme.engine.CameraPhase
 import app.irlsupreme.engine.EngineState
+import app.irlsupreme.engine.Facing
 import app.irlsupreme.ui.Hairline
 import app.irlsupreme.ui.theme.FbLiveType
 import app.irlsupreme.ui.theme.FbShape
@@ -62,7 +63,8 @@ private fun cameraLabel(c: CameraPhase) = when (c) {
  */
 internal fun detailRows(state: EngineState, pocket: String?): List<DetailRow> = buildList {
     val external = if (pocket != null) "Pocket 3" else "Other camera"
-    val onAir = when (state.activeSource) { "camera" -> external; "phone" -> "Phone camera"; else -> "Card (no camera)" }
+    val phone = if (state.cameraFacing == Facing.USB) "USB camera" else "Phone camera"
+    val onAir = when (state.activeSource) { "camera" -> external; "phone" -> phone; else -> "Card (no camera)" }
     // The phone camera's own state only when it's on air and not running as it should.
     val phase = if (state.activeSource == "phone" && state.camera != CameraPhase.LIVE) " · ${cameraLabel(state.camera)}" else ""
     add(DetailRow("CAMERA", onAir + phase, false))

@@ -99,7 +99,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.graphics.toColorInt
 import app.irlsupreme.dji.PocketState
 import app.irlsupreme.engine.EngineState
-import app.irlsupreme.engine.Facing
 import app.irlsupreme.engine.Health
 import app.irlsupreme.engine.Scene
 import app.irlsupreme.engine.StreamEngine
@@ -121,6 +120,7 @@ import app.irlsupreme.ui.live.ChatSheet
 import app.irlsupreme.ui.live.FLIP_RESERVE_DP
 import app.irlsupreme.ui.live.OncePerStream
 import app.irlsupreme.ui.live.pocketNotice
+import app.irlsupreme.ui.live.facingShort
 import app.irlsupreme.ui.live.facingSpoken
 import app.irlsupreme.ui.live.flipped
 import app.irlsupreme.ui.live.startFacingChange
@@ -390,7 +390,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
     val flip: (announce: Boolean) -> Unit = { announce ->
         if (phoneCamera && !ending) {
             FbHaptics.play(view, HapticPattern.TOGGLE)
-            val to = flipped(state.cameraFacing)
+            val to = flipped(state.cameraFacing, state.usbCamera)
             engine.setCameraFacing(to)
             if (announce) flipSaid = facingSpoken(to)
         }
@@ -619,7 +619,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                     scene = state.scene, muted = state.micMuted, scenes = offeredScenes,
                     thumbs = cardThumbs + (Scene.LIVE to cameraThumb),
                     landscapeThumbs = !state.portrait,
-                    flipValue = if (phoneCamera) (if (state.cameraFacing == Facing.FRONT) "Front" else "Back") else null,
+                    flipValue = if (phoneCamera) facingShort(state.cameraFacing) else null,
                     onFlip = onFlip, onChoose = chooseScene, modifier = m, musicMicOff = musicMicOff,
                     onTestAlert = if (isTest) ({ k -> scenesOpen = false; AlertQueue.post(k.alert()) }) else null,
                     alertsOn = overlays.alertsOn,
@@ -820,7 +820,7 @@ private fun NoticeSlot(text: String?, height: Dp) {
 /**
  * Flip camera, where a thumb finds it without opening Scenes: a 48dp glyph key on a scrim plate, top-right, opposite
  * the pill. Drawn like a rail key (rM, 1.5dp keyOutline, s3 while pressed) on the scrim so it reads over any video.
- * The TOGGLE haptic and the "Front camera"/"Back camera" announcement come from [onFlip].
+ * The TOGGLE haptic and the "Front camera"/"Back camera"/"USB camera" announcement come from [onFlip].
  */
 @Composable
 private fun FlipButton(onFlip: () -> Unit) {

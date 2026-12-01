@@ -94,6 +94,7 @@ import app.irlsupreme.service.AlsoStreamRules
 import app.irlsupreme.service.AlsoStreamTo
 import app.irlsupreme.service.BrbStatus
 import app.irlsupreme.service.ExternalCamera
+import app.irlsupreme.service.UsbCameras
 import app.irlsupreme.service.StreamDelay
 import app.irlsupreme.service.HelperState
 import app.irlsupreme.service.HelperStatus
@@ -638,6 +639,17 @@ private fun ApproveBlock(code: DeviceCode, onReopen: () -> Unit, onCancel: () ->
 internal fun facingTitle(f: Facing): String = when (f) {
     Facing.FRONT -> "Front"
     Facing.BACK -> "Back"
+    Facing.USB -> "USB camera"
+}
+
+/**
+ * The USB camera's line under "Start on": plugged in now, choosable but nothing plugged in, or a phone that doesn't
+ * say it offers USB cameras (still choosable: the back camera is used then).
+ */
+internal fun usbCameraNote(supported: Boolean, pluggedIn: Boolean): String = when {
+    pluggedIn -> "Plugged in now. A webcam or HDMI capture adapter on the USB-C port."
+    supported -> "A webcam or HDMI capture adapter on the USB-C port. Until one's plugged in, the back camera."
+    else -> "This phone doesn't say it supports USB cameras. If none works, the back camera is used."
 }
 
 @Composable
@@ -646,7 +658,7 @@ fun CameraPage(c: SetupController, nav: Navigator) = PageScaffold("Camera", nav:
     SectionHeader("Camera")
     Column(Modifier.selectableGroup()) {
         RadioRow(
-            "Phone camera", supporting = "This phone's camera and mic.",
+            "Phone camera", supporting = "This phone's camera and mic, or a USB camera plugged into it.",
             selected = c.cameraKind == ExternalCamera.Kind.PHONE,
         ) { c.chooseCamera(ExternalCamera.Kind.PHONE) }
         // Always choosable: with Labs off, one dialog turns it on here instead of a detour through Settings.
@@ -685,13 +697,24 @@ fun CameraPage(c: SetupController, nav: Navigator) = PageScaffold("Camera", nav:
  */
 @Composable
 private fun StartOn(c: SetupController) {
+    val ctx = LocalContext.current
+    var usbPlugged by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) { onDispose(UsbCameras.watch(ctx) { usbPlugged = it }) }
+    val usbSupported = remember(usbPlugged) { UsbCameras.supported(ctx) }
     SectionHeader("Start on")
     Column(Modifier.selectableGroup()) {
         listOf(Facing.FRONT, Facing.BACK).forEach { f ->
             RadioRow(facingTitle(f), selected = c.startFacing == f) { c.chooseStartFacing(f) }
         }
+        RadioRow(
+            facingTitle(Facing.USB), supporting = usbCameraNote(usbSupported, usbPlugged),
+            selected = c.startFacing == Facing.USB,
+        ) { c.chooseStartFacing(Facing.USB) }
     }
-    HelpText("The camera a stream starts with. You can still flip it while you're live.")
+    HelpText(
+        "The camera a stream starts with. You can still flip it while you're live: with a USB camera plugged in, " +
+            "the flip key goes back, front, USB.",
+    )
 }
 
 private fun signalWords(rssi: Int) = when {
