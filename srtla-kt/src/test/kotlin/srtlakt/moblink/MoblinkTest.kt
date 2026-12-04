@@ -343,4 +343,99 @@ class MoblinkTest {
             }
         }
     }
+
+    private fun waitUntil(ms: Long, cond: () -> Boolean): Boolean {
+        val end = System.nanoTime() + ms * 1_000_000
+        while (System.nanoTime() < end) { if (cond()) return true; Thread.sleep(20) }
+        return cond()
+    }
+
+    /** True once the other end has closed [s]. */
+    private fun closedByPeer(s: java.net.Socket, withinMs: Int): Boolean = try {
+        s.soTimeout = withinMs
+        while (true) if (s.getInputStream().read() < 0) break
+        true
+    } catch (_: java.net.SocketTimeoutException) {
+        false
+    } catch (_: java.io.IOException) {
+        true
+    }
+
+    @Test
+    fun strangersCanHoldOnlyAFewConnectionsAndAHelperStillGetsIn() {
+        val tunnels = ArrayBlockingQueue<InetSocketAddress>(4)
+        EchoServer().use { echo ->
+            val streamer = MoblinkStreamer("pw", listenPort = 0, onTunnel = { _, at -> tunnels.add(at) }, onTunnelGone = {},
+                maxUnidentified = 2, maxUnidentifiedPerAddress = 2, handshakeTimeoutMs = 1_500)
+            streamer.setDestination("127.0.0.1", echo.port)
+            val loopback = InetAddress.getLoopbackAddress()
+            // Connections that say nothing: two are let wait, the rest are closed at once.
+            val idle = (1..6).map { java.net.Socket(loopback, streamer.port) }
+            try {
+                val closedAtOnce = idle.count { closedByPeer(it, 300) }
+                assertEquals(4, closedAtOnce, "all but the two allowed to wait are closed straight away")
+                // The two that were let wait run out of time, whatever they trickle, and their places come free.
+                val waiting = idle.filter { !it.isClosed && !closedByPeer(it, 1) }
+                waiting.forEach { it.getOutputStream().write('G'.code) }
+                assert(waiting.all { closedByPeer(it, 3_000) }) { "a connection that never identifies is closed at the deadline" }
+                val relay = MoblinkRelay("127.0.0.1", streamer.port, UUID.randomUUID().toString(), "Real helper", "pw").start()
+                try {
+                    assertNotNull(tunnels.poll(5, TimeUnit.SECONDS), "a real helper gets in once the strangers are gone")
+                } finally { relay.stop() }
+            } finally {
+                idle.forEach { runCatching { it.close() } }
+                streamer.stop()
+            }
+        }
+    }
+
+    @Test
+    fun aCrashingFrameBeforeThePasswordLeavesTheStreamerServing() {
+        val tunnels = ArrayBlockingQueue<InetSocketAddress>(4)
+        val uncaught = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.set(e) }
+        try {
+            EchoServer().use { echo ->
+                val streamer = MoblinkStreamer("pw", listenPort = 0, onTunnel = { _, at -> tunnels.add(at) }, onTunnelGone = {})
+                streamer.setDestination("127.0.0.1", echo.port)
+                try {
+                    java.net.Socket(InetAddress.getLoopbackAddress(), streamer.port).use { s ->
+                        s.getOutputStream().write("GET / HTTP/1.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".toByteArray())
+                        s.getOutputStream().write(byteArrayOf(0x81.toByte(), 0x7F) + ByteArray(8) { 0xFF.toByte() })
+                        s.getOutputStream().flush()
+                        assert(closedByPeer(s, 3_000)) { "the connection is dropped" }
+                    }
+                    val relay = MoblinkRelay("127.0.0.1", streamer.port, UUID.randomUUID().toString(), "Real helper", "pw").start()
+                    try { assertNotNull(tunnels.poll(5, TimeUnit.SECONDS)) } finally { relay.stop() }
+                } finally { streamer.stop() }
+            }
+            assertEquals(null, uncaught.get(), "no thread died of it")
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(before)
+        }
+    }
+
+    @Test
+    fun aTunnelCarriesOnlyItsStreamersPackets() {
+        val streamer = InetAddress.getByName("192.168.43.1")
+        val other = InetAddress.getByName("192.168.43.77")
+        MoblinkRelay.TunnelSource(streamer).let { t ->
+            assert(t.accepts(other)) // nothing yet from the streamer: the first sender is taken
+            assert(t.accepts(streamer)) { "the streamer always is" }
+            assert(!t.accepts(other)) { "and from then on nobody else" }
+            assert(t.accepts(streamer))
+        }
+        MoblinkRelay.TunnelSource(streamer).let { t ->
+            assert(t.accepts(streamer))
+            assert(!t.accepts(other)) { "a stranger can't take a tunnel the streamer is using" }
+        }
+        // A streamer whose packets leave from another of its addresses: whoever sends first keeps the tunnel.
+        MoblinkRelay.TunnelSource(streamer).let { t ->
+            val elsewhere = InetAddress.getByName("fe80::1")
+            assert(t.accepts(elsewhere))
+            assert(!t.accepts(other))
+            assert(t.accepts(elsewhere))
+        }
+    }
 }

@@ -2,6 +2,7 @@
 package srtlakt.moblink
 
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -9,12 +10,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The streaming phone's side of Moblink ([Moblink]): accepts helper phones, checks their password, and asks each for a
  * tunnel to the BRB server. Every tunnel becomes one more bonding link (`helperIp:tunnelPort`), reported through
  * [onTunnel] / [onTunnelGone]. Advertising over mDNS is the platform's job (Android: NsdManager).
+ *
+ * The port is open to everyone on the local network, which may be a café's Wi-Fi, so what a stranger can cost before
+ * giving the password is bounded: [maxUnidentified] connections at once ([maxUnidentifiedPerAddress] from one address),
+ * each with [handshakeTimeoutMs] in all to identify and only small messages until it has.
  *
  * The callbacks run on this class's own threads, often while the stream is ending; an exception from one is logged and
  * swallowed here, since on Android an uncaught exception on any thread ends the whole app (and the stream with it).
@@ -33,6 +39,11 @@ class MoblinkStreamer(
      */
     private val tunnelRetryMs: Long = 1_000,
     private val tunnelRetryMaxMs: Long = 10_000,
+    /** Connections that haven't given the password yet: this many at once, the rest are closed as they arrive. */
+    private val maxUnidentified: Int = 12,
+    private val maxUnidentifiedPerAddress: Int = 3,
+    /** How long a connection has, in all, to give the password. */
+    private val handshakeTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS,
 ) {
     /** A connected helper. [localAddress]: this phone's end of its connection (which network it's on). */
     class Helper(val id: String, val name: String, val localAddress: java.net.InetAddress) {
@@ -89,45 +100,111 @@ class MoblinkStreamer(
         sessions.values.forEach { it.ws.close() }
     }
 
+    /** Connections that haven't identified yet, by where they come from. Guarded by itself. */
+    private val unidentified = HashMap<InetAddress, Int>()
+
+    /** Counts a new connection from [from] as unidentified, unless there are already too many. */
+    private fun admit(from: InetAddress): Boolean = synchronized(unidentified) {
+        val mine = unidentified[from] ?: 0
+        if (mine >= maxUnidentifiedPerAddress || unidentified.values.sum() >= maxUnidentified) return false
+        unidentified[from] = mine + 1
+        true
+    }
+
+    private fun release(from: InetAddress) = synchronized(unidentified) {
+        val mine = (unidentified[from] ?: 0) - 1
+        if (mine > 0) unidentified[from] = mine else unidentified.remove(from)
+    }
+
     private fun acceptLoop() {
         while (running) {
             val socket = try { server.accept() } catch (_: IOException) { break }
-            Thread({ serve(socket) }, "moblink-helper").apply { isDaemon = true; start() }
+            val from = socket.inetAddress
+            if (from == null || !admit(from)) {
+                stranger("moblink: too many connections waiting to identify; closed one from $from")
+                runCatching { socket.close() }
+                continue
+            }
+            try {
+                Thread({ serve(socket, from) }, "moblink-helper").apply { isDaemon = true; start() }
+            } catch (e: Throwable) { // no thread to be had: this connection goes, the stream doesn't
+                release(from)
+                runCatching { socket.close() }
+                stranger("moblink: couldn't serve $from: $e")
+            }
         }
     }
 
-    private fun serve(socket: Socket) {
-        val ws = try {
-            socket.tcpNoDelay = true
-            socket.soTimeout = HANDSHAKE_TIMEOUT_MS // until it identifies; then pongs arrive every 10 s
-            WebSocket.accept(socket)
-        } catch (e: IOException) {
-            log("moblink: handshake from ${socket.inetAddress} failed: $e")
+    private fun serve(socket: Socket, from: InetAddress) {
+        val identified = AtomicBoolean(false)
+        // A read timeout starts over with every byte, so a peer could trickle bytes for ever: this ends the wait.
+        val deadline = try {
+            timer.schedule({ if (!identified.get()) runCatching { socket.close() } }, handshakeTimeoutMs.toLong(), TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) { // stopping
+            runCatching { socket.close() }
+            release(from)
             return
         }
-        val s = Session(ws)
         try {
-            ws.send(Moblink.encode(Moblink.Hello(Moblink.API_VERSION, s.challenge, s.salt)))
-            while (running) {
-                val text = ws.receive() ?: break
-                when (val m = Moblink.decodeToStreamer(text)) {
-                    is Moblink.Identify -> identify(s, m) ?: break
-                    is Moblink.Response -> {
-                        val helper = s.helper ?: break // a response before identifying: drop, as Moblin does
-                        response(s, helper, m)
+            val ws = try {
+                socket.tcpNoDelay = true
+                socket.soTimeout = handshakeTimeoutMs // until it identifies; then pongs arrive every 10 s
+                WebSocket.accept(socket)
+            } catch (e: IOException) {
+                stranger("moblink: handshake from $from failed: $e")
+                return
+            }
+            ws.maxMessage = UNIDENTIFIED_MAX_MESSAGE
+            val s = Session(ws)
+            try {
+                ws.send(Moblink.encode(Moblink.Hello(Moblink.API_VERSION, s.challenge, s.salt)))
+                while (running) {
+                    val text = ws.receive() ?: break
+                    when (val m = Moblink.decodeToStreamer(text)) {
+                        is Moblink.Identify -> {
+                            identify(s, m) ?: break
+                            if (identified.compareAndSet(false, true)) {
+                                deadline.cancel(false)
+                                release(from)
+                                ws.maxMessage = WebSocket.MAX_MESSAGE
+                            }
+                        }
+                        is Moblink.Response -> {
+                            val helper = s.helper ?: break // a response before identifying: drop, as Moblin does
+                            response(s, helper, m)
+                        }
+                        null -> if (s.helper != null) log("moblink: ignoring $text") else stranger("moblink: ignoring a message from $from")
                     }
-                    null -> log("moblink: ignoring $text")
+                }
+            } catch (e: IOException) {
+                if (s.helper != null) log("moblink: ${s.helper}: $e") else stranger("moblink: $from: $e")
+            } catch (e: RuntimeException) {
+                // Whatever a peer sends, this thread ends quietly: uncaught, it would end the app and the stream.
+                stranger("moblink: ${s.helper ?: from}: $e")
+            } finally {
+                ws.close()
+                val h = s.helper
+                if (h != null && sessions.remove(h.id, s)) {
+                    log("moblink: $h left")
+                    if (h.tunnel != null) tunnelGone(h)
                 }
             }
-        } catch (e: IOException) {
-            log("moblink: ${s.helper ?: ws.remoteAddress}: $e")
         } finally {
-            ws.close()
-            val h = s.helper
-            if (h != null && sessions.remove(h.id, s)) {
-                log("moblink: $h left")
-                if (h.tunnel != null) tunnelGone(h)
-            }
+            deadline.cancel(false)
+            if (!identified.get()) release(from)
+        }
+    }
+
+    private var strangerLines = 0
+    private var strangerWindowNanos = System.nanoTime()
+
+    /** A log line about a peer that hasn't identified: a few a minute, so a stranger can't fill the log. */
+    @Synchronized private fun stranger(line: String) {
+        val now = System.nanoTime()
+        if (now - strangerWindowNanos > 60_000_000_000L) { strangerWindowNanos = now; strangerLines = 0 }
+        when (++strangerLines) {
+            in 1..STRANGER_LINES_PER_MINUTE -> log(line)
+            STRANGER_LINES_PER_MINUTE + 1 -> log("moblink: more like that; quiet for a minute")
         }
     }
 
@@ -138,7 +215,7 @@ class MoblinkStreamer(
             return Unit
         }
         if (m.authentication != Moblink.authentication(password, s.salt, s.challenge)) {
-            log("moblink: wrong password from ${s.ws.remoteAddress}")
+            stranger("moblink: wrong password from ${s.ws.remoteAddress}")
             s.ws.send(Moblink.encode(Moblink.Identified(Moblink.WRONG_PASSWORD)))
             return null
         }
@@ -227,6 +304,10 @@ class MoblinkStreamer(
     internal companion object {
         const val HANDSHAKE_TIMEOUT_MS = 10_000
         const val IDLE_TIMEOUT_MS = 30_000
+
+        /** Before the password: room for an identify message (an id, a name, a hash) and no more. */
+        const val UNIDENTIFIED_MAX_MESSAGE = 4096
+        private const val STRANGER_LINES_PER_MINUTE = 10
 
         /** The wait before tunnel request number [failures] + 1: [firstMs], doubling, at most [maxMs]. */
         fun tunnelRetryDelayMs(failures: Int, firstMs: Long, maxMs: Long): Long =

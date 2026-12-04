@@ -130,7 +130,7 @@ class MoblinkRelay(
                     onState(State.WrongPassword)
                     return WRONG_PASSWORD
                 }
-                is Moblink.Request -> ws.send(Moblink.encode(answer(m)))
+                is Moblink.Request -> ws.send(Moblink.encode(answer(m, ws.remoteAddress)))
                 null -> log("moblink relay: ignoring $text")
             }
         }
@@ -150,11 +150,11 @@ class MoblinkRelay(
         } catch (_: InterruptedException) {}
     }, "moblink-ping").apply { isDaemon = true; start() }
 
-    private fun answer(r: Moblink.Request): Moblink.Response = when (val d = r.data) {
+    private fun answer(r: Moblink.Request, streamer: InetAddress?): Moblink.Response = when (val d = r.data) {
         is Moblink.StartTunnel -> {
             tunnel?.close(); tunnel = null
             try {
-                val t = Tunnel(d.address, d.port)
+                val t = Tunnel(d.address, d.port, streamer)
                 tunnel = t
                 onState(State.Connected("${d.address}:${d.port}"))
                 log("moblink relay: tunnel ${t.localPort} -> ${d.address}:${d.port}")
@@ -169,8 +169,24 @@ class MoblinkRelay(
         is Moblink.OtherRequest -> Moblink.Response(r.id, Moblink.UNKNOWN_REQUEST, null)
     }
 
+    /**
+     * Whose datagrams a tunnel carries. Its port is open to the whole local network, but it is one streamer's: packets
+     * from the address the streamer connected from are always taken, and once one has arrived nobody else's are. Only
+     * until then (a streamer whose packets leave from another of its addresses, as IPv6 allows) does the first sender
+     * get the tunnel. Before this, anyone on the network could send one packet and receive the server's replies.
+     */
+    internal class TunnelSource(private val streamer: InetAddress?) {
+        private var taken: InetAddress? = null
+
+        fun accepts(from: InetAddress): Boolean {
+            if (from == streamer || taken == null) taken = from
+            return from == taken
+        }
+    }
+
     /** streamer <-> [streamerSide] … [destination] <-> BRB server. Datagrams pass through unchanged. */
-    private inner class Tunnel(address: String, port: Int) {
+    private inner class Tunnel(address: String, port: Int, streamerAddress: InetAddress?) {
+        private val source = TunnelSource(streamerAddress)
         private val destination: DatagramChannel
         private val streamerSide: DatagramChannel
         @Volatile private var streamer: SocketAddress? = null
@@ -197,7 +213,8 @@ class MoblinkRelay(
                 while (open) {
                     buf.clear()
                     val from = streamerSide.receive(buf) ?: continue
-                    streamer = from // replies go to whoever sent last (the streamer's port can change)
+                    if (!source.accepts((from as InetSocketAddress).address)) continue // not the streamer's
+                    streamer = from // replies go to where it sent from last (the streamer's port can change)
                     buf.flip()
                     bytesUp.addAndGet(buf.remaining().toLong())
                     try { destination.write(buf) } catch (e: IOException) { if (e is ClosedChannelException) throw e }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package srtlakt
 
+import srtlakt.protocol.Srt
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.SocketAddress
@@ -61,6 +62,8 @@ class SrtlaSender(
     private val started = CountDownLatch(1)
     @Volatile private var running = false
     @Volatile private var clientAddress: SocketAddress? = null
+    /** When [clientAddress] last sent (the loop's clock). Loop thread only. */
+    private var clientLastMs = 0L
     @Volatile var stats: SenderStats = SenderStats.EMPTY
         private set
     /** Sends that failed with an error, all links together (also in [SenderStats.sendErrors]). */
@@ -285,7 +288,14 @@ class SrtlaSender(
             } catch (_: IOException) {
                 null
             } ?: return
-            if (from != clientAddress) clientAddress = from
+            if (from == clientAddress) {
+                clientLastMs = now
+            } else if (ClientLock.takesOver(clientAddress != null, now - clientLastMs, Srt.isHandshakeInduction(rxArray, rx.position()))) {
+                clientAddress = from
+                clientLastMs = now
+            } else {
+                return@repeat // not our caller: dropped, and the receiver's replies stay where they were going
+            }
             core.onClientPacket(rxArray, rx.position(), now, output)
         }
     }
@@ -317,4 +327,17 @@ class SrtlaSender(
         const val DEFAULT_LINK_SEND_BUFFER = 1 shl 20
         const val DEFAULT_CLIENT_RECEIVE_BUFFER = 4 shl 20
     }
+}
+
+/**
+ * Who the sender's local port listens to. The port is on localhost, where any app on the phone can send: the first
+ * sender is the SRT caller, and another address takes its place only by opening a new SRT connection (its first
+ * handshake packet) after the caller has gone quiet, which is what a caller reconnecting from a new socket looks like.
+ * A caller that is still streaming is never quiet this long, so nothing else can take its replies or add to its stream.
+ */
+internal object ClientLock {
+    const val QUIET_MS = 200L
+
+    fun takesOver(hasCaller: Boolean, callerQuietMs: Long, isHandshakeInduction: Boolean): Boolean =
+        !hasCaller || (isHandshakeInduction && callerQuietMs >= QUIET_MS)
 }

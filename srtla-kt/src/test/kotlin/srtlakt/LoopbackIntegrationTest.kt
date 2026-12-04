@@ -170,4 +170,56 @@ class LoopbackIntegrationTest {
         const val PROTOCOL_WAIT_MS = 8_000L
         const val BIG_BUFFER = 4 shl 20
     }
+
+    @Test
+    fun `only the caller is listened to, until it goes quiet and a new connection opens`() {
+        assert(ClientLock.takesOver(hasCaller = false, callerQuietMs = 0, isHandshakeInduction = false)) { "the first sender is the caller" }
+        assert(!ClientLock.takesOver(true, 10_000, isHandshakeInduction = false)) { "anything but a new connection is ignored" }
+        assert(!ClientLock.takesOver(true, ClientLock.QUIET_MS - 1, isHandshakeInduction = true)) { "not while the caller is streaming" }
+        assert(ClientLock.takesOver(true, ClientLock.QUIET_MS, isHandshakeInduction = true)) { "a caller reconnecting from a new socket" }
+    }
+
+    @Test
+    fun `another local sender can't take the caller's replies`() {
+        val server = DatagramSocket(0, loopback).apply { soTimeout = 100 }
+        val receiver = FakeSrtlaReceiver(InetSocketAddress("127.0.0.1", server.localPort))
+        val sender = SrtlaSender().start()
+        sender.addLink("wifi", receiver.address) { DatagramChannel.open().bind(InetSocketAddress(loopback, 0)) }
+        val caller = DatagramSocket(0, loopback).apply { soTimeout = 300 }
+        val intruder = DatagramSocket(0, loopback).apply { soTimeout = 300 }
+        val to = InetSocketAddress(loopback, sender.localPort)
+        val serving = AtomicBoolean(true)
+        // The SRT listener behind the receiver: every data packet gets an SRT ACK, which goes back to the caller.
+        val serverThread = Thread {
+            val buf = ByteArray(2048)
+            var n = 0
+            while (serving.get()) {
+                val p = DatagramPacket(buf, buf.size)
+                try { server.receive(p) } catch (_: Exception) { continue }
+                Srt.dataSeq(buf, p.length)?.let { seq ->
+                    val ack = ByteArray(44).also { Bytes.writeU16(it, 0, Srt.TYPE_ACK); Bytes.writeInt(it, 4, ++n); Bytes.writeInt(it, 16, seq + 1) }
+                    server.send(DatagramPacket(ack, ack.size, p.socketAddress))
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            fun data(seq: Int) = ByteArray(64).also { Bytes.writeInt(it, 0, seq and 0x7FFFFFFF) }
+            fun anyReply(s: DatagramSocket): Boolean = try { s.receive(DatagramPacket(ByteArray(2048), 2048)); true } catch (_: java.net.SocketTimeoutException) { false }
+                        var seq = 1
+            waitFor(5_000, "the caller to hear from the receiver") {
+                repeat(20) { caller.send(DatagramPacket(data(seq), 64, to)); seq++ }
+                anyReply(caller)
+            }
+            // Someone else on the phone sends to the port while the caller is streaming.
+            repeat(5) { intruder.send(DatagramPacket(data(900_000 + it), 64, to)) }
+            assert(!anyReply(intruder)) { "the intruder gets none of the receiver's replies" }
+            while (anyReply(caller)) Unit // what was already on its way
+            repeat(40) { caller.send(DatagramPacket(data(seq), 64, to)); seq++ }
+            assert(anyReply(caller)) { "the caller still gets them" }
+        } finally {
+            serving.set(false)
+            sender.close(); receiver.close(); caller.close(); intruder.close(); server.close()
+            serverThread.join(500)
+        }
+    }
 }

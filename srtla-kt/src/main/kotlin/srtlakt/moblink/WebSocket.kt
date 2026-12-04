@@ -14,7 +14,7 @@ import java.util.Base64
 /**
  * Just enough RFC 6455 for Moblink's small JSON messages over a local network: text frames, ping/pong, close.
  * Blocking: one reader thread per connection calls [receive] in a loop; [send] may be called from any thread.
- * No extensions (compression), no subprotocols, messages up to [MAX_MESSAGE] bytes.
+ * No extensions (compression), no subprotocols, messages up to [maxMessage] bytes.
  */
 class WebSocket private constructor(
     private val socket: Socket,
@@ -29,6 +29,13 @@ class WebSocket private constructor(
     /** When the last pong arrived (System.nanoTime), for keepalive timeouts. */
     @Volatile var lastPongNanos = System.nanoTime()
         private set
+
+    /**
+     * The biggest message [receive] takes; a bigger one ends the connection. A server keeps this small until the peer
+     * has shown it knows the password, so a stranger can't make it hold a megabyte per connection.
+     */
+    @Volatile var maxMessage = MAX_MESSAGE
+        set(value) { field = value.coerceIn(MAX_CONTROL, MAX_MESSAGE) }
 
     val remoteAddress get() = socket.inetAddress
     val localAddress get() = socket.localAddress
@@ -47,7 +54,10 @@ class WebSocket private constructor(
             var len = (b1 and 0x7F).toLong()
             if (len == 126L) len = (readByte().toLong() shl 8) or readByte().toLong()
             else if (len == 127L) { len = 0; repeat(8) { len = (len shl 8) or readByte().toLong() } }
-            if (len > MAX_MESSAGE || message.size() + len > MAX_MESSAGE) throw IOException("WebSocket message too big")
+            // The 64-bit form can carry a length with its top bit set, which reads as negative here: without the first
+            // check it slipped past the other two and crashed the reader on a negative array size.
+            if (len < 0 || len > maxMessage || message.size() + len > maxMessage) throw IOException("WebSocket message too big")
+            if (opcode >= OP_CLOSE && len > MAX_CONTROL) throw IOException("WebSocket control frame too big")
             val mask = if (masked) ByteArray(4).also { readFully(it) } else null
             val payload = ByteArray(len.toInt()).also { readFully(it) }
             if (mask != null) for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
@@ -112,6 +122,8 @@ class WebSocket private constructor(
 
     companion object {
         const val MAX_MESSAGE = 1 shl 20
+        /** A control frame's payload limit (RFC 6455 §5.5). */
+        private const val MAX_CONTROL = 125
         private const val OP_CONTINUATION = 0
         private const val OP_TEXT = 1
         private const val OP_BINARY = 2
