@@ -192,7 +192,7 @@ log "commit=$COMMIT source=$SOURCE${ABR:+ abr=$ABR} receiver=$RECEIVER scenario=
 
 # --- scenario ----------------------------------------------------------------------------------
 # A seeded schedule for the scenarios that move things around, so a seed replays the same timeline (netem's own
-# randomness isn't seeded, which is why the nightly job reports medians over several runs).
+# randomness isn't seeded, which is why the CI job (weekly, .github/workflows/netem.yml) reports medians over several runs).
 jitter() { python3 -c "import random,sys; random.seed(int(sys.argv[1])); print(' '.join(str(random.randint(0, 999)) for _ in range(64)))" "$SEED"; }
 case "$SCENARIO" in
   clean) sleep "$DURATION" ;;

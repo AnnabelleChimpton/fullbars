@@ -26,7 +26,9 @@ twitch.clientId=your-client-id
 ```
 
 How to register the Twitch application is in [twitch/README.md](twitch/README.md). Without a Client ID a debug build
-still streams with a stream key, but Twitch sign-in doesn't work; a release build needs one.
+still streams with a stream key, but Twitch sign-in doesn't work; a release build needs one. That includes a plain
+`./gradlew build` or `./gradlew assemble`, which build the release variant too and stop without a Client ID: use the
+`:app:…Debug` tasks below.
 
 ## Build and install a debug build
 

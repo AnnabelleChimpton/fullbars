@@ -28,8 +28,8 @@ jobs:
       run:
         working-directory: server/stay-live
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: server/stay-live/go.mod
           cache-dependency-path: server/stay-live/go.sum
@@ -44,4 +44,5 @@ jobs:
         run: go vet -tags integration ./... && go test -count=1 -tags integration -run Integration ./...
       - name: Vendored gosrt tests
         working-directory: server/stay-live/third_party/gosrt
-        run: go test -count=1 ./congestion/... ./circular/... ./packet/...
+        # The root package too: the fork's patches are in its connection.go (PATCHES.md).
+        run: go test -count=1 . ./congestion/... ./circular/... ./packet/...

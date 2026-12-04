@@ -28,7 +28,8 @@ val buildsReleaseArtifact: Boolean = gradle.startParameter.taskNames.any { reque
 if (buildsReleaseArtifact && twitchClientId.isBlank()) {
     throw GradleException(
         "Release builds need a Twitch client ID: add twitch.clientId=<your client id> to android/local.properties " +
-            "(register an app at dev.twitch.tv with client type Public).",
+            "(register an app at dev.twitch.tv with client type Public). A plain `build` or `assemble` includes the " +
+            "release build; without a client ID, build the debug one: ./gradlew :app:assembleDebug",
     )
 }
 

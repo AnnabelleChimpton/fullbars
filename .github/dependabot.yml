@@ -1,0 +1,28 @@
+# Weekly pull requests for newer dependencies, and GitHub's security advisories against the ones in use. The BRB
+# server faces the internet, so its Go modules matter most. One grouped pull request per area keeps it readable.
+#
+# Not covered: the patched gosrt copied into server/stay-live/third_party/gosrt (see its PATCHES.md) and the pinned
+# srtla_rec commit in server/brb/Dockerfile. Watch datarhei/gosrt and BELABOX/srtla for security fixes by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }
+  - package-ecosystem: gomod
+    directory: /server/stay-live
+    schedule: { interval: weekly }
+    groups:
+      go: { patterns: ["*"] }
+  - package-ecosystem: gradle
+    directory: /android
+    schedule: { interval: weekly }
+    open-pull-requests-limit: 3
+    groups:
+      android: { patterns: ["*"] }
+  - package-ecosystem: gradle
+    directory: /srtla-kt
+    schedule: { interval: weekly }
+    groups:
+      srtla-kt: { patterns: ["*"] }

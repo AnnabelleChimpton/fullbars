@@ -181,7 +181,8 @@ The Kotlin package is `app.irlsupreme`, the project's earlier working name.
 ## Building
 
 The app needs Android Studio (for its JDK 21 and the Android SDK) and, for Twitch sign-in, your own Twitch
-application's Client ID. A build without one still streams with a stream key. Setup is in
+application's Client ID. A debug build without one still streams with a stream key (a plain `./gradlew build` also
+builds the release variant, which needs the ID). Setup is in
 [android/README.md](android/README.md); the short version:
 
 ```sh
