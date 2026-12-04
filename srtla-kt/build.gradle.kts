@@ -22,7 +22,7 @@ kotlin {
 
 dependencies {
     // Moblink's JSON messages (tree API only: no compiler plugin needed).
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     testImplementation(kotlin("test"))
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
