@@ -1151,6 +1151,7 @@ class StreamEngine(private val context: Context) {
             encoderRecoveries = comp.encoderRecoveries,
             droppedFrames = dropped,
             lastError = currentError(out, comp),
+            bonded = bonded != null,
             links = out.links(),
             audio = a?.counters() ?: AudioCounters(),
             activeSource = comp.activeSource,

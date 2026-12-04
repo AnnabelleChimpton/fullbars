@@ -48,6 +48,7 @@ class LivePocketAndTimerTest {
         assertTrue(pocketAlarm(Health.OFF, ending = false))
         assertTrue(pocketAlarm(Health.GREAT, ending = true))
         assertFalse(pocketAlarm(Health.GREAT, ending = false))
+        assertTrue("the camera dropped: the phone in your pocket is on air", pocketAlarm(Health.GREAT, ending = false, cameraDropped = true))
         assertFalse(pocketAlarm(Health.WEAK, ending = false))
         assertFalse(pocketAlarm(Health.HOT, ending = false))
     }

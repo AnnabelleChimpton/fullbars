@@ -121,6 +121,9 @@ import app.irlsupreme.service.StreamService
 import app.irlsupreme.ui.live.ChatSheet
 import app.irlsupreme.ui.live.chatSheetStatus
 import app.irlsupreme.ui.live.BIG_NOTICE_MS
+import app.irlsupreme.ui.live.STAND_IN_HOLD_MS
+import app.irlsupreme.ui.live.StandIn
+import app.irlsupreme.ui.live.phoneStandsIn
 import app.irlsupreme.ui.live.supportNoticeText
 import app.irlsupreme.ui.live.FLIP_RESERVE_DP
 import app.irlsupreme.ui.live.OncePerStream
@@ -325,11 +328,11 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         announced = now
     }
 
-    // Once a stream has had bonded links it's a bonded stream, even if every link is gone mid-reconnect. A first
-    // connect that never got a link says so in its error instead.
+    // The engine says whether the stream goes through the BRB server. Remembered too: once a stream has had bonded
+    // links it's a bonded stream, even in a snapshot from an engine that is between outputs.
     var hadLinks by remember { mutableStateOf(false) }
     LaunchedEffect(state.links.isNotEmpty()) { if (state.links.isNotEmpty()) hadLinks = true }
-    val bonded = hadLinks || state.lastError?.contains("BRB server") == true
+    val bonded = state.bonded || hadLinks
 
     // Timed notices: the hold hint after an early release, and "Viewers can't hear you" on the first mute.
     var holdHintAt by remember { mutableLongStateOf(0L) }
@@ -516,13 +519,37 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         frameShown = onCard
     }
 
+    // The phone camera standing in for the Pocket 3 or an RTMP camera. The engine's health stays Great through it (a
+    // picture is going out), so without this the pill said "Live · Great" over the inside of a pocket. Held for
+    // STAND_IN_HOLD_MS first, since the camera's link hiccups; a drop (the camera had been on air) is felt and wakes
+    // the Pocket screen, a camera still starting only names itself on the pill.
+    val cameraLink = cameraLinkNotice(state, pocket)
+    var wasOnCamera by remember { mutableStateOf(false) }
+    LaunchedEffect(state.activeSource) { if (state.activeSource == "camera") wasOnCamera = true }
+    val standInNow = phoneStandsIn(state.preview, state.scene == Scene.LIVE, state.activeSource, externalInUse = cameraLink != null || state.externalCamera != null)
+    var standIn by remember { mutableStateOf<StandIn?>(null) }
+    LaunchedEffect(standInNow) {
+        if (!standInNow) {
+            if (standIn == StandIn.DROPPED) FbHaptics.play(view, HapticPattern.RECOVERED)
+            standIn = null
+            return@LaunchedEffect
+        }
+        delay(STAND_IN_HOLD_MS)
+        val kind = if (wasOnCamera) StandIn.DROPPED else StandIn.NOT_YET
+        standIn = kind
+        if (kind == StandIn.DROPPED) FbHaptics.play(view, HapticPattern.CAMERA_LOST)
+    }
+
     val said = announced ?: state.health
     // Card music that turns the mic off: the pill and the Scenes sheet say viewers hear the music, not you.
     val cardMusic by app.irlsupreme.service.CardMusic.state(ctx).collectAsState()
     val musicMicOff = remember(cardMusic, offeredScenes) {
         offeredScenes.filter { app.irlsupreme.service.CardMusicRules.micOff(it, cardMusic) }.toSet()
     }
-    val pill = pillModel(state, said, isTest, bonded, ending, musicMicOff = app.irlsupreme.service.CardMusicRules.micOff(state.scene, cardMusic))
+    val pill = pillModel(
+        state, said, isTest, bonded, ending, musicMicOff = app.irlsupreme.service.CardMusicRules.micOff(state.scene, cardMusic),
+        standIn = standIn, cameraName = if (pocket != null) "Pocket 3" else "camera",
+    )
     val previous = rememberPrevious(said)
     val big = bigType(LocalDensity.current.fontScale)
 
@@ -542,7 +569,6 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         reconnecting = said == Health.RECONNECTING,
     )
     val mic = micCell(state.micMuted, state.audioInput)
-    val cameraLink = cameraLinkNotice(state, pocket)
     val noticeText = notice(
         holdHint = holdHintAt != 0L,
         noAudio = if (state.micMuted) null else audioProblem(state.audioInput),
@@ -806,7 +832,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                 flipSaid?.let { contentDescription = it }
             },
         )
-        if (pocketScreen) PocketScreenOverlay(pill, said, ending, onLeave = { pocketScreen = false })
+        if (pocketScreen) PocketScreenOverlay(pill, said, ending, cameraDropped = standIn == StandIn.DROPPED, onLeave = { pocketScreen = false })
     }
 }
 

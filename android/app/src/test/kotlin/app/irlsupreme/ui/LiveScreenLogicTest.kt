@@ -554,4 +554,33 @@ class LiveScreenLogicTest {
         assertEquals("Go live on camera", goLiveSpoken(isTest = false, startOnCard = false))
         assertEquals("Start the test on your Starting soon card", goLiveSpoken(isTest = true, startOnCard = true))
     }
+
+    @Test fun `the phone camera standing in for your camera is said on the pill`() {
+        val dropped = pillModel(live(), Health.GREAT, false, false, false, standIn = app.irlsupreme.ui.live.StandIn.DROPPED, cameraName = "Pocket 3")
+        assertEquals("Live · Phone camera", dropped.headline)
+        assertEquals("Your Pocket 3 dropped", dropped.second)
+        assertEquals(PillLook.WEAK, dropped.look)
+        assertEquals(PillGlyph.CAM_OFF, dropped.glyph)
+        assertEquals("Live on the phone camera. Your Pocket 3 dropped", dropped.spoken)
+        // What viewers see comes before how well it arrives.
+        assertEquals("Live · Phone camera", pillModel(live(), Health.WEAK, false, false, false, standIn = app.irlsupreme.ui.live.StandIn.DROPPED).headline)
+        // Still starting: named, without the alarm.
+        val notYet = pillModel(live(), Health.GREAT, isTest = true, bonded = false, ending = false, standIn = app.irlsupreme.ui.live.StandIn.NOT_YET)
+        assertEquals("Test · Phone camera", notYet.headline)
+        assertEquals("Your camera isn't on yet", notYet.second)
+        assertEquals(PillLook.GREAT, notYet.look)
+        assertEquals("Live · Weak signal", pillModel(live(), Health.WEAK, false, false, false, standIn = app.irlsupreme.ui.live.StandIn.NOT_YET).headline)
+        // Worse news keeps the pill.
+        assertEquals(PillLook.RECONNECTING, pillModel(live(), Health.RECONNECTING, false, true, false, standIn = app.irlsupreme.ui.live.StandIn.DROPPED).look)
+        assertEquals("Live · Great", pillModel(live(), Health.GREAT, false, false, false).headline)
+    }
+
+    @Test fun `the phone stands in only live, on the camera scene, with another camera set up`() {
+        assertTrue(app.irlsupreme.ui.live.phoneStandsIn(false, true, "phone", true))
+        assertFalse("its own camera on air", app.irlsupreme.ui.live.phoneStandsIn(false, true, "camera", true))
+        assertFalse("the phone is the only camera", app.irlsupreme.ui.live.phoneStandsIn(false, true, "phone", false))
+        assertFalse("a card hides either camera", app.irlsupreme.ui.live.phoneStandsIn(false, false, "phone", true))
+        assertFalse("nothing is sent in preview", app.irlsupreme.ui.live.phoneStandsIn(true, true, "phone", true))
+        assertFalse("the Camera lost card, which has its own pill", app.irlsupreme.ui.live.phoneStandsIn(false, true, "none", true))
+    }
 }

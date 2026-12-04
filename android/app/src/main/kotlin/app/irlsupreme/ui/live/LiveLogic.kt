@@ -461,11 +461,32 @@ internal fun pocketSpot(minute: Long): Pair<Float, Float> = POCKET_SPOTS[Math.fl
 
 private val POCKET_SPOTS = listOf(0.1f to 0.15f, 0.7f to 0.4f, 0.25f to 0.75f, 0.8f to 0.85f, 0.45f to 0.3f, 0.05f to 0.55f)
 
-/** The Pocket screen shows these at full brightness: trouble the streamer must notice, or the stream ending. */
-internal fun pocketAlarm(health: Health, ending: Boolean): Boolean =
-    ending || health == Health.RECONNECTING || health == Health.FAILED || health == Health.CAMERA_LOST || health == Health.OFF
+/**
+ * The Pocket screen shows these at full brightness: trouble the streamer must notice, or the stream ending.
+ * [cameraDropped]: the camera they're filming with dropped and the phone in their pocket is on air ([StandIn.DROPPED]).
+ */
+internal fun pocketAlarm(health: Health, ending: Boolean, cameraDropped: Boolean = false): Boolean =
+    ending || cameraDropped || health == Health.RECONNECTING || health == Health.FAILED || health == Health.CAMERA_LOST || health == Health.OFF
 
 // --- External camera -------------------------------------------------------------------------------------------------
+
+/** Why the phone camera is on air in place of the Pocket 3 or RTMP camera. */
+internal enum class StandIn {
+    /** The camera hasn't been on air yet this stream: it's still starting. */
+    NOT_YET,
+    /** The camera was on air and dropped: viewers were moved to the phone camera, wherever the phone is. */
+    DROPPED,
+}
+
+/** How long the phone camera must have been standing in before the pill, the buzz and the Pocket screen say so. */
+internal const val STAND_IN_HOLD_MS = 2_000L
+
+/**
+ * Whether viewers are seeing the phone camera although the streamer set up another one: live (not preview), on the
+ * camera scene (a card hides either camera), the phone camera on air, and a Pocket 3 or RTMP camera in use. Pure.
+ */
+internal fun phoneStandsIn(preview: Boolean, onCameraScene: Boolean, activeSource: String, externalInUse: Boolean): Boolean =
+    !preview && onCameraScene && externalInUse && activeSource == "phone"
 
 /**
  * The notice while the phone camera stands in for an external one, from the engine's camera line ([externalCamera])

@@ -132,6 +132,8 @@ internal fun pillModel(
     bonded: Boolean,
     ending: Boolean,
     musicMicOff: Boolean = false,
+    standIn: StandIn? = null,
+    cameraName: String = "camera",
 ): PillModel {
     if (ending) return PillModel(PillLook.ENDING, PillGlyph.STOP, "Ending…", null, "Ending the stream")
     val live = if (isTest) "Test" else "Live"
@@ -146,6 +148,16 @@ internal fun pillModel(
     if (state.preview) return PillModel(
         PillLook.CONNECTING, PillGlyph.EYE_OFF, "Preview · not live", "Only you can see this",
         "Preview, not live. Only you can see this",
+    )
+    // The phone camera is on air in place of [cameraName]. A drop takes the pill over in amber, whatever the signal:
+    // what viewers are looking at matters more than how well it's arriving. A camera still starting only says so.
+    if (standIn == StandIn.DROPPED && (health == Health.GREAT || health == Health.WEAK || health == Health.HOT)) return PillModel(
+        PillLook.WEAK, PillGlyph.CAM_OFF, "$live · Phone camera", "Your $cameraName dropped",
+        "$live on the phone camera. Your $cameraName dropped",
+    )
+    if (standIn == StandIn.NOT_YET && health == Health.GREAT) return PillModel(
+        PillLook.GREAT, PillGlyph.METER_FULL, "$live · Phone camera", "Your $cameraName isn't on yet",
+        "$live on the phone camera. Your $cameraName isn't on yet",
     )
     return when (health) {
         Health.GREAT -> PillModel(PillLook.GREAT, PillGlyph.METER_FULL, "$live · Great", null, "$live, great")

@@ -284,6 +284,11 @@ data class EngineState(
     val activeSource: String = "phone",
     /** RTMP camera: connected, its decoded size, and whether its audio is in use. */
     val externalCamera: String? = null,
+    /**
+     * The stream goes through the streamer's BRB server (bonded), not straight to Twitch. Said outright so the live
+     * screen's wording ("your server" or "Twitch") never has to be guessed from an error's text.
+     */
+    val bonded: Boolean = false,
     /** Bonding links (empty when streaming directly over RTMP). */
     val links: List<LinkInfo> = emptyList(),
     /** What could make the audio crackle or drop out, counted since the stream started (for the session log). */
