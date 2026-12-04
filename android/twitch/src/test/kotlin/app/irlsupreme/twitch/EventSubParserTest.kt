@@ -81,4 +81,18 @@ class EventSubParserTest {
         val m = EventSubParser.parse("""{"metadata":{"message_id":"u","message_type":"something_new"},"payload":{}}""")
         assertEquals(EventSubMessage.Unknown("u", "something_new"), m)
     }
+
+    @Test fun `what mods take out of chat`() {
+        fun obj(json: String) = kotlinx.serialization.json.Json.parseToJsonElement(json) as kotlinx.serialization.json.JsonObject
+        assertEquals(
+            ChatModeration.MessageDeleted("ab24e0b0"),
+            EventSubParser.parseModeration("channel.chat.message_delete", obj("""{"broadcaster_user_id":"1","target_user_id":"7","target_user_login":"x","message_id":"ab24e0b0"}""")),
+        )
+        assertEquals(
+            ChatModeration.UserCleared("7"),
+            EventSubParser.parseModeration("channel.chat.clear_user_messages", obj("""{"broadcaster_user_id":"1","target_user_id":"7","target_user_login":"x"}""")),
+        )
+        assertEquals(ChatModeration.ChatCleared, EventSubParser.parseModeration("channel.chat.clear", obj("""{"broadcaster_user_id":"1"}""")))
+        assertEquals(null, EventSubParser.parseModeration("channel.chat.message_delete", obj("""{"broadcaster_user_id":"1"}""")))
+    }
 }

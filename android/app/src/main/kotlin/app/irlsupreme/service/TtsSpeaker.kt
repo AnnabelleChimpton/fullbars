@@ -74,7 +74,7 @@ class TtsSpeaker(context: Context) : TextToSpeech.OnInitListener {
                     v?.let { tts.voice = it }
                     tts.setPitch(TtsVoice.PITCH)
                     tts.setSpeechRate(TtsVoice.RATE)
-                    tts.synthesizeToFile(text, Bundle(), file, id) == TextToSpeech.SUCCESS
+                    tts.synthesizeToFile(TtsText.plain(text), Bundle(), file, id) == TextToSpeech.SUCCESS
                 }.getOrDefault(false)
             }
             if (!started || withTimeoutOrNull(SYNTH_TIMEOUT_MS) { finished.await() } != true) return null

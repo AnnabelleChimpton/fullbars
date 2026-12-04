@@ -49,12 +49,22 @@ object TtsText {
     fun prepare(raw: String?, blocked: Collection<String> = emptyList()): TtsPrepared {
         var text = control.replace(raw.orEmpty(), " ")
         if (isBlocked(text, blocked)) return TtsPrepared.Drop(TtsDrop.BLOCKED)
-        text = repeats.replace(url.replace(text, "a link")) { it.value.take(3) }
+        text = plain(repeats.replace(url.replace(text, "a link")) { it.value.take(3) })
         text = spaces.replace(text, " ").trim()
         if (text.length > MAX) text = text.take(MAX).substringBeforeLast(' ').ifEmpty { text.take(MAX) }
         if (text.none { it.isLetterOrDigit() }) return TtsPrepared.Drop(TtsDrop.EMPTY)
         return TtsPrepared.Speak(text)
     }
+
+    /**
+     * [s] with nothing a speech engine could take for markup. A message that starts with `<speak>` is read by some
+     * engines as SSML, where `<sub alias="...">` or `<phoneme>` says words that were never in the text the blocked-word
+     * check saw: tags go (their insides were checked as plain words first), and so do stray angle brackets.
+     */
+    fun plain(s: String): String = angle.replace(tag.replace(s, " "), " ")
+
+    private val tag = Regex("""<[^<>]*>""")
+    private val angle = Regex("""[<>]""")
 
     /** Whether [text] holds a built-in or [extra] blocked word or phrase (see the class comment for how they match). */
     fun isBlocked(text: String, extra: Collection<String> = emptyList()): Boolean {

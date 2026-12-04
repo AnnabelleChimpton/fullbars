@@ -106,4 +106,26 @@ class TtsTextTest {
         assertEquals(listOf("3"), b.clear().map { it.id })
         assertEquals(null, b.next())
     }
+
+    @Test fun `nothing a speech engine could take for markup is left in`() {
+        assertEquals(TtsPrepared.Speak("hello there"), TtsText.prepare("<speak>hello <break time='9s'/>there</speak>"))
+        assertEquals("1 2", TtsText.plain("1 < 2").replace(Regex(" +"), " "))
+        assertEquals(TtsPrepared.Drop(TtsDrop.EMPTY), TtsText.prepare("<speak></speak>"))
+        // What a tag would have had the voice say was still checked as words.
+        assertEquals(TtsPrepared.Drop(TtsDrop.BLOCKED), TtsText.prepare("""<sub alias="badword">hi</sub>""", listOf("badword")))
+    }
+
+    @Test fun `a tipper's own name is kept short, on one line, and clean`() {
+        assertEquals("Sam", TipName.safe("  Sam \n"))
+        assertEquals("Sam Smith", TipName.safe("Sam\u202E  Smith"))
+        assertEquals(TipName.SOMEONE, TipName.safe(null))
+        assertEquals(TipName.SOMEONE, TipName.safe("!!!"))
+        assertEquals(TipName.SOMEONE, TipName.safe("free-bits.com"))
+        assertEquals(TipName.SOMEONE, TipName.safe("go to https://x.example"))
+        assertEquals(TipName.SOMEONE, TipName.safe("a badword here", listOf("badword")))
+        assertEquals(TipName.MAX, TipName.safe("x".repeat(200)).length)
+        assertEquals("kit_irl", TipName.safe("kit_irl"))
+        assertEquals("Dr. J", TipName.safe("Dr. J"))
+        assertEquals("J.Smith", TipName.safe("J.Smith"))
+    }
 }

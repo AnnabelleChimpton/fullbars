@@ -138,7 +138,7 @@ object ThankText {
 
     fun of(e: SupportEntry, template: String): String? {
         val what = e.thanksFor ?: return null
-        val name = if (e.name.equals("anonymous", ignoreCase = true)) "" else "@${e.name.removePrefix("@")}"
+        val name = if (e.name.equals("anonymous", ignoreCase = true) || e.name == TipName.SOMEONE) "" else "@${e.name.removePrefix("@")}"
         val t = template.trim().ifEmpty { DEFAULT }
         return AlertTemplate.fill(t, mapOf("name" to name, "what" to what).filterValues { it.isNotEmpty() }).take(MAX).ifBlank { null }
     }

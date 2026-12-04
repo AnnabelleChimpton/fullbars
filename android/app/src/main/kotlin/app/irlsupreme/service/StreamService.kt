@@ -615,6 +615,17 @@ class StreamService : Service() {
             launch {
                 twitch.chat.alerts.collect { AlertQueue.post(it) }
             }
+            // What a mod takes out of chat leaves the phone's chat and, above all, the stream's: a deleted message
+            // used to stay drawn into the video for up to a minute.
+            launch {
+                twitch.chat.moderation.collect { m ->
+                    when (m) {
+                        is app.irlsupreme.twitch.ChatModeration.MessageDeleted -> ChatFeed.remove(m.messageId)
+                        is app.irlsupreme.twitch.ChatModeration.UserCleared -> ChatFeed.removeUser(m.userId)
+                        app.irlsupreme.twitch.ChatModeration.ChatCleared -> ChatFeed.clear(ChatPlatform.TWITCH)
+                    }
+                }
+            }
             launch { runTtsTwitch(twitch) }
             // Which alerts Twitch will actually send this stream: in the log, so a missing follow alert has a reason.
             launch {
@@ -623,7 +634,7 @@ class StreamService : Service() {
                     val now = linkedMapOf(
                         "subs, gifts and raids" to a.notifications, "follows" to a.follows, "your raids" to a.raids,
                         "bits and Power-ups" to a.bits, "hype trains" to a.hypeTrain, "channel points rewards" to a.rewards,
-                        "ad breaks" to a.ads,
+                        "ad breaks" to a.ads, "deleted messages" to a.moderation,
                     )
                     for ((what, st) in now) if (st !is SubscriptionStatus.Pending && logged[what] != st) sessionLog?.line("alerts: $what ${subscriptionWords(st)}")
                     logged = now
@@ -747,7 +758,7 @@ class StreamService : Service() {
             is AltStreamEvent.Message -> {
                 ChatFeed.addLine(AltStreamLines.of(e, now))
                 if (!e.missed && ChatSpeechText.shouldRead(e.text, readAloudMode(), isCommand = false, fromStreamer = e.broadcaster, trusted = e.trusted)) {
-                    ChatSpeechText.utterance(e.name, e.text, null)?.let { chatSpeaker().say(it) }
+                    ChatSpeechText.utterance(e.name, e.text, null, blockedWords())?.let { chatSpeaker().say(it) }
                 }
             }
             is AltStreamEvent.Support -> {
@@ -1001,7 +1012,7 @@ class StreamService : Service() {
     private fun readAloud(m: app.irlsupreme.twitch.ChatMessage, isCommand: Boolean) {
         val mode = readAloudMode()
         if (!ChatSpeechText.shouldRead(m, mode, isCommand)) return
-        val text = ChatSpeechText.utterance(m) ?: return
+        val text = ChatSpeechText.utterance(m, blockedWords()) ?: return
         chatSpeaker().say(text)
     }
 
@@ -1066,6 +1077,9 @@ class StreamService : Service() {
      * thank-you goes at once (after the chime), said over its own card; with the viewer's message it waits the
      * streamer's wait like any viewer text, so a mod can !skip it. Only while viewer TTS is on.
      */
+    /** The streamer's own blocked words and, when they've asked for them, the channel's Twitch blocked terms. */
+    private fun blockedWords(): List<String> = TtsSettings.current(this).let { it.ownList + (if (it.twitchTerms) ttsTwitchTerms else emptyList()) }
+
     private fun sayAlert(a: app.irlsupreme.twitch.TwitchAlert, card: AlertCard) {
         val tts = TtsSettings.current(this)
         if (!tts.on) return
@@ -1278,7 +1292,8 @@ class StreamService : Service() {
             val client = app.irlsupreme.twitch.TipsClient()
             fun watch(name: String, flow: kotlinx.coroutines.flow.Flow<app.irlsupreme.twitch.TwitchAlert.Tip>) = launch {
                 try {
-                    flow.collect { AlertQueue.post(it) }
+                    // A tipper types their own name: it's cleaned before it reaches the card, the list or chat.
+                    flow.collect { AlertQueue.post(it.copy(user = TipName.safe(it.user, blockedWords()))) }
                 } catch (e: app.irlsupreme.twitch.TwitchException.Unauthorized) {
                     Log.w(TAG, "tips: $name refused its token")
                     AlertQueue.tipProblems.value = AlertQueue.tipProblems.value + name

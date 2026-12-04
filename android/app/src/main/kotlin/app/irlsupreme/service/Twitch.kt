@@ -49,6 +49,8 @@ data class ChatLine(
      * and left out of the stream's chat, where viewers already see its alert.
      */
     val support: Boolean = false,
+    /** Who said it (Twitch's user id), so everything from someone timed out or banned can be taken down. */
+    val userId: String? = null,
     /** Whose chat it came from. Lines from anywhere but Twitch carry the platform's name as a small mark. */
     val platform: ChatPlatform = ChatPlatform.TWITCH,
 )
@@ -83,8 +85,11 @@ object ChatFeed {
 
     fun add(m: ChatMessage, isCommand: Boolean) {
         m.fragments.forEach { if (it is app.irlsupreme.twitch.ChatFragment.Emote) EmoteCache.request(it.id) }
-        _lines.update { (it + ChatLine(m.messageId, m.chatterDisplayName, m.color, m.text, isCommand, fragments = m.fragments, notice = m.notice)).takeLast(KEEP) }
+        _lines.update { (it + ChatLine(m.messageId, m.chatterDisplayName, m.color, m.text, isCommand, fragments = m.fragments, notice = m.notice, userId = m.chatterUserId)).takeLast(KEEP) }
     }
+
+    /** Everything [userId] said on Twitch: a mod timed them out or banned them. */
+    fun removeUser(userId: String) = _lines.update { lines -> lines.filterNot { it.platform == ChatPlatform.TWITCH && it.userId == userId } }
 
     /** [e] as a highlighted line: the name, what they did, and their message if any. */
     fun addSupport(e: SupportEntry) {

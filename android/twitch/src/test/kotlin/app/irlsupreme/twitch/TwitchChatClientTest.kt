@@ -103,14 +103,16 @@ class TwitchChatClientTest {
             val job = launch { chat.messages("1001").collect { } }
             assertEquals(
                 listOf(
+                    "channel.chat.message_delete", "channel.chat.clear_user_messages", "channel.chat.clear",
                     "channel.raid", "channel.bits.use",
                     "channel.hype_train.begin", "channel.hype_train.progress", "channel.hype_train.end",
                     "channel.channel_points_custom_reward_redemption.add", "channel.channel_points_automatic_reward_redemption.add",
                     "channel.ad_break.begin",
                 ),
-                extras.types(8),
+                extras.types(11),
             )
             val subs = chat.alertSubscriptions.first { it.ads != SubscriptionStatus.Pending }
+            assertEquals(SubscriptionStatus.Active, subs.moderation)
             assertEquals(SubscriptionStatus.Active, subs.raids)
             assertEquals(SubscriptionStatus.Active, subs.bits)
             assertEquals(SubscriptionStatus.Active, subs.hypeTrain)
@@ -127,10 +129,11 @@ class TwitchChatClientTest {
             ))
             val chat = client(FakeTokens(old))
             val job = launch { chat.messages("1001").collect { } }
-            // Your raids going out need no permission; rewards still have theirs.
+            // What mods take out of chat needs only what reading chat does; your raids going out need no permission;
+            // rewards still have theirs.
             assertEquals(
-                listOf("channel.raid", "channel.channel_points_custom_reward_redemption.add", "channel.channel_points_automatic_reward_redemption.add"),
-                extras.types(3),
+                listOf("channel.chat.message_delete", "channel.chat.clear_user_messages", "channel.chat.clear", "channel.raid", "channel.channel_points_custom_reward_redemption.add", "channel.channel_points_automatic_reward_redemption.add"),
+                extras.types(6),
             )
             val subs = chat.alertSubscriptions.first { it.ads != SubscriptionStatus.Pending }
             assertEquals(SubscriptionStatus.NeedsSignIn, subs.bits)
@@ -411,6 +414,7 @@ class TwitchChatClientTest {
         """.trimIndent()
 
         val EXTRA_TYPES = setOf(
+            "channel.chat.message_delete", "channel.chat.clear_user_messages", "channel.chat.clear",
             "channel.raid", "channel.bits.use", "channel.hype_train.begin", "channel.hype_train.progress", "channel.hype_train.end",
             "channel.channel_points_automatic_reward_redemption.add", "channel.ad_break.begin",
         )

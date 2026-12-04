@@ -51,4 +51,11 @@ class ChatSpeechTextTest {
         assertEquals("Sam watched 12 streams in a row, and says lets go", ChatSpeechText.utterance(streak.copy(text = "lets go")))
         assertTrue(ChatSpeechText.shouldRead(streak, ReadAloud.EVERYONE, false))
     }
+
+    @Test fun `a message with a blocked word isn't read to you, and a blocked name is Someone`() {
+        assertEquals(null, ChatSpeechText.utterance("Sam", "what a badword", null, listOf("badword")))
+        assertEquals("Someone says hi", ChatSpeechText.utterance("badword", "hi", null, listOf("badword")))
+        assertEquals("Sam says hi there", ChatSpeechText.utterance("Sam", "hi <b>there", null).let { it?.replace(Regex("\\s+"), " ") })
+        assertEquals("Sam says hi", ChatSpeechText.utterance("Sam", "hi", null))
+    }
 }

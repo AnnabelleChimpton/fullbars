@@ -40,10 +40,17 @@ object ChatSpeechText {
      * "Sam says this view is unreal", links as "a link", runs of one character shortened, at most [MAX] characters. A
      * notice is said too: "Sam watched 12 streams in a row", then "and says ..." if they wrote something.
      */
-    fun utterance(m: ChatMessage): String? = utterance(m.chatterDisplayName, m.text, m.notice)
+    fun utterance(m: ChatMessage, blocked: Collection<String> = emptyList()): String? = utterance(m.chatterDisplayName, m.text, m.notice, blocked)
 
-    fun utterance(name: String, message: String, notice: String?): String? {
-        val text = repeats.replace(url.replace(message, "a link")) { it.value.take(3) }.trim()
+    /**
+     * [blocked]: the streamer's blocked words, on top of the built-in list. A message with one isn't read at all, as
+     * with viewer TTS: headphones come unplugged, and then it's the phone's speaker next to an open mic. A name with
+     * one is read as "Someone".
+     */
+    fun utterance(name: String, message: String, notice: String?, blocked: Collection<String> = emptyList()): String? {
+        if (TtsText.isBlocked(message, blocked)) return null
+        @Suppress("NAME_SHADOWING") val name = if (TtsText.isBlocked(name, blocked)) "Someone" else name
+        val text = TtsText.plain(repeats.replace(url.replace(message, "a link")) { it.value.take(3) }).trim()
         val clipped = if (text.length <= MAX) text else text.take(MAX).substringBeforeLast(' ') + "…"
         return when {
             notice != null && text.isEmpty() -> "$name $notice"
@@ -75,6 +82,26 @@ object Headphones {
 class ChatSpeaker(private val ctx: Context) : TextToSpeech.OnInitListener {
     private val tts = TextToSpeech(ctx.applicationContext, this)
     private val audio = ctx.getSystemService(AudioManager::class.java)
+
+    /**
+     * Headphones unplugged or earbuds dropped: Android is about to move the sound to the phone's speaker, where the
+     * mic would hear it. Stop at once and forget what was waiting; [say] already checks before each new line.
+     */
+    private val noisy = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: android.content.Intent?) {
+            runCatching { tts.stop() }
+            synchronized(this@ChatSpeaker) { queued = 0 }
+        }
+    }
+
+    init {
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                ctx.applicationContext, noisy, android.content.IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }
+    }
     @Volatile private var ready = false
     private var queued = 0
 
@@ -100,10 +127,11 @@ class ChatSpeaker(private val ctx: Context) : TextToSpeech.OnInitListener {
             if (queued >= MAX_QUEUED) { tts.stop(); queued = 0 } // fallen behind: start again from the newest
             queued++
         }
-        tts.speak(text, TextToSpeech.QUEUE_ADD, Bundle(), "chat-${System.nanoTime()}")
+        tts.speak(TtsText.plain(text), TextToSpeech.QUEUE_ADD, Bundle(), "chat-${System.nanoTime()}")
     }
 
     fun shutdown() {
+        runCatching { ctx.applicationContext.unregisterReceiver(noisy) }
         runCatching { tts.stop(); tts.shutdown() }
     }
 

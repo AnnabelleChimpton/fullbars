@@ -181,6 +181,15 @@ data class Redemption(
 )
 
 /** Parsed EventSub WebSocket frame (https://dev.twitch.tv/docs/eventsub/handling-websocket-events/). */
+/** Something a mod (or Twitch) took out of chat. */
+sealed interface ChatModeration {
+    /** One message, by the id its [ChatMessage.messageId] had. */
+    data class MessageDeleted(val messageId: String) : ChatModeration
+    /** Everything [userId] said: they were timed out or banned. */
+    data class UserCleared(val userId: String) : ChatModeration
+    data object ChatCleared : ChatModeration
+}
+
 internal sealed interface EventSubMessage {
     val messageId: String
 
@@ -218,6 +227,17 @@ internal object EventSubParser {
                 payload.subscription?.status ?: "unknown",
             )
             else -> EventSubMessage.Unknown(id, frame.metadata.messageType)
+        }
+    }
+
+    /** A `channel.chat.message_delete`, `channel.chat.clear_user_messages` or `channel.chat.clear` event; null if it names nothing. */
+    fun parseModeration(type: String, event: JsonObject): ChatModeration? {
+        fun str(k: String) = (event[k] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content?.ifEmpty { null }
+        return when (type) {
+            TwitchChatClient.MESSAGE_DELETE_TYPE -> str("message_id")?.let { ChatModeration.MessageDeleted(it) }
+            TwitchChatClient.CLEAR_USER_TYPE -> str("target_user_id")?.let { ChatModeration.UserCleared(it) }
+            TwitchChatClient.CLEAR_TYPE -> ChatModeration.ChatCleared
+            else -> null
         }
     }
 

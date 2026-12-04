@@ -93,6 +93,13 @@ class TwitchChatClient(
     /** The streamer's own raids going out (`channel.raid` from their channel), while [messages] is collected. */
     val raidsOut: kotlinx.coroutines.flow.SharedFlow<RaidSent> = _raidsOut
 
+    private val _moderation = kotlinx.coroutines.flow.MutableSharedFlow<ChatModeration>(extraBufferCapacity = 64)
+    /**
+     * Messages taken back out of chat while [messages] is collected: one a mod deleted, everything from someone timed
+     * out or banned, or the whole chat cleared. Whatever shows chat (the stream's own chat most of all) must drop them.
+     */
+    val moderation: kotlinx.coroutines.flow.SharedFlow<ChatModeration> = _moderation
+
     private val _adBreaks = kotlinx.coroutines.flow.MutableSharedFlow<AdBreak>(extraBufferCapacity = 8)
     /** Ad breaks starting on the channel (needs channel:read:ads), while [messages] is collected. */
     val adBreaks: kotlinx.coroutines.flow.SharedFlow<AdBreak> = _adBreaks
@@ -210,7 +217,7 @@ class TwitchChatClient(
                 redemptionRewardId.collectLatest { subscribeRedemptions(broadcasterId, it, welcome.sessionId) }
             }
             // Support events beyond subs and follows: alongside chat rather than ahead of it, so chat isn't held up.
-            val extras = launch { subscribeExtras(broadcasterId, welcome.sessionId) }
+            val extras = launch { subscribeExtras(broadcasterId, readerUserId, welcome.sessionId) }
             _state.value = ChatConnectionState.Connected
             onConnected()
             try {
@@ -263,7 +270,7 @@ class TwitchChatClient(
      * reward, each when the sign-in has its permission (otherwise [SubscriptionStatus.NeedsSignIn]). Best effort, like
      * [subscribeAlerts]; while Bits are active, chat-message cheers are ignored so a cheer isn't counted twice.
      */
-    private suspend fun subscribeExtras(broadcasterId: String, sessionId: String) {
+    private suspend fun subscribeExtras(broadcasterId: String, readerUserId: String, sessionId: String) {
         val broadcaster = mapOf("broadcaster_user_id" to broadcasterId)
         suspend fun one(type: String, version: String, condition: Map<String, String> = broadcaster) = subscribeWithRetry {
             helix.createEventSubSubscription(it, type = type, version = version, condition = condition, sessionId = sessionId)
@@ -277,6 +284,14 @@ class TwitchChatClient(
             }
             return status
         }
+        // First: what mods take out of chat (the same permission as reading it), so a deleted message leaves the stream.
+        val reader = mapOf("broadcaster_user_id" to broadcasterId, "user_id" to readerUserId)
+        var moderation: SubscriptionStatus = SubscriptionStatus.Active
+        for (type in listOf(MESSAGE_DELETE_TYPE, CLEAR_USER_TYPE, CLEAR_TYPE)) {
+            val s = one(type, "1", reader)
+            if (s !is SubscriptionStatus.Active && moderation is SubscriptionStatus.Active) moderation = s
+        }
+        _alertSubscriptions.update { it.copy(moderation = moderation) }
         _alertSubscriptions.update { it.copy(raids = one(RAID_TYPE, "1", mapOf("from_broadcaster_user_id" to broadcasterId))) }
         _alertSubscriptions.update { it.copy(bits = all(TwitchConfig.SCOPE_READ_BITS, BITS_TYPE to "1")) }
         _alertSubscriptions.update {
@@ -389,6 +404,8 @@ class TwitchChatClient(
                             // Watch streaks: a line in chat, as on Twitch, not an alert.
                             EventSubParser.parseChatNotice(msg.messageId, msg.event)?.let { send(it) }
                         }
+                        MESSAGE_DELETE_TYPE, CLEAR_USER_TYPE, CLEAR_TYPE ->
+                            EventSubParser.parseModeration(msg.subscriptionType, msg.event)?.let { _moderation.tryEmit(it) }
                         FOLLOW_TYPE -> _alerts.tryEmit(EventSubParser.parseFollow(msg.messageId, msg.event))
                         REDEMPTION_TYPE -> {
                             val r = EventSubParser.parseRedemption(msg.event)
@@ -486,6 +503,9 @@ class TwitchChatClient(
     internal companion object {
         const val CHAT_MESSAGE_TYPE = "channel.chat.message"
         const val CHAT_NOTIFICATION_TYPE = "channel.chat.notification"
+        const val MESSAGE_DELETE_TYPE = "channel.chat.message_delete"
+        const val CLEAR_USER_TYPE = "channel.chat.clear_user_messages"
+        const val CLEAR_TYPE = "channel.chat.clear"
         const val FOLLOW_TYPE = "channel.follow"
         const val REDEMPTION_TYPE = "channel.channel_points_custom_reward_redemption.add"
         const val AUTOMATIC_REWARD_TYPE = "channel.channel_points_automatic_reward_redemption.add"
@@ -567,4 +587,6 @@ data class AlertSubscriptions(
     val hypeTrain: SubscriptionStatus = SubscriptionStatus.Pending,
     val rewards: SubscriptionStatus = SubscriptionStatus.Pending,
     val ads: SubscriptionStatus = SubscriptionStatus.Pending,
+    /** Deleted messages, timeouts and bans, and chat clears. */
+    val moderation: SubscriptionStatus = SubscriptionStatus.Pending,
 )
