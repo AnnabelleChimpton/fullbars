@@ -1251,22 +1251,26 @@ class SetupController internal constructor(private val ctx: Context, private val
                     val client = BrbClient(p)
                     var userId: String? = null
                     var test = false
+                    // This stream's name, told to the server with its output, so a late "it ended" from the stream
+                    // before can't end this one. Cleared first: the branch that tells the server nothing leaves none.
+                    app.irlsupreme.service.BrbStream.clear(ctx)
+                    fun streamName() = app.irlsupreme.service.BrbStream.begin(ctx)
                     when {
                         sendToObs -> {
-                            withContext(Dispatchers.IO) { client.setOutputObs() }
+                            withContext(Dispatchers.IO) { client.setOutputObs(streamName()) }
                             // Chat and mod commands still work through Twitch when signed in.
                             userId = signedInUserId()
                         }
                         signIn is SignIn.SignedIn && !useKey -> {
                             val setup = withContext(Dispatchers.IO) { twitch.prepareBroadcast(bandwidthTest = testMode) }
                             channel = setup.channel
-                            withContext(Dispatchers.IO) { client.setOutput(setup.publishUrl.url) }
+                            withContext(Dispatchers.IO) { client.setOutput(setup.publishUrl.url, streamName()) }
                             userId = setup.user.id
                             test = testMode
                         }
                         useKey && key.isNotBlank() -> {
                             val k = key.trim()
-                            withContext(Dispatchers.IO) { secrets.put("stream_key", k); client.setOutput(keyUrl(k)) }
+                            withContext(Dispatchers.IO) { secrets.put("stream_key", k); client.setOutput(keyUrl(k), streamName()) }
                             userId = signedInUserId()
                             test = testMode
                         }

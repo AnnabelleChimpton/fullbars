@@ -21,6 +21,14 @@ set -eu
 SRTLA_PORT=${SRTLA_PORT:-5000}; W=${SLATE_W:-1920}; H=${SLATE_H:-1080}
 mkdir -p /data
 
+# Started as root (the default): make /data the brb user's, then run everything below as that user. A server set up
+# before this has root-owned files there; this is what carries them over. The right to listen on a port below 1024
+# is kept, in case SRTLA_PORT is one.
+if [ "$(id -u)" = 0 ]; then
+  chown -R brb:brb /data
+  exec setpriv --reuid=brb --regid=brb --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service -- "$0" "$@"
+fi
+
 # Default BRB slate. The phone sends its own (identical encoder settings, so SPS/PPS match) about 2 s into each
 # stream; the keeper keeps that in /data/slate-phone.ts and prefers it. This one only covers a first dropout before then.
 if [ ! -s /data/slate.ts ]; then  # -s: a killed earlier run can leave an empty file

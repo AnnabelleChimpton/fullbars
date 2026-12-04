@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -372,5 +374,40 @@ func TestDemuxLiveGivesUpOnGarbage(t *testing.T) {
 	err := demuxLive(context.Background(), bytes.NewReader(junk), func(*au) {}, func(error) { skips++ }, nil)
 	if err == nil || skips != maxSkipsInARow {
 		t.Fatalf("err=%v skips=%d", err, skips)
+	}
+}
+
+func TestEndRequestForAnEarlierStreamIsDropped(t *testing.T) {
+	dir := t.TempDir()
+	// Nothing named yet: every request counts, as with older apps.
+	if endIsStale(dir, "") || endIsStale(dir, "streamAAAAAAAA") {
+		t.Fatal("with no stream named on the server, nothing is stale")
+	}
+	setStreamID(dir, "streamAAAAAAAA")
+	if endIsStale(dir, "streamAAAAAAAA") {
+		t.Fatal("the newest stream's own end request")
+	}
+	if endIsStale(dir, "") {
+		t.Fatal("an app that names no stream is taken at its word")
+	}
+	// The streamer went live again before the first stream's request landed.
+	setStreamID(dir, "streamBBBBBBBB")
+	if !endIsStale(dir, "streamAAAAAAAA") {
+		t.Fatal("a request naming the earlier stream must be dropped")
+	}
+	if endIsStale(dir, "streamBBBBBBBB") {
+		t.Fatal("the new stream's own request")
+	}
+	// A stream started without a name (the server's own output) forgets the old one.
+	setStreamID(dir, "")
+	if endIsStale(dir, "streamAAAAAAAA") {
+		t.Fatal("no newest name: nothing to judge against")
+	}
+	for _, bad := range []string{"short", "has space in it", "../../etc/passwd", strings.Repeat("x", 65)} {
+		setStreamID(dir, "streamBBBBBBBB")
+		setStreamID(dir, bad)
+		if _, err := os.Stat(filepath.Join(dir, streamIDFile)); err == nil {
+			t.Fatalf("%q is not a stream name and must not be stored", bad)
+		}
 	}
 }

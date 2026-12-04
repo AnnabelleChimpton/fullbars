@@ -3,7 +3,9 @@
 #   server/brb/deploy.sh root@HOST        # or a host alias from ~/.ssh/config
 #   PUBLIC_HOST=203.0.113.10 server/brb/deploy.sh myvps   # when phones must use a different address than SSH does
 # Settings live on the server, in /opt/fullbars-brb/env (KEY=value lines): SRTLA_PORT, OBS_PORT, STATS_PORT,
-# SERVER_NAME, HOLD, REC_KEEP, OUTPUT_URL. Don't pass OUTPUT_URL here; the app sends your Twitch details itself.
+# SERVER_NAME, HOLD, REC_KEEP, OUTPUT_URL, MEMORY. Don't pass OUTPUT_URL here; the app sends your Twitch details itself.
+# MEMORY is the container's memory limit (default 256m); raise it (MEMORY=512m) if `docker inspect` shows the server
+# was killed for memory (OOMKilled) with several Also stream to destinations on.
 # Run deploy.sh again after changing a port there.
 set -euo pipefail
 TARGET=${1:?usage: deploy.sh user@host}
@@ -50,12 +52,13 @@ mkdir -p /opt/fullbars-brb/src /opt/fullbars-brb/data && cd /opt/fullbars-brb/sr
 touch /opt/fullbars-brb/env && chmod 600 /opt/fullbars-brb/env
 port() { v=$(sed -n "s/^$1=//p" /opt/fullbars-brb/env | tail -n 1 | tr -dc 0-9); echo "${v:-$2}"; }
 SRTLA=$(port SRTLA_PORT 5000); OBS=$(port OBS_PORT 5001); STATS=$(port STATS_PORT 8181)
+MEMORY=$(sed -n "s/^MEMORY=//p" /opt/fullbars-brb/env | tail -n 1 | tr -dc 0-9a-zA-Z); MEMORY=${MEMORY:-256m}
 echo "Building… the first build takes a few minutes."
 docker build -q -t fullbars-brb -f brb/Dockerfile . >/dev/null
 docker rm -f fullbars-brb >/dev/null 2>&1 || true
 docker run -d --name fullbars-brb --restart unless-stopped --env-file /opt/fullbars-brb/env -e PUBLIC_HOST="$PUBLIC_HOST" \
   -p "$SRTLA:$SRTLA/udp" -p "$SRTLA:$SRTLA/tcp" -p "$OBS:$OBS/udp" -p "$STATS:$STATS/tcp" \
-  -v /opt/fullbars-brb/data:/data --memory 256m fullbars-brb >/dev/null
+  -v /opt/fullbars-brb/data:/data --memory "$MEMORY" fullbars-brb >/dev/null
 sleep 3; docker logs fullbars-brb 2>&1 | tail -4; docker ps --filter name=fullbars-brb --format "{{.Names}} {{.Status}} {{.Ports}}"
 echo
 echo "Allow these in your provider's firewall (on Oracle Cloud: in the instance's subnet security list too):"

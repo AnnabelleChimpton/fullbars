@@ -579,7 +579,7 @@ class StreamService : Service() {
         val t0 = System.nanoTime()
         val result = runCatching {
             val pairing = BrbPairingStore(SecretStore(this)).load() ?: throw BrbException("no paired BRB server")
-            BrbClient(pairing).end()
+            BrbClient(pairing).end(stream = BrbStream.current(this))
         }
         val ms = (System.nanoTime() - t0) / 1_000_000
         result.onSuccess {

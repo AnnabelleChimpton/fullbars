@@ -23,7 +23,8 @@ Your scenes, chat and alerts are drawn by your phone before it sends, so they al
 
 You need a small Linux VPS with Docker. Any provider works (about €4–8/month; Oracle's free tier works too). It's
 capped at 256 MB of memory and uses almost no CPU, because it doesn't re-encode your video. It can share a server
-with other things.
+with other things. Inside its container it runs as an unprivileged user, not root. If you use several Also stream to
+destinations and the server gets killed for memory, add `MEMORY=512m` to `/opt/fullbars-brb/env` and deploy again.
 
 You also need a Mac or Linux computer (on Windows, use WSL) that can SSH into the VPS as root. If the VPS doesn't
 have Docker yet, install it with your provider's Docker image or

@@ -122,6 +122,8 @@ func (c *control) putOutput(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		URL  string `json:"url"`
 		Mode string `json:"mode"`
+		// Stream: the app's name for the stream it's about to start (see end.go); older apps send none.
+		Stream string `json:"stream"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected {\"url\": ...} or {\"mode\": \"obs\"}"})
@@ -138,6 +140,7 @@ func (c *control) putOutput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store it"})
 		return
 	}
+	setStreamID(c.dir, body.Stream)
 	log.Printf("control: output set to %s", describeURL(body.URL))
 	writeJSON(w, http.StatusOK, summarize(body.URL))
 }

@@ -21,8 +21,12 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=srtla /src/srtla_rec /usr/local/bin/srtla_rec
 COPY --from=keeper /stay-live /usr/local/bin/stay-live
-RUN ln -s /usr/local/bin/stay-live /usr/local/bin/brb
+# Everything runs as this user, not root: srtla_rec reads whatever the internet sends to the bonding port. The
+# entrypoint starts as root only to hand /data over (servers set up before this have root-owned files there), then
+# drops to it; `brb` drops the same way, so `docker exec ... brb pair` doesn't leave root-owned files behind.
+RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin brb
+COPY brb/brb.sh /usr/local/bin/brb
 COPY brb/entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh /usr/local/bin/brb
 EXPOSE 5000/udp 5000/tcp
 ENTRYPOINT ["/entrypoint.sh"]

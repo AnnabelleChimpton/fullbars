@@ -158,8 +158,8 @@ class BrbClient(private val pairing: BrbPairing) {
     }
 
     /** Where the server sends the stream from the next go-live on (an RTMP(S)/SRT URL with the key). */
-    fun setOutput(url: String) {
-        val body = JSONObject().put("url", url).toString().toRequestBody("application/json".toMediaType())
+    fun setOutput(url: String, stream: String? = null) {
+        val body = JSONObject().put("url", url).putOpt("stream", stream).toString().toRequestBody("application/json".toMediaType())
         call(Request.Builder().url("$base/v1/output").put(body))
     }
 
@@ -181,8 +181,8 @@ class BrbClient(private val pairing: BrbPairing) {
     }
 
     /** "My OBS": the server serves the stream for home OBS to pull (settings: `brb obs` on the server). */
-    fun setOutputObs() {
-        val body = JSONObject().put("mode", "obs").toString().toRequestBody("application/json".toMediaType())
+    fun setOutputObs(stream: String? = null) {
+        val body = JSONObject().put("mode", "obs").putOpt("stream", stream).toString().toRequestBody("application/json".toMediaType())
         call(Request.Builder().url("$base/v1/output").put(body))
     }
 
@@ -215,9 +215,12 @@ class BrbClient(private val pairing: BrbPairing) {
      * runs on its own thread and is abandoned when time is up): ending a stream must not wait on a dead link. Throws an
      * IOException ([BrbException] for a refusal or no answer in time) when the server didn't confirm.
      */
-    fun end(timeoutMs: Long = END_TIMEOUT_MS) {
+    fun end(timeoutMs: Long = END_TIMEOUT_MS, stream: String? = null) {
         val quick = http.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
-        val task = FutureTask { call(Request.Builder().url("$base/v1/end").post(ByteArray(0).toRequestBody()), quick) }
+        // The stream's name ([BrbStream]): if this request lands late, after the streamer is live again, the server
+        // can tell it was for the stream before and leave the new one alone.
+        val body = if (stream == null) ByteArray(0).toRequestBody() else JSONObject().put("stream", stream).toString().toRequestBody("application/json".toMediaType())
+        val task = FutureTask { call(Request.Builder().url("$base/v1/end").post(body), quick) }
         Thread(task, "brb-end").apply { isDaemon = true }.start()
         try {
             task.get(timeoutMs, TimeUnit.MILLISECONDS)
@@ -421,4 +424,29 @@ sealed interface RemoteCommand {
 
         private val LOGIN = Regex("[a-z0-9_]{1,25}")
     }
+}
+
+/**
+ * The name this phone gives each bonded stream, so the BRB server can match "this stream ended" to the stream it was
+ * said about. Made as Go live tells the server where to send the stream, kept until the next one; null when Go live
+ * told the server nothing (it uses its own output), and then the end request names no stream, as before.
+ */
+object BrbStream {
+    private const val KEY = "brb_stream_id"
+    private const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+    /** A new name, remembered as this phone's current stream. */
+    fun begin(context: android.content.Context): String {
+        val rnd = java.security.SecureRandom()
+        val id = String(CharArray(22) { ALPHABET[rnd.nextInt(ALPHABET.length)] })
+        prefs(context).edit().putString(KEY, id).apply()
+        return id
+    }
+
+    /** No name for the stream about to start. */
+    fun clear(context: android.content.Context) = prefs(context).edit().remove(KEY).apply()
+
+    fun current(context: android.content.Context): String? = prefs(context).getString(KEY, null)
+
+    private fun prefs(context: android.content.Context) = context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
 }
