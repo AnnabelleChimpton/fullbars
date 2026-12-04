@@ -222,4 +222,81 @@ class LoopbackIntegrationTest {
             serverThread.join(500)
         }
     }
+
+    @Test
+    fun `a listener that throws costs nothing but its own event`() {
+        val server = DatagramSocket(0, loopback).apply { soTimeout = 100 }
+        val receiver = FakeSrtlaReceiver(InetSocketAddress("127.0.0.1", server.localPort))
+        val thrown = java.util.concurrent.atomic.AtomicInteger()
+        val sender = SrtlaSender(
+            onEvent = { thrown.incrementAndGet(); throw IllegalStateException("listener bug") },
+            log = { if ("listener" in it) throw IllegalStateException("logger bug") },
+        ).start()
+        try {
+            sender.addLink("wifi", receiver.address) { DatagramChannel.open().bind(InetSocketAddress(loopback, 0)) }
+            waitFor(10_000, "the link to come up all the same") { sender.stats.links.any { it.phase == LinkPhase.CONNECTED } }
+            assertTrue(thrown.get() > 0, "the listener was called, and threw")
+        } finally {
+            sender.close(); receiver.close(); server.close()
+        }
+    }
+
+    @Test
+    fun `a link whose socket can't be opened at first is opened as soon as it can be`() {
+        val server = DatagramSocket(0, loopback).apply { soTimeout = 100 }
+        val receiver = FakeSrtlaReceiver(InetSocketAddress("127.0.0.1", server.localPort))
+        val events = Collections.synchronizedList(mutableListOf<SrtlaEvent>())
+        val sender = SrtlaSender(onEvent = { events += it }).start()
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        try {
+            val id = sender.addLink("cell", receiver.address) {
+                // The network isn't usable yet: an IOException, then what Android's bindSocket can throw instead.
+                when (calls.incrementAndGet()) {
+                    1 -> throw java.net.SocketException("network not ready")
+                    2 -> throw IllegalStateException("network gone")
+                    else -> DatagramChannel.open().bind(InetSocketAddress(loopback, 0))
+                }
+            }
+            waitFor(10_000, "the link to come up on a later try") { sender.stats.links.any { it.id == id && it.phase == LinkPhase.CONNECTED } }
+            assertTrue(calls.get() >= 3)
+            assertTrue(events.any { it is SrtlaEvent.LinkDown && it.linkId == id && it.reason.startsWith("could not open") }, "said once that it couldn't open")
+        } finally {
+            sender.close(); receiver.close(); server.close()
+        }
+    }
+
+    @Test
+    fun `a sender that was never started still closes its sockets`() {
+        val sender = SrtlaSender()
+        val port = sender.localPort
+        sender.close()
+        sender.close() // twice is fine
+        DatagramSocket(port, loopback).close() // the port is free again
+    }
+
+    @Test
+    fun `links owed a socket are tried again, less often each time, until one opens`() {
+        val r = LinkRepair(errorsToFail = 3, firstMs = 500, maxMs = 5_000)
+        assertEquals(listOf(false, false, true, false, false), (1..5).map { r.sendFailed(7) }, "failed once, at the third error in a row")
+        // The replacement couldn't be opened: it's owed one, and tried again later and later.
+        assertEquals(1, r.openFailed(7, nowMs = 1_000))
+        val due = ArrayList<Int>()
+        r.due(1_499, due); assertTrue(due.isEmpty())
+        r.due(1_500, due); assertEquals(listOf(7), due)
+        assertEquals(2, r.openFailed(7, nowMs = 1_500))
+        due.clear(); r.due(2_499, due); assertTrue(due.isEmpty())
+        due.clear(); r.due(2_500, due); assertEquals(listOf(7), due)
+        assertEquals(listOf(500L, 1_000L, 2_000L, 4_000L, 5_000L, 5_000L), (1..6).map { r.delayMs(it) })
+        // It opened: nothing owed, and the count of errors starts over.
+        r.opened(7)
+        assertTrue(!r.waiting)
+        assertEquals(listOf(false, false, true), (1..3).map { r.sendFailed(7) })
+        // The old socket sending again also settles it.
+        r.openFailed(7, 10_000); r.sendWorked(7)
+        assertTrue(!r.waiting)
+        assertEquals(false, r.sendFailed(7))
+        // A removed link is forgotten.
+        r.openFailed(8, 0); r.forget(8)
+        assertTrue(!r.waiting)
+    }
 }

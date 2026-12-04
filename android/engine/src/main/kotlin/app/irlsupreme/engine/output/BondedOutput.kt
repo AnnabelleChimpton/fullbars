@@ -330,6 +330,7 @@ class BondedOutput(
         is SrtlaEvent.LinkExcluded -> "link ${e.label} carries no data: ${e.reason}"
         is SrtlaEvent.LinkReadmitted -> "link ${e.label} carries data again"
         SrtlaEvent.LatencyTooLow -> "SRT latency too low for these links: the quickest carry the stream anyway"
+        is SrtlaEvent.SenderStopped -> "bonding stopped: ${e.reason}"
     }
 
     internal companion object {

@@ -66,6 +66,9 @@ sealed interface SrtlaEvent {
     data class LinkReadmitted(val linkId: Int, val label: String) : SrtlaEvent
     /** No link's delay fits the SRT latency: the fastest carry the stream anyway, and packets will arrive late. */
     data object LatencyTooLow : SrtlaEvent
+
+    /** The sender's thread ended by itself (not by close): nothing is bonded any more. [reason] is for a log. */
+    data class SenderStopped(val reason: String) : SrtlaEvent
 }
 
 data class LinkStats(
