@@ -49,14 +49,14 @@ func statsKey(token string) string {
 
 // pullServer serves the keeper's MPEG-TS to SRT callers (OBS) that present the play stream id and passphrase.
 type pullServer struct {
-	ln     srt.Listener
-	events func(string)
-	mu     sync.Mutex
-	subs   map[*subscriber]struct{}
-	carry  []byte // bytes not yet forming a full SRT payload
-	pat    []byte // latest PAT and PMT packets, so a joining viewer can decode from its first keyframe
-	pmt    []byte
-	pmtPID int
+	ln       srt.Listener
+	events   func(string)
+	mu       sync.Mutex
+	subs     map[*subscriber]struct{}
+	carry    []byte // bytes not yet forming a full SRT payload
+	tsTables        // latest PAT and PMT packets, so a joining viewer can decode from its first keyframe
+	// Refusals said at most once a minute per address: the port is open to the internet while My OBS is on.
+	rejects rejectLog
 }
 
 type subscriber struct {
@@ -91,7 +91,9 @@ func (p *pullServer) accept(dir string) {
 		id, _, _ := strings.Cut(strings.TrimPrefix(req.StreamId(), "/"), "?")
 		if token == "" || id != "play/"+playID(token) || !req.IsEncrypted() {
 			req.Reject(srt.REJ_PEER)
-			p.events(fmt.Sprintf("OBS output: refused %s (wrong stream id or not encrypted)", req.RemoteAddr()))
+			if p.rejects.allow(req.RemoteAddr(), time.Now()) {
+				p.events(fmt.Sprintf("OBS output: refused %s (wrong stream id or not encrypted)", req.RemoteAddr()))
+			}
 			continue
 		}
 		if err := req.SetPassphrase(playPassphrase(token)); err != nil {
@@ -166,31 +168,7 @@ func (p *pullServer) Write(b []byte) (int, error) {
 
 // scan remembers the newest PAT/PMT in a chunk and returns the offset of a video keyframe's first packet (the
 // keeper's muxer sets random_access_indicator there), or -1.
-func (p *pullServer) scan(chunk []byte) (keyframe int) {
-	keyframe = -1
-	for i := 0; i+188 <= len(chunk); i += 188 {
-		pkt := chunk[i : i+188]
-		if pkt[0] != 0x47 {
-			continue
-		}
-		pid := int(pkt[1]&0x1f)<<8 | int(pkt[2])
-		pusi := pkt[1]&0x40 != 0
-		switch {
-		case pid == 0 && pusi:
-			p.pat = append(p.pat[:0], pkt...)
-			if v := pmtPIDFromPAT(pkt); v > 0 {
-				p.pmtPID = v
-			}
-		case pid == p.pmtPID && pusi:
-			p.pmt = append(p.pmt[:0], pkt...)
-		case pid == outVideoPID && pusi && pkt[3]&0x20 != 0 && pkt[4] > 0 && pkt[5]&0x40 != 0:
-			if keyframe < 0 {
-				keyframe = i
-			}
-		}
-	}
-	return keyframe
-}
+func (p *pullServer) scan(chunk []byte) (keyframe int) { return p.tsTables.scan(chunk, false) }
 
 // pmtPIDFromPAT reads the first program's PMT PID from a single-packet PAT.
 func pmtPIDFromPAT(pkt []byte) int {

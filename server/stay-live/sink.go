@@ -195,14 +195,13 @@ type ffmpegOut struct {
 	stallKill              time.Duration // a single write blocked this long means ffmpeg hung: kill it
 
 	// Keeper side (Write).
-	carry    []byte
-	gen      int64 // the ffmpeg run this side is synced to
-	synced   bool
-	pat, pmt []byte
-	pmtPID   int
-	dropped  time.Time // last "falling behind" event
-	behind   bool      // overflowed, and still waiting for the keyframe to resume on
-	closed   bool
+	carry  []byte
+	gen    int64 // the ffmpeg run this side is synced to
+	synced bool
+	tsTables
+	dropped time.Time // last "falling behind" event
+	behind  bool      // overflowed, and still waiting for the keyframe to resume on
+	closed  bool
 
 	// Shared.
 	live   atomic.Int64 // the running ffmpeg's generation; 0 while there is none
@@ -356,9 +355,23 @@ func (o *ffmpegOut) overflow(n int) {
 
 // scan remembers the PAT and PMT and returns the offset of the first video keyframe packet (random access
 // indicator set by the keeper's muxer), or -1.
-func (o *ffmpegOut) scan(pkts []byte) int {
-	for i := 0; i+tsPacket <= len(pkts); i += tsPacket {
-		pkt := pkts[i : i+tsPacket]
+func (o *ffmpegOut) scan(pkts []byte) int { return o.tsTables.scan(pkts, true) }
+
+// tsTables is the newest PAT and PMT seen in the keeper's output, kept so that whoever joins it (ffmpeg after a
+// restart, an OBS viewer) can be given them ahead of its first keyframe. One scanner for both outputs: they used to
+// carry a copy each.
+type tsTables struct {
+	pat, pmt []byte
+	pmtPID   int
+}
+
+// scan remembers the PAT and PMT in chunk and returns the offset of the first video keyframe packet (the keeper's
+// muxer sets random_access_indicator there), or -1. stopAtKeyframe: return at that packet without reading the rest
+// (the ffmpeg output restarts from there); otherwise the whole chunk's tables are remembered.
+func (t *tsTables) scan(chunk []byte, stopAtKeyframe bool) int {
+	keyframe := -1
+	for i := 0; i+tsPacket <= len(chunk); i += tsPacket {
+		pkt := chunk[i : i+tsPacket]
 		if pkt[0] != 0x47 {
 			continue
 		}
@@ -366,17 +379,22 @@ func (o *ffmpegOut) scan(pkts []byte) int {
 		pusi := pkt[1]&0x40 != 0
 		switch {
 		case pid == 0 && pusi:
-			o.pat = append(o.pat[:0], pkt...)
+			t.pat = append(t.pat[:0], pkt...)
 			if v := pmtPIDFromPAT(pkt); v > 0 {
-				o.pmtPID = v
+				t.pmtPID = v
 			}
-		case o.pmtPID != 0 && pid == o.pmtPID && pusi:
-			o.pmt = append(o.pmt[:0], pkt...)
+		case t.pmtPID != 0 && pid == t.pmtPID && pusi:
+			t.pmt = append(t.pmt[:0], pkt...)
 		case pid == outVideoPID && pusi && pkt[3]&0x20 != 0 && pkt[4] > 0 && pkt[5]&0x40 != 0:
-			return i
+			if stopAtKeyframe {
+				return i
+			}
+			if keyframe < 0 {
+				keyframe = i
+			}
 		}
 	}
-	return -1
+	return keyframe
 }
 
 // Close sends ffmpeg the end of its input (the queued data first) and waits briefly for it to finish.
@@ -556,13 +574,24 @@ func (o *ffmpegOut) runOnce(gen int64, restarted bool) (reason string, err error
 }
 
 var (
-	keyInPath  = regexp.MustCompile(`((?:rtmps?|srt)://[^\s/?]+/[^\s/?]+/)[^\s'"?]+`)
-	keyInQuery = regexp.MustCompile(`((?:rtmps?|srt)://[^\s?]+)\?[^\s'"]+`)
+	// scheme://host/ then the first path segment, then (optionally) everything after it.
+	keyInPath  = regexp.MustCompile(`((?:rtmps?|srt)://[^\s/?'"]+/)([^\s/?'"]+)(/[^\s'"?]+)?`)
+	keyInQuery = regexp.MustCompile(`((?:rtmps?|srt)://[^\s?'"]+)\?[^\s'"]+`)
+	keyInUser  = regexp.MustCompile(`((?:rtmps?|srt)://)[^\s/@'"]+@`)
 )
 
-// redactKeys removes secrets from URLs in a log line: whatever follows "scheme://host/app/" (Twitch: the stream
-// key) and any query string (SRT outputs carry stream ids and passphrases there).
+// redactKeys removes secrets from URLs in a log line: a user:password before the host, whatever follows
+// "scheme://host/app/" (Twitch: the stream key), a path of one piece ("scheme://host/KEY": some servers take the key
+// there, and it can't be told from an app name, so it goes), and any query string (SRT outputs carry stream ids and
+// passphrases there).
 func redactKeys(line string) string {
+	line = keyInUser.ReplaceAllString(line, "${1}<redacted>@")
 	line = keyInQuery.ReplaceAllString(line, "${1}?<redacted>")
-	return keyInPath.ReplaceAllString(line, "${1}<key redacted>")
+	return keyInPath.ReplaceAllStringFunc(line, func(m string) string {
+		p := keyInPath.FindStringSubmatch(m)
+		if p[3] == "" {
+			return p[1] + "<key redacted>"
+		}
+		return p[1] + p[2] + "/<key redacted>"
+	})
 }

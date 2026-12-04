@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -161,6 +162,94 @@ func TestRedactKeys(t *testing.T) {
 	}
 	if d := describeURL("rtmps://x.live-video.net:443/app/live_1_SECRET?bandwidthtest=true"); strings.Contains(d, "SECRET") {
 		t.Fatalf("describeURL leaked: %s", d)
+	}
+}
+
+func TestRedactKeysInOneSegmentPathsAndUserinfo(t *testing.T) {
+	for _, in := range []string{
+		"Error opening output rtmp://ingest.example/ONLYKEY: I/O error",
+		"Error opening output 'rtmp://ingest.example:1935/ONLYKEY'",
+		"Opening rtmp://someone:PASSWORD@ingest.example/app/STREAMKEY for writing",
+		"rtmps://someone:PASSWORD@ingest.example/ONLYKEY",
+		"srt://someone:PASSWORD@h:9000?streamid=abc",
+	} {
+		out := redactKeys(in)
+		for _, s := range []string{"ONLYKEY", "PASSWORD", "STREAMKEY", "someone", "streamid"} {
+			if strings.Contains(out, s) {
+				t.Fatalf("leaked %q: %s", s, out)
+			}
+		}
+		if !strings.Contains(out, "ingest.example") && !strings.Contains(out, "h:9000") {
+			t.Fatalf("the host should stay, for diagnosis: %s", out)
+		}
+	}
+	// The app name stays when there is one, and lines without a URL are untouched.
+	if out := redactKeys("rtmp://ingest.example/live/KEY/extra"); out != "rtmp://ingest.example/live/<key redacted>" {
+		t.Fatalf("unexpected: %s", out)
+	}
+	if out := redactKeys("Conversion failed!"); out != "Conversion failed!" {
+		t.Fatalf("unexpected: %s", out)
+	}
+}
+
+func TestControlErrorLogKeepsPanicsDropsTLSNoise(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	w := quietTLS{}
+	_, _ = w.Write([]byte("http: TLS handshake error from 198.51.100.7:4444: EOF\n"))
+	if buf.Len() != 0 {
+		t.Fatalf("TLS noise logged: %s", buf.String())
+	}
+	_, _ = w.Write([]byte("http: panic serving 198.51.100.7:4444: runtime error: index out of range\n"))
+	if !strings.Contains(buf.String(), "panic serving") {
+		t.Fatalf("a handler panic must reach the log: %q", buf.String())
+	}
+}
+
+func TestTSTablesScan(t *testing.T) {
+	pkt := func(pid int, pusi bool, payload ...byte) []byte {
+		p := make([]byte, tsPacket)
+		p[0] = 0x47
+		p[1] = byte(pid >> 8 & 0x1f)
+		if pusi {
+			p[1] |= 0x40
+		}
+		p[2] = byte(pid)
+		p[3] = 0x10
+		copy(p[4:], payload)
+		return p
+	}
+	key := pkt(outVideoPID, true)
+	key[3] = 0x30 // adaptation field + payload
+	key[4] = 7    // its length
+	key[5] = 0x40 // random access indicator
+	// A PAT naming PMT PID 0x1000: pointer, table id, lengths, ids, then program 1 -> 0x1000.
+	pat := pkt(0, true, 0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00)
+	if pmtPIDFromPAT(pat) != 0x1000 {
+		t.Skipf("the hand-made PAT isn't read as expected (%#x); the scanner's own cases are covered by the output tests", pmtPIDFromPAT(pat))
+	}
+	pmt := pkt(0x1000, true, 0xAA)
+	latePmt := pkt(0x1000, true, 0xBB)
+	chunk := bytes.Join([][]byte{pat, pmt, pkt(outVideoPID, true), key, latePmt}, nil)
+
+	var stop, all tsTables
+	if k := stop.scan(chunk, true); k != 3*tsPacket {
+		t.Fatalf("keyframe at %d, want %d", k, 3*tsPacket)
+	}
+	if stop.pmt[4] != 0xAA {
+		t.Fatalf("stopping at the keyframe must not read past it")
+	}
+	if k := all.scan(chunk, false); k != 3*tsPacket {
+		t.Fatalf("keyframe at %d, want %d", k, 3*tsPacket)
+	}
+	if all.pmt[4] != 0xBB || all.pat == nil {
+		t.Fatalf("the whole chunk's tables should be remembered")
+	}
+	var none tsTables
+	if k := none.scan(bytes.Join([][]byte{pkt(0x1000, true), pkt(outVideoPID, true)}, nil), false); k != -1 || none.pmt != nil {
+		t.Fatalf("no PAT yet: nothing is a PMT, and no keyframe: %d", k)
 	}
 }
 

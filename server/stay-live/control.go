@@ -369,6 +369,18 @@ func keeperState(path string) (state, detail string, updated time.Time) {
 	return st.State, st.Detail, updated
 }
 
+// quietTLS is the control API's error log without the noise: scanners knock on the port all day and every failed TLS
+// handshake is a line. Everything else (a handler that panicked, above all) still reaches the log; thrown away with
+// the noise, a crashing endpoint looked like an unreachable server with nothing to say why.
+type quietTLS struct{}
+
+func (quietTLS) Write(p []byte) (int, error) {
+	if !bytes.Contains(p, []byte("TLS handshake error")) {
+		log.Printf("control API: %s", bytes.TrimSpace(p))
+	}
+	return len(p), nil
+}
+
 func runControl(listen, dir, events string) error {
 	if _, err := loadPairing(dir, false); err != nil { // first start creates the pairing
 		return err
@@ -385,7 +397,7 @@ func runControl(listen, dir, events string) error {
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
-		ErrorLog:          log.New(io.Discard, "", 0), // scanners' TLS noise
+		ErrorLog:          log.New(quietTLS{}, "", 0),
 	}
 	log.Printf("control API on %s (TLS, pinned)", listen)
 	return srv.ListenAndServeTLS("", "")

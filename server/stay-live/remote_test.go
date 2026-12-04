@@ -124,7 +124,7 @@ func TestModRemote(t *testing.T) {
 	}
 
 	// Wrong and old links get nothing; a reset retires the old one.
-	if code, _ := call("GET", "/remote/00000000000000000000000000000000", "", ""); code != 404 {
+	if code, body := call("GET", "/remote/00000000000000000000000000000000", "", ""); code != 404 || !strings.Contains(body, "doesn't work any more") {
 		t.Fatalf("wrong secret: %d", code)
 	}
 	if code, _ := call("POST", "/remote/00000000000000000000000000000000/skip", "", ""); code != 404 {

@@ -22,6 +22,26 @@ esac
 
 HERE=$(cd "$(dirname "$0")" && pwd); SERVER=$(cd "$HERE/.." && pwd)
 
+# What goes to the server is this folder as it is on disk, not a commit: say so when that includes work in progress.
+# ALLOW_DIRTY=1 skips the question (for scripts).
+if git -C "$SERVER" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  DIRTY=$(git -C "$SERVER" status --porcelain -- . 2>/dev/null || true)
+  if [ -n "$DIRTY" ]; then
+    echo "deploy.sh: server/ has changes that aren't committed (branch $(git -C "$SERVER" rev-parse --abbrev-ref HEAD 2>/dev/null)):" >&2
+    echo "$DIRTY" | sed 's/^/    /' >&2
+    if [ "${ALLOW_DIRTY:-}" != 1 ]; then
+      if [ -t 0 ]; then
+        printf 'Deploy them as they are? [y/N] ' >&2
+        read -r REPLY
+        case $REPLY in y | Y | yes) ;; *) echo "deploy.sh: stopped; nothing was sent." >&2; exit 1 ;; esac
+      else
+        echo "deploy.sh: stopped; nothing was sent. Commit them, or run again with ALLOW_DIRTY=1." >&2
+        exit 1
+      fi
+    fi
+  fi
+fi
+
 # Runs on the server. Ports come from the env file (the container listens on the same numbers). They're read, not
 # sourced: OUTPUT_URL can hold characters a shell would act on.
 IFS= read -r -d '' REMOTE <<'EOF' || true

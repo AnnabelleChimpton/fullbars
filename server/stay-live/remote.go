@@ -195,7 +195,11 @@ func (rm *remote) routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.Ha
 	}))
 	mux.HandleFunc("GET /remote/{secret}", func(w http.ResponseWriter, r *http.Request) {
 		if !rm.valid(r.PathValue("secret")) {
-			http.NotFound(w, r)
+			// Still a 404, in words a mod can act on: the same answer for any address that isn't the current link.
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(remoteGone + "\n"))
 			return
 		}
 		h := w.Header()
@@ -365,6 +369,10 @@ func (rm *remote) snapshot(now time.Time) map[string]any {
 	return map[string]any{"online": online, "live": online && rm.status.Live, "scene": rm.status.Scene, "mic": rm.status.Mic, "air": air, "scenes": scenes, "raid": raid}
 }
 
+// remoteGone is what a mod is told once the streamer has made a new link (or the address was never one): before, the
+// page said "Can't reach the server", and mods told streamers mid-stream that their server was down.
+const remoteGone = "This remote link doesn't work any more. Ask the streamer for a new one."
+
 // remotePage is the mods' page: what viewers see, a button per scene (the streamer's own under the built-in five,
 // named with textContent only), and a quieter Skip TTS button under them. No external resources.
 const remotePage = `<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -407,7 +415,7 @@ msg.textContent='Sending…';
 var path=a==='skip'?'/skip':a==='raid'?'/raid':a==='unraid'?'/unraid':'/scene',body=a==='raid'?{channel:ch}:a?{}:{scene:b.dataset.s};
 var what=a==='skip'?'skip the TTS message':a==='raid'?'raid '+ch:a==='unraid'?'cancel the raid':nameOf(b.dataset.s);
 fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-.then(function(r){msg.textContent=r.ok?'Sent: '+what+'. It takes a couple of seconds.':r.status===409?'The streamer isn\'t live.':r.status===400&&a==='raid'?'That isn\'t a Twitch channel name.':'Didn\'t work. Reload the page.'})
+.then(function(r){if(r.status===404){gone();return}msg.textContent=r.ok?'Sent: '+what+'. It takes a couple of seconds.':r.status===409?'The streamer isn\'t live.':r.status===400&&a==='raid'?'That isn\'t a Twitch channel name.':'Didn\'t work. Reload the page.'})
 .catch(function(){msg.textContent='Can\'t reach the server.'})}
 function render(list){list=list||[];var k=JSON.stringify(list);if(k===ownKey)return;ownKey=k;own={};grid.textContent='';
 list.forEach(function(x){own[x.id]=x.name;var b=document.createElement('button');b.dataset.s=x.id;b.textContent=x.name;b.onclick=function(){send(b)};grid.appendChild(b)})}
@@ -418,7 +426,9 @@ st.textContent=!s.online?(held?'Viewers see the '+screen+' screen. The streamer\
 :'Live · viewers see '+nameOf(s.scene)+(s.mic?'':' · mic off');
 document.querySelectorAll('button').forEach(function(b){b.disabled=!on;b.classList.toggle('on',on&&b.dataset.s===s.scene)});
 var raid=s.raid||'';document.getElementById('raidst').textContent=raid;document.getElementById('unraid').hidden=!/^(Raiding|Starting)/.test(raid)}
-function poll(){fetch(base+'/status',{cache:'no-store'}).then(function(r){return r.json()}).then(show).catch(function(){st.textContent='Can\'t reach the server.'})}
+var timer,dead=false,GONE='This remote link doesn\'t work any more. Ask the streamer for a new one.';
+function gone(){dead=true;clearInterval(timer);st.textContent=GONE;msg.textContent='';document.querySelectorAll('button,input').forEach(function(b){b.disabled=true})}
+function poll(){if(dead)return;fetch(base+'/status',{cache:'no-store'}).then(function(r){if(r.status===404){gone();return null}return r.json()}).then(function(s){if(s&&!dead)show(s)}).catch(function(){if(!dead)st.textContent='Can\'t reach the server.'})}
 document.querySelectorAll('button').forEach(function(b){b.onclick=function(){send(b)}});
-poll();setInterval(poll,2000);
+poll();timer=setInterval(poll,2000);
 </script></body></html>`
