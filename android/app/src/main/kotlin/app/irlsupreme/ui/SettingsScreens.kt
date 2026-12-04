@@ -596,7 +596,7 @@ fun TwitchPage(c: SetupController, nav: Navigator) = PageScaffold("Twitch", nav:
             }
         }
     }
-    ValueRow("Mods", modsValue(signedOut, ChatCommandParser.help(CommandPolicy()).size), valueIsFigure = false, onClick = { nav.open(Screen.MODS) })
+    ValueRow("Mods", modsValue(signedOut, ChatCommandParser.help(app.irlsupreme.service.ModSettings.policy(LocalContext.current)).size), valueIsFigure = false, onClick = { nav.open(Screen.MODS) })
 
     RaidSection(signedOut)
 
@@ -620,7 +620,8 @@ private fun RaidSection(signedOut: Boolean) {
     val ctx = LocalContext.current
     SectionHeader("Raid")
     HelpText(
-        "Raid from Scenes › Raid while you're live, or the Raid key on your Ending card. Mods can type !raid name." +
+        "Raid from Scenes › Raid while you're live, or the Raid key on your Ending card." +
+            (if (app.irlsupreme.service.ModSettings.canRaid(ctx)) " Mods can type !raid name." else "") +
             if (signedOut) " Needs Twitch sign-in." else "",
     )
     var message by rememberSaveable { mutableStateOf(app.irlsupreme.service.RaidSettings.message(ctx)) }
@@ -1334,12 +1335,27 @@ private fun ModsSection(c: SetupController, signedOut: Boolean) {
     val colors = LocalFbColors.current
     SectionHeader("Mod commands")
     HelpText("Your mods type these in your chat while you're live. Only mods and you can use them." + if (signedOut) " Needs Twitch sign-in." else "")
-    ChatCommandParser.help(CommandPolicy()).forEach { h ->
+    val ctx = LocalContext.current
+    var canEnd by remember { mutableStateOf(app.irlsupreme.service.ModSettings.canEnd(ctx)) }
+    var canRaid by remember { mutableStateOf(app.irlsupreme.service.ModSettings.canRaid(ctx)) }
+    ChatCommandParser.help(CommandPolicy(modsCanEnd = canEnd, modsCanRaid = canRaid)).forEach { h ->
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
             Text(h.usage, style = FbType.value, color = colors.text, modifier = Modifier.widthIn(min = 132.dp).padding(end = 12.dp))
             Text(h.meaning, style = FbType.help, color = colors.text2)
         }
     }
+    SwitchRow(
+        "Mods can end the stream",
+        supporting = if (canEnd) "With !end confirm." else "Only you can end it: hold END, or type !end confirm yourself.",
+        checked = canEnd,
+        onCheckedChange = { canEnd = it; app.irlsupreme.service.ModSettings.setCanEnd(ctx, it) },
+    )
+    SwitchRow(
+        "Mods can start a raid",
+        supporting = if (canRaid) "With !raid name or the mod remote. A raid ends the stream if that's on under Raid." else "Only you can raid, from the phone or by typing !raid name yourself.",
+        checked = canRaid,
+        onCheckedChange = { canRaid = it; app.irlsupreme.service.ModSettings.setCanRaid(ctx, it) },
+    )
     ModRemoteSection(c)
 }
 

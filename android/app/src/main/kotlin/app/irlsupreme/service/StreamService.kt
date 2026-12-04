@@ -691,7 +691,7 @@ class StreamService : Service() {
                     if (msg.messageType == "bits_badge_tier" && msg.notice != null) {
                         SupportLog.add(SupportWords.badge(msg.messageId, msg.chatterDisplayName, msg.notice!!, System.currentTimeMillis()))
                     }
-                    val result = ChatCommandParser.parse(msg)
+                    val result = ChatCommandParser.parse(msg, ModSettings.policy(this@StreamService))
                     ChatFeed.add(msg, isCommand = result is CommandResult.Accepted)
                     readAloud(msg, result is CommandResult.Accepted)
                     val reply = when (result) {
@@ -961,9 +961,11 @@ class StreamService : Service() {
                 val raid = raidLineForRemote(RaidState.phase.value, System.currentTimeMillis())
                 runCatching { client.pollRemote(st.running, st.scene.name, !st.micMuted, own, raid) }.getOrNull()?.forEach { cmd ->
                     when (cmd) {
-                        is RemoteCommand.Raid -> {
+                        is RemoteCommand.Raid -> if (ModSettings.canRaid(this@StreamService)) {
                             Log.i(TAG, "mod remote: raid")
                             RaidState.request(RaidRequest.StartByLogin(cmd.login))
+                        } else {
+                            Log.i(TAG, "mod remote: raid ignored (mods can't raid, in Settings)")
                         }
                         RemoteCommand.Unraid -> {
                             Log.i(TAG, "mod remote: cancel the raid")

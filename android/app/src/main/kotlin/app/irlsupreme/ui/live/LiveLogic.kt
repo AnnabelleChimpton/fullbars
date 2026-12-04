@@ -424,11 +424,14 @@ internal const val ALERT_NOTICE_MS = 12_000L
 /** How long a big moment (a big gift, a hype train level) stays in the notice line unless tapped. */
 internal const val BIG_NOTICE_MS = 60_000L
 
-/** The notice line for support: "Sam gifted 5 subs", and for a big moment a nudge to tap. Pure. */
+/**
+ * The notice line for support: "Sam gifted 5 subs", and for a big moment what to do about it. A tap opens the Support
+ * list, where the button is; the words say both steps, since "tap to shout out" read as if the tap sent it. Pure.
+ */
 internal fun supportNoticeText(e: app.irlsupreme.service.SupportEntry): String =
     "${e.name} ${e.did}" + when {
-        e.canShoutOut -> " · tap to shout out"
-        e.big && e.thanksFor != null -> " · tap to thank"
+        e.canShoutOut -> " · tap, then Shout out"
+        e.big && e.thanksFor != null -> " · tap, then Thank"
         else -> ""
     }
 

@@ -19,9 +19,9 @@ class SupportAndRaidTextTest {
         assertNull(raidPanelText(RaidPhase.Idle, 0))
         assertEquals("Starting a raid to Sam…", raidPanelText(RaidPhase.Starting(sam), 0))
         assertEquals("RAIDING Sam · 1:12", raidPanelText(RaidPhase.Pending(sam, 0, 90_000, true), 18_000))
-        assertEquals("The raid to Sam should have gone, but Twitch hasn't said.", raidPanelText(RaidPhase.Pending(sam, 0, 90_000, false), 106_000))
+        assertEquals("The raid to Sam should have gone, but Twitch hasn't said. Hold END to end the stream.", raidPanelText(RaidPhase.Pending(sam, 0, 90_000, false), 106_000))
         assertEquals("Raid sent with 34 viewers · ending in 8 s", raidPanelText(RaidPhase.Sent(sam, 34, 10_000), 2_000))
-        assertEquals("Raided Sam with 34 viewers", raidPanelText(RaidPhase.Sent(sam, 34, null), 0))
+        assertEquals("Raided Sam with 34 viewers · hold END to end the stream", raidPanelText(RaidPhase.Sent(sam, 34, null), 0))
         assertEquals("A raid is already counting down. Cancel it first.", raidPanelText(RaidPhase.Failed(sam, RaidRefusal.ALREADY_RAIDING, 0), 0))
     }
 
@@ -42,9 +42,9 @@ class SupportAndRaidTextTest {
     }
 
     @Test fun `support in the notice line and how long ago`() {
-        assertEquals("Sam gifted 5 subs · tap to thank", supportNoticeText(SupportWords.entry(TwitchAlert.GiftSubs("1", "Sam", 5, "1000"), true, 0)))
+        assertEquals("Sam gifted 5 subs · tap, then Thank", supportNoticeText(SupportWords.entry(TwitchAlert.GiftSubs("1", "Sam", 5, "1000"), true, 0)))
         assertEquals("Sam followed", supportNoticeText(SupportWords.entry(TwitchAlert.Follow("1", "Sam"), false, 0)))
-        assertEquals("Sam raided with 30 viewers · tap to shout out", supportNoticeText(SupportWords.entry(TwitchAlert.Raid("1", "Sam", 30, "9", "sam"), true, 0)))
+        assertEquals("Sam raided with 30 viewers · tap, then Shout out", supportNoticeText(SupportWords.entry(TwitchAlert.Raid("1", "Sam", 30, "9", "sam"), true, 0)))
         assertEquals("just now", supportAgo(0, 59_000))
         assertEquals("4 min ago", supportAgo(0, 4 * 60_000))
         assertEquals("1 h 5 min ago", supportAgo(0, 65 * 60_000))

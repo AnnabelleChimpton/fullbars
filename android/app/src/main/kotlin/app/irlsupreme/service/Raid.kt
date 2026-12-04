@@ -122,6 +122,26 @@ fun shoutoutNote(r: app.irlsupreme.twitch.ShoutoutRefusal, chatSent: Boolean): S
 }
 
 /** The streamer's raid settings (Settings › Raid). */
+/**
+ * What mods may do beyond scenes: end the stream, and start a raid (which ends it too when End the stream after the
+ * raid is on). Both on unless the streamer says otherwise in Settings > Twitch > Mods.
+ */
+object ModSettings {
+    private const val CAN_END = "mods_can_end"
+    private const val CAN_RAID = "mods_can_raid"
+
+    fun canEnd(context: Context): Boolean = prefs(context).getBoolean(CAN_END, true)
+    fun setCanEnd(context: Context, on: Boolean) = prefs(context).edit().putBoolean(CAN_END, on).apply()
+
+    /** From chat (!raid) and from the mod remote. */
+    fun canRaid(context: Context): Boolean = prefs(context).getBoolean(CAN_RAID, true)
+    fun setCanRaid(context: Context, on: Boolean) = prefs(context).edit().putBoolean(CAN_RAID, on).apply()
+
+    fun policy(context: Context) = app.irlsupreme.twitch.CommandPolicy(modsCanEnd = canEnd(context), modsCanRaid = canRaid(context))
+
+    private fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+}
+
 object RaidSettings {
     const val DEFAULT_MESSAGE = "We're raiding {channel}! Thanks for hanging out."
     const val MAX_MESSAGE = 300

@@ -172,10 +172,11 @@ internal fun raidListProblem(e: TwitchException): String = when (e) {
 
 /**
  * The raid in the live screen's panel slot: the countdown with Cancel, the end after it went with Keep streaming, or
- * why it didn't start. Over the video, like the notice line.
+ * why it didn't start. Over the video, like the notice line. Nothing here ends the stream at a tap: a button beside
+ * Cancel raid did, where a thumb aimed at Cancel could land on it, so the panel points at END and its hold instead.
  */
 @Composable
-internal fun RaidPanel(phase: RaidPhase, onEnd: () -> Unit, modifier: Modifier = Modifier) {
+internal fun RaidPanel(phase: RaidPhase, modifier: Modifier = Modifier) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(phase) { while (true) { now = System.currentTimeMillis(); delay(500) } }
     val text = raidPanelText(phase, now) ?: return
@@ -186,14 +187,10 @@ internal fun RaidPanel(phase: RaidPhase, onEnd: () -> Unit, modifier: Modifier =
         Text(text, style = FbLiveType.L2, color = OverVideo.text, modifier = Modifier.semantics(mergeDescendants = true) {})
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             when (phase) {
-                is RaidPhase.Pending -> {
-                    if (RaidRules.overdue(phase, now)) FbButton("End stream", onEnd, kind = FbButtonKind.Secondary)
-                    FbButton("Cancel raid", { RaidState.request(RaidRequest.Cancel) }, kind = FbButtonKind.Secondary)
-                }
+                is RaidPhase.Pending -> FbButton("Cancel raid", { RaidState.request(RaidRequest.Cancel) }, kind = FbButtonKind.Secondary)
                 is RaidPhase.Sent -> if (phase.endAtMs != null) {
                     FbButton("Keep streaming", { RaidState.request(RaidRequest.KeepStreaming) }, kind = FbButtonKind.Secondary)
                 } else {
-                    FbButton("End stream", onEnd, kind = FbButtonKind.Secondary)
                     FbButton("Hide", { RaidState.request(RaidRequest.Dismiss) }, kind = FbButtonKind.Text)
                 }
                 is RaidPhase.Failed -> FbButton("OK", { RaidState.request(RaidRequest.Dismiss) }, kind = FbButtonKind.Text)
@@ -208,12 +205,12 @@ internal fun raidPanelText(phase: RaidPhase, nowMs: Long): String? = when (phase
     RaidPhase.Idle -> null
     is RaidPhase.Starting -> "Starting a raid to ${phase.target.name}…"
     is RaidPhase.Pending -> if (RaidRules.overdue(phase, nowMs)) {
-        "The raid to ${phase.target.name} should have gone, but Twitch hasn't said."
+        "The raid to ${phase.target.name} should have gone, but Twitch hasn't said. Hold END to end the stream."
     } else {
         "RAIDING ${phase.target.name} · ${RaidRules.clock(RaidRules.secondsLeft(phase.goesAtMs, nowMs))}"
     }
     is RaidPhase.Sent -> phase.endAtMs?.let {
         "Raid sent with ${app.irlsupreme.service.SupportWords.count(phase.viewers, "viewer")} · ending in ${RaidRules.secondsLeft(it, nowMs)} s"
-    } ?: "Raided ${phase.target.name} with ${app.irlsupreme.service.SupportWords.count(phase.viewers, "viewer")}"
+    } ?: "Raided ${phase.target.name} with ${app.irlsupreme.service.SupportWords.count(phase.viewers, "viewer")} · hold END to end the stream"
     is RaidPhase.Failed -> RaidRules.refusalWords(phase.reason, phase.target?.name)
 }

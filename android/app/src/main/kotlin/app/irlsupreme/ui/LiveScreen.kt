@@ -593,7 +593,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.widthIn(max = 420.dp)) {
             hype?.let { app.irlsupreme.ui.live.HypePanel(it, Modifier.fillMaxWidth(), onClick = openSupport) }
             if (raid != app.irlsupreme.service.RaidPhase.Idle) {
-                app.irlsupreme.ui.live.RaidPanel(raid, onEnd = onEnd, modifier = Modifier.fillMaxWidth())
+                app.irlsupreme.ui.live.RaidPanel(raid, modifier = Modifier.fillMaxWidth())
             } else if (canRaid && state.scene == Scene.ENDING) {
                 FbButton("Raid", openRaid, kind = FbButtonKind.Secondary)
             }
@@ -635,7 +635,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
             onZoom = if (phoneCamera && !ending) {
                 { factor -> zoom = (zoom * factor).coerceIn(1f, MAX_ZOOM); engine.setZoom(zoom) }
             } else null,
-            onTap = { if (anySheet) { scenesOpen = false; micOpen = false; chatOpen = false } else if (details) details = false },
+            onTap = { if (anySheet) { scenesOpen = false; micOpen = false; chatOpen = false; raidOpen = false } else if (details) details = false },
             onDoubleTap = if (phoneCamera && !ending) ({ flip(true) }) else null,
             onSurface = { surfaceView = it },
         )

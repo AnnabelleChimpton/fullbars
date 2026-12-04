@@ -129,4 +129,23 @@ class ChatCommandParserTest {
         assertTrue(parse("!raid not-a-login!") is CommandResult.Invalid)
         assertTrue(parse("!raid someone", viewer) is CommandResult.NotAllowed)
     }
+
+    @Test
+    fun `the streamer can keep ending and raiding to themselves`() {
+        val mod = CommandSender("amod", isBroadcaster = false, isModerator = true)
+        val streamer = CommandSender("me", isBroadcaster = true, isModerator = false)
+        val strict = CommandPolicy(modsCanEnd = false, modsCanRaid = false)
+        assertEquals(CommandResult.Invalid("end", ChatCommandParser.NO_MOD_END), ChatCommandParser.parse("!end confirm", mod, strict))
+        assertEquals(CommandResult.Invalid("raid", ChatCommandParser.NO_MOD_RAID), ChatCommandParser.parse("!raid somestreamer", mod, strict))
+        // The streamer's own still work, and a mod keeps everything else.
+        assertEquals(CommandResult.Accepted(ChatCommand.End, "me"), ChatCommandParser.parse("!end confirm", streamer, strict))
+        assertEquals(CommandResult.Accepted(ChatCommand.Raid("somestreamer"), "me"), ChatCommandParser.parse("!raid somestreamer", streamer, strict))
+        assertEquals(CommandResult.Accepted(ChatCommand.Brb, "amod"), ChatCommandParser.parse("!brb", mod, strict))
+        assertEquals(CommandResult.Accepted(ChatCommand.Unraid, "amod"), ChatCommandParser.parse("!unraid", mod, strict))
+        // By default nothing changes.
+        assertEquals(CommandResult.Accepted(ChatCommand.End, "amod"), ChatCommandParser.parse("!end confirm", mod))
+        // The list on the Mods page names only what mods can use.
+        assertEquals(emptyList<String>(), ChatCommandParser.help(strict).map { it.usage }.filter { it.startsWith("!end ") || it.startsWith("!raid ") })
+        assertEquals(2, ChatCommandParser.help().size - ChatCommandParser.help(strict).size)
+    }
 }
