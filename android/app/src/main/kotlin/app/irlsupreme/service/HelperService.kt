@@ -434,6 +434,8 @@ class HelperService : Service() {
             streamerChannel = { DatagramChannel.open().also { w.bindSocket(it.socket()) } },
             destinationChannel = { DatagramChannel.open().also { c.bindSocket(it.socket()) } },
             resolve = { name -> c.getAllByName(name).let { all -> all.firstOrNull { it is Inet4Address } ?: all.first() } },
+            // This phone's mobile data goes to a server on the internet, never into its own network.
+            allowDestination = srtlakt.moblink.Moblink::isRoutable,
             status = ::status,
             onState = { s -> main.post { if (relay === self) onRelayState(s) } }, // not a stopped relay's last word
             log = { Log.i(TAG, it) },

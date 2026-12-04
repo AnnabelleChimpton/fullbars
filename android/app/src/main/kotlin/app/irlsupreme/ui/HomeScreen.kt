@@ -1073,12 +1073,6 @@ private fun CategoryRow(name: String, onClick: () -> Unit) {
     ) { Text(name, style = FbType.row, color = c.text) }
 }
 
-/** The one purple element in the app: kept for any screen that offers sign-in. */
-@Composable
-fun TwitchButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    FbButton("Continue with Twitch", onClick = onClick, kind = FbButtonKind.Twitch, modifier = modifier.fillMaxWidth())
-}
-
 /**
  * Follow alerts need a Twitch permission (moderator:read:followers) that sign-ins from before follow alerts existed
  * don't have; without it Twitch never sends follows, and nothing else would say so. One plain line under the Twitch

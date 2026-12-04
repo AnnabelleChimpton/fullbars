@@ -36,6 +36,12 @@ class MoblinkRelay(
     private val destinationChannel: () -> DatagramChannel = { DatagramChannel.open() },
     /** Resolves the BRB server's name, ideally through the same network as [destinationChannel]. */
     private val resolve: (String) -> InetAddress = { InetAddress.getByName(it) },
+    /**
+     * Which servers a tunnel may be opened to. The streamer names the destination, and Moblink has no way for a helper
+     * to check who the streamer is: a helper on a real network passes [Moblink.isRoutable], so it can't be told to
+     * send into its own machine or the network around it. Everything is allowed by default (tests run on loopback).
+     */
+    private val allowDestination: (InetAddress) -> Boolean = { true },
     private val status: () -> Moblink.StatusReport = { Moblink.StatusReport(null, null) },
     private val onState: (State) -> Unit = {},
     private val log: (String) -> Unit = {},
@@ -195,7 +201,9 @@ class MoblinkRelay(
         val localPort: Int
 
         init {
-            val dest = InetSocketAddress(resolve(address), port)
+            val to = resolve(address)
+            if (!allowDestination(to)) throw IOException("tunnel destination not allowed")
+            val dest = InetSocketAddress(to, port)
             destination = destinationChannel().apply { configureBlocking(true); if (localAddress == null) bind(null); connect(dest) }
             streamerSide = try {
                 streamerChannel().apply { configureBlocking(true); bind(InetSocketAddress(0)) }

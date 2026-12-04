@@ -438,4 +438,29 @@ class MoblinkTest {
             assert(t.accepts(elsewhere))
         }
     }
+
+    @Test
+    fun aHelperCanRefuseTunnelsIntoItsOwnNetwork() {
+        fun ip(s: String) = InetAddress.getByName(s)
+        for (inside in listOf("127.0.0.1", "::1", "0.0.0.0", "10.1.2.3", "172.16.0.9", "192.168.1.1", "169.254.1.1", "fe80::1", "224.0.0.251")) {
+            assert(!Moblink.isRoutable(ip(inside))) { "$inside is this machine or its own network" }
+        }
+        for (outside in listOf("203.0.113.5", "8.8.8.8", "100.64.1.1", "2001:db8::5")) {
+            assert(Moblink.isRoutable(ip(outside))) { "$outside is out on a network" }
+        }
+        // A relay told to tunnel somewhere it won't go answers no, and the streamer gets no link from it.
+        EchoServer().use { echo ->
+            val tunnels = ArrayBlockingQueue<InetSocketAddress>(4)
+            val streamer = MoblinkStreamer("pw", listenPort = 0, onTunnel = { _, at -> tunnels.add(at) }, onTunnelGone = {})
+            streamer.setDestination("127.0.0.1", echo.port)
+            val relay = MoblinkRelay("127.0.0.1", streamer.port, UUID.randomUUID().toString(), "Careful helper", "pw",
+                allowDestination = Moblink::isRoutable).start()
+            try {
+                assertEquals(null, tunnels.poll(1_500, TimeUnit.MILLISECONDS))
+                assertEquals("Careful helper", waitUntil(3_000) { streamer.helpers.isNotEmpty() }.let { streamer.helpers.single().name })
+            } finally {
+                relay.stop(); streamer.stop()
+            }
+        }
+    }
 }

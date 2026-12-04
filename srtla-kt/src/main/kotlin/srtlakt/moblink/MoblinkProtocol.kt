@@ -28,6 +28,13 @@ import java.util.Base64
  *    address:port over its own mobile data; replies flow back to whoever last sent to that port.
  */
 object Moblink {
+    /**
+     * An address out on a network, not this machine or the one cable or Wi-Fi it's on: not loopback, unspecified,
+     * link-local, a private (site-local) range or multicast. Carrier-grade NAT addresses count as routable.
+     */
+    fun isRoutable(a: java.net.InetAddress): Boolean =
+        !(a.isLoopbackAddress || a.isAnyLocalAddress || a.isLinkLocalAddress || a.isSiteLocalAddress || a.isMulticastAddress)
+
     const val DEFAULT_PORT = 7777
     const val SERVICE_TYPE = "_moblink._tcp"
     const val API_VERSION = "0.1"

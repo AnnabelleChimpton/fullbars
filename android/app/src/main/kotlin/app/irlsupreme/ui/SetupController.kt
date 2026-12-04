@@ -274,6 +274,10 @@ internal fun twitchStreamManagerUrl(login: String): String =
 
 private const val TAG = "Setup"
 
+/** Said when a helper code turns up in the server pairing scanner. */
+internal const val HELPER_CODE_NOT_PAIRING =
+    "That's a helper phone's code, not a server pairing code. To lend this phone's data to it, scan it from Settings › Helper phones."
+
 /** SecretStore key for a Twitch sign-in waiting for approval (see SetupController.resumePendingSignIn). */
 private const val PENDING_SIGN_IN = "twitch_pending_sign_in"
 
@@ -1047,11 +1051,23 @@ class SetupController internal constructor(private val ctx: Context, private val
 
     fun changeSendToObs(on: Boolean) { sendToObs = on; prefs.edit().putBoolean("send_to_obs", on).apply() }
 
-    fun scanPairingCode() { pairingError = null; launchQrScan() }
+    fun scanPairingCode() { pairingError = null; scanningForHelper = false; launchQrScan() }
 
+    /** Which button opened the scanner: a code is only acted on as what the streamer went looking for. */
+    private var scanningForHelper = false
+
+    /**
+     * A helper code turns this phone into another phone's helper, lending it mobile data, the moment it's scanned. So
+     * that only happens from the helper page's own scanner: scanned as a server pairing code (a code on a shared
+     * screen, a sticker) it is named for what it is and nothing starts. A server pairing code always asks first.
+     */
     internal fun onQrScanned(contents: String?) {
         val v = contents?.trim() ?: return
-        if (v.startsWith("fullbars://helper")) useHelperLink(v) else PendingPairing.link.value = v
+        when {
+            !v.startsWith("fullbars://helper") -> PendingPairing.link.value = v
+            scanningForHelper -> useHelperLink(v)
+            else -> snackbar = HELPER_CODE_NOT_PAIRING
+        }
     }
 
     // Helper phones
@@ -1099,7 +1115,7 @@ class SetupController internal constructor(private val ctx: Context, private val
 
     fun newHelperCode() { Helpers.newHostPassword(ctx); helperLink = Helpers.pairingLink(ctx) }
 
-    fun scanHelperCode() = launchQrScan()
+    fun scanHelperCode() { scanningForHelper = true; launchQrScan() }
 
     /** A scanned or tapped fullbars://helper link: this phone becomes that streaming phone's helper. */
     fun useHelperLink(link: String) {

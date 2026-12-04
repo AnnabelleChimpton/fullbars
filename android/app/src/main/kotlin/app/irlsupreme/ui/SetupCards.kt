@@ -583,19 +583,3 @@ fun UnexpectedEndCard(e: UnexpectedEnd, onFix: () -> Unit, onDismiss: () -> Unit
 const val SCREEN_OFF_TEXT = "Your phone stops background apps about 5 minutes after the screen turns off. " +
     "Open settings › Battery usage › turn on “Allow background activity”."
 
-/**
- * The screen-off reminder on phones that need it, as a block with no container: the title, the one explanation and the
- * fix. Home now links to the Screen off page instead; this stays for any page that wants the whole explanation inline.
- */
-@Composable
-fun BackgroundActivityCard(onOpenSettings: () -> Unit, modifier: Modifier = Modifier) {
-    val c = LocalFbColors.current
-    Column(modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-        Text(
-            "Keep streaming with the screen off", style = FbType.row, color = c.text,
-            modifier = Modifier.padding(horizontal = 16.dp).semantics { heading() },
-        )
-        HelpText(SCREEN_OFF_TEXT)
-        FbButton("Open settings", onClick = onOpenSettings, kind = FbButtonKind.Secondary, modifier = Modifier.padding(start = 16.dp, top = 8.dp))
-    }
-}

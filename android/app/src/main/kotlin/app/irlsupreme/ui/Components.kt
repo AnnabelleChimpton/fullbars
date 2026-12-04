@@ -802,29 +802,6 @@ fun footnoteMark(n: Int): String = when (n) {
     else -> "($n)"
 }
 
-/**
- * A numbered note at the page foot, for anything longer than one help line. [link] is appended as an underlined
- * link that calls [onLink] (the licences link on Settings).
- */
-@Composable
-fun Footnote(number: Int?, text: String, modifier: Modifier = Modifier, link: String? = null, onLink: (() -> Unit)? = null) {
-    val c = LocalFbColors.current
-    val body = buildAnnotatedString {
-        if (number != null) append(footnoteMark(number) + " ")
-        append(text)
-        if (link != null && onLink != null) {
-            append(' ')
-            withLink(
-                LinkAnnotation.Clickable(
-                    tag = "footnote", styles = TextLinkStyles(SpanStyle(color = c.text, textDecoration = TextDecoration.Underline)),
-                    linkInteractionListener = { onLink() },
-                ),
-            ) { append(link) }
-        }
-    }
-    Text(body, style = FbType.footnote, color = c.text2, modifier = modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp))
-}
-
 /** The one help line under a section or row: Archivo 13sp in text2. */
 @Composable
 fun HelpText(text: String, modifier: Modifier = Modifier) {
@@ -1006,43 +983,6 @@ fun PlainField(
     )
 }
 
-/** Deprecated: groups have no container now. Rows separate themselves with hairlines; this only adds the top rule. */
-@Deprecated("No containers on Home or Settings: put the rows straight under a SectionHeader.")
-@Composable
-fun RowGroup(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier.fillMaxWidth()) {
-        Hairline()
-        content()
-    }
-}
-
-/**
- * Deprecated: no cards. Draws as a hairline-bounded block: title, text and actions, no container and no icon
- * ([icon] and [container] are ignored; [content] still colours the title if given).
- */
-@Deprecated("No cards: use a SectionHeader with ValueRows, HelpText and an FbButton.")
-@Composable
-fun InfoCard(
-    icon: ImageVector,
-    title: String,
-    text: String,
-    modifier: Modifier = Modifier,
-    container: Color = Color.Transparent,
-    content: Color = Color.Unspecified,
-    actions: @Composable (() -> Unit)? = null,
-) {
-    val c = LocalFbColors.current
-    Column(modifier.fillMaxWidth()) {
-        Hairline()
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, style = FbType.row, color = if (content.isSpecified) content else c.text, modifier = Modifier.semantics { heading() })
-            Text(text, style = FbType.help, color = c.text2)
-            if (actions != null) Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
-        }
-        Hairline()
-    }
-}
-
 /** A confirm dialog on the s1 plate, rM, with Text buttons; the confirm label says what happens ("Forget"). */
 @Composable
 fun ConfirmDialog(title: String, text: String, confirmLabel: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
@@ -1057,14 +997,6 @@ fun ConfirmDialog(title: String, text: String, confirmLabel: String, onConfirm: 
         tonalElevation = 0.dp,
     )
 }
-
-@Composable
-fun VSpace(dp: Int) = Spacer(Modifier.height(dp.dp))
-
-/** Supporting text that may be long: two lines, ellipsized. */
-@Composable
-fun TwoLine(text: String, color: Color = Color.Unspecified) =
-    Text(text, maxLines = 2, overflow = TextOverflow.Ellipsis, color = color)
 
 val ContentPadding = PaddingValues(horizontal = 16.dp)
 
