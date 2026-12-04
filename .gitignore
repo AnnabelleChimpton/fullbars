@@ -19,3 +19,7 @@ keystore.properties
 *-keystore.properties
 .env
 
+# Local only: spike results (session logs, device captures) and assistant working files. Never part of the repo.
+spikes/
+.claude/
+
