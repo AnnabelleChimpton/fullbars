@@ -1,6 +1,7 @@
 # The app: unit tests, lint and a debug build, only when the app, the engine or the bonding library it builds with
-# changes (runs are the long ones). No secrets: the CI APK has no Twitch Client ID, so its sign-in can't work; test
-# builds for phones are on the Releases page.
+# changes (runs are the long ones). The release variant is compiled and linted too, so what goes to phones is checked
+# on every change; it isn't packaged here, since that needs the release key and a Twitch Client ID. No secrets: the
+# CI APK has no Client ID, so its sign-in can't work; builds for phones are on the Releases page.
 name: App
 
 on:
@@ -29,7 +30,7 @@ concurrency:
 
 jobs:
   android:
-    name: App (tests, lint, debug build)
+    name: App (tests, lint, debug build, release compile)
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -41,7 +42,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
       - name: Test, lint, build
         working-directory: android
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :engine:testDebugUnitTest :twitch:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :engine:testDebugUnitTest :twitch:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:compileReleaseKotlin :app:lintRelease
       - name: Keep the reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

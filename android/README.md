@@ -82,6 +82,20 @@ or with the environment variable `FULLBARS_KEYSTORE_PROPERTIES`. Then:
 Without signing set up, everything else still builds; only packaging a release stops, and says what's missing. A
 properties file inside the repo is refused, so it can't be committed by accident.
 
+What a release build is, next to a debug one: not debuggable (so `adb shell run-as` and a debugger can't reach the
+app's stored stream key and Twitch sign-in), signed with your key, and without the debug controls below. Check one
+before handing it out:
+
+```sh
+"$ANDROID_HOME"/build-tools/36.1.0/aapt2 dump badging app/build/outputs/apk/release/app-release.apk | grep -c application-debuggable   # 0
+"$ANDROID_HOME"/build-tools/36.1.0/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk                       # your key
+```
+
+Android won't install a build signed with one key over a build signed with another. The test builds published so far
+were debug-signed, so the first release-signed build needs an uninstall first, which also clears the app's settings,
+pairing and sign-in on that phone: say so in its release notes. From then on, updates install over each other as long
+as the key stays the same.
+
 R8 (code shrinking) is off for now. The rules are in `app/proguard-rules.pro`; it gets turned on once a minified build
 has passed a hands-on check of bonding, the Pocket 3, a helper phone, a web overlay, chat and alerts.
 
