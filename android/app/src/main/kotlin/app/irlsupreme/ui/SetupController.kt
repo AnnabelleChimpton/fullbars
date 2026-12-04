@@ -386,6 +386,10 @@ class SetupController internal constructor(private val ctx: Context, private val
     private var peakLinks = 0
 
     init {
+        // A TTS reward left open by a stream Android killed is paused now, if no stream is running.
+        scope.launch(Dispatchers.IO) {
+            if (!StreamService.alive) runCatching { app.irlsupreme.service.TtsRewardUp.pauseLeftover(ctx) }
+        }
         scope.launch {
             val s = withContext(Dispatchers.IO) {
                 val wifi = ExternalCamera.cameraWifi(ctx) // one read for both fields
@@ -583,6 +587,14 @@ class SetupController internal constructor(private val ctx: Context, private val
             if (pairing != p) return
             brbOk = false; brbServerStatus = null; brbUdpBlocked = false; brbLatencyMs = null
             brbStatus = (e as? BrbException)?.message ?: "Can't reach your server right now."
+        } catch (e: Exception) {
+            // An answer that isn't what a BRB server sends (a proxy's page, a much older server): said, not a crash on
+            // every 30 s check.
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.w(TAG, "server check: ${e.javaClass.simpleName}")
+            if (pairing != p) return
+            brbOk = false; brbServerStatus = null; brbUdpBlocked = false; brbLatencyMs = null
+            brbStatus = "Your server answered, but not as expected. It may need an update."
         }
         brbChecked = true
     }
@@ -665,6 +677,9 @@ class SetupController internal constructor(private val ctx: Context, private val
                 signInFailed(e.userMessage(), e.message); return@launch
             } catch (e: java.io.IOException) {
                 signInFailed("Couldn't reach Twitch. Check your connection and try again.", e.javaClass.simpleName); return@launch
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                signInFailed("Couldn't start signing in. Try again.", e.javaClass.simpleName); return@launch
             }
             // Kept (encrypted) until it ends, so a sign-in survives the phone closing Fullbars in the background while
             // you approve in the browser: the next start picks it up (resumePendingSignIn).
@@ -900,6 +915,7 @@ class SetupController internal constructor(private val ctx: Context, private val
         val waiting = pendingWrites.values.toList()
         pendingWrites.clear()
         waiting.forEach { (job, write) -> job.cancel(); write() }
+        app.irlsupreme.service.AlsoStreamTo.flush(ctx)
     }
 
     private val djiPermissions = buildList {
@@ -1087,6 +1103,10 @@ class SetupController internal constructor(private val ctx: Context, private val
                 snackbar = pairedMessage(p, udpOk)
             } catch (e: java.io.IOException) {
                 pairingError = (e as? BrbException)?.message ?: "Couldn't reach that server. Is it running, and is TCP port ${p.port} open?"
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w(TAG, "pairing: ${e.javaClass.simpleName}")
+                pairingError = "That address answered, but not like a Fullbars BRB server. Check the pairing code."
             } finally {
                 pairingBusy = false
             }
@@ -1279,6 +1299,8 @@ class SetupController internal constructor(private val ctx: Context, private val
                 } catch (e: java.io.IOException) {
                     // Twitch failures arrive as TwitchException, so an IOException here is the BRB server.
                     onBrbFailure(e)
+                } catch (e: Exception) {
+                    goLiveFailed(e)
                 } finally {
                     busy = false
                 }
@@ -1299,6 +1321,8 @@ class SetupController internal constructor(private val ctx: Context, private val
                 } catch (e: java.io.IOException) {
                     Log.w(TAG, "go live: ${e.javaClass.simpleName}")
                     error = "Couldn't reach Twitch. Check your connection and try again."
+                } catch (e: Exception) {
+                    goLiveFailed(e)
                 } finally {
                     busy = false
                 }
@@ -1312,10 +1336,26 @@ class SetupController internal constructor(private val ctx: Context, private val
                     withContext(Dispatchers.IO) { secrets.put("stream_key", k) }
                     val userId = signedInUserId()
                     startService(testMode, bonded = false) { StreamService.start(ctx, keyUrl(k), outW, outH, quality.bitrate, userId, streamFps, preview = true) }
+                } catch (e: Exception) {
+                    goLiveFailed(e)
                 } finally {
                     busy = false
                 }
             }
+        }
+    }
+
+    /**
+     * Go live failed in a way nothing above expected (the phone's Keystore refusing to save the key, an answer that
+     * couldn't be read): an error on Home, where the app used to close instead.
+     */
+    private fun goLiveFailed(e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        Log.w(TAG, "go live: ${e.javaClass.simpleName}")
+        error = if (e is java.security.GeneralSecurityException || e is java.security.ProviderException) {
+            "This phone couldn't save your stream key just now. Try again; restarting the phone usually clears it."
+        } else {
+            "Something went wrong starting the stream. Try again."
         }
     }
 

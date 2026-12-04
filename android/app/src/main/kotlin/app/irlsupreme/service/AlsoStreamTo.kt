@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import kotlinx.coroutines.launch
 import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,8 +52,34 @@ object AlsoStreamTo {
         val f = flow ?: return
         val next = f.value + (kind to d.copy(server = d.server.take(MAX_URL), key = d.key.take(MAX_KEY), channel = d.channel.take(MAX_URL)))
         f.value = next
-        SecretStore(ctx).put(SECRET, encode(next))
+        // Saved a moment after typing stops, off the main thread: each save is a Keystore encrypt, and one per
+        // keystroke made typing a long stream key stutter. Go live reads the values above, not the disk.
+        val app = ctx.applicationContext
+        synchronized(this) {
+            pending?.cancel()
+            pending = saver.launch {
+                kotlinx.coroutines.delay(SAVE_DELAY_MS)
+                save(app)
+            }
+        }
     }
+
+    /** Saves now whatever is waiting: when the page goes away, and before going live. */
+    fun flush(ctx: Context) {
+        val waiting = synchronized(this) { pending.also { pending = null } } ?: return
+        if (waiting.isCompleted) return
+        waiting.cancel()
+        save(ctx.applicationContext)
+    }
+
+    @Synchronized private fun save(app: Context) {
+        val now = flow?.value ?: return
+        runCatching { SecretStore(app).put(SECRET, encode(now)) }
+    }
+
+    private val saver = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private var pending: kotlinx.coroutines.Job? = null
+    private const val SAVE_DELAY_MS = 400L
 
     /** The AltStream channel whose chat to read while live: AltStream is on and its channel name is usable. */
     fun altStreamChannel(ctx: Context): String? = AlsoStreamRules.altStreamChannel(state(ctx).value)

@@ -104,6 +104,7 @@ class StreamService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        alive = true
         // Alerts, chat and the scene cards are drawn in the bundled faces; load them before anything draws.
         BrandType.load(applicationContext)
         EmoteCache.init(applicationContext)
@@ -1102,7 +1103,7 @@ class StreamService : Service() {
         val settle = ttsSettle
         // Not the service's scope: refunds as the stream ends must still go out after the service has gone.
         ttsAfterScope.launch {
-            runCatching { settle(r, spoken) }.onFailure { Log.w(TAG, "tts: settling a redemption failed: ${it.javaClass.simpleName}") }
+            retrying(last = { Log.w(TAG, "tts: settling a redemption failed: ${it.javaClass.simpleName}") }) { settle(r, spoken) }
         }
     }
 
@@ -1131,7 +1132,7 @@ class StreamService : Service() {
             }
             if (!w.on || !w.pointsOn) {
                 twitch.chat.setRedemptionReward(null)
-                pauseTtsReward()
+                pauseTtsReward(leftover = true)
                 return@collect
             }
             val reward = runCatching { ensureTtsReward(twitch, w) }
@@ -1139,6 +1140,7 @@ class StreamService : Service() {
                 .getOrNull() ?: return@collect
             TtsSettings.update(this@StreamService) { it.copy(rewardId = reward) }
             ttsRewardUp = reward
+            TtsRewardUp.mark(this@StreamService, reward)
             ttsSettle = { r, spoken ->
                 val rid = r.redemptionId
                 if (rid != null) twitch.updateRedemptionStatus(
@@ -1164,13 +1166,16 @@ class StreamService : Service() {
     }
 
     /** Pauses the reward this stream unpaused, so viewers can't spend points while nobody will hear them. */
-    private fun pauseTtsReward() {
-        val id = ttsRewardUp ?: return
+    /**
+     * [leftover]: also a reward an earlier stream left open (the app was killed before it could pause it). Tried a few
+     * times, on a scope that outlives the service, and given up on if this stream puts a reward up again meanwhile.
+     */
+    private fun pauseTtsReward(leftover: Boolean = false) {
+        val id = ttsRewardUp ?: (if (leftover) TtsRewardUp.marked(this) else null) ?: return
         ttsRewardUp = null
-        val twitch = Twitch.get(this)
+        val app = applicationContext
         ttsAfterScope.launch {
-            runCatching { twitch.updateCustomReward(id, isPaused = true) }
-                .onFailure { Log.w(TAG, "tts: pausing the reward failed: ${it.javaClass.simpleName}") }
+            if (!TtsRewardUp.pause(app, id) { ttsRewardUp == null }) Log.w(TAG, "tts: pausing the reward failed; it's tried again when the app next opens")
         }
     }
 
@@ -1205,7 +1210,17 @@ class StreamService : Service() {
             sessionLog?.line("tts: dropped (queue full)${if (r.source == TtsSource.POINTS) ", refunded" else ""}")
             settleTts(r, spoken = false)
         }
-        ttsJob = scope.launch {
+        // The message being worked on when the loop fails: refunded, and cleared off the screen, before it starts again.
+        var inFlight: TtsRequest? = null
+        val ttsFailed = { e: Throwable, n: Int ->
+            sideLoopFailed("tts", e, n)
+            inFlight?.let { settleTts(it, spoken = false) }
+            inFlight = null
+            TtsQueue.show(null)
+            runCatching { engine.stopSpeech() }
+            Unit
+        }
+        ttsJob = scope.launch { keepGoing(onFailure = ttsFailed) {
             var skipsSeen = TtsQueue.skips.value
             fun skipped() = TtsQueue.skips.value != skipsSeen
             fun refundWord(r: TtsRequest) = if (r.source == TtsSource.POINTS) ", refunded" else ""
@@ -1223,7 +1238,9 @@ class StreamService : Service() {
                 return AlertQueue.current.value.let { it == null || it.id == r.alertId } && engine.alertsAllowed && AlertHold.allowed(st) && !st.micMuted
             }
             while (isActive) {
+                inFlight = null
                 val r = TtsQueue.next()
+                inFlight = r
                 if (r == null) {
                     skipsSeen = TtsQueue.skips.value // a skip with nothing up doesn't carry over to the next one
                     delay(TTS_POLL_MS)
@@ -1272,7 +1289,7 @@ class StreamService : Service() {
                 TtsQueue.show(null)
                 delay(TTS_GAP_MS)
             }
-        }
+        } }
     }
 
     private var tipsJob: Job? = null
@@ -1315,7 +1332,7 @@ class StreamService : Service() {
         AlertQueue.clear()
         // Each alert is taken off the queue before it's checked, so the one checked is the one shown.
         val turn = AlertQueue.turn()
-        alertJob = scope.launch {
+        alertJob = scope.launch { keepGoing(onFailure = { e, n -> sideLoopFailed("alerts", e, n) }) {
             while (isActive) {
                 val a = turn.next()
                 if (a == null) { AlertQueue.awaitPosted(); continue }
@@ -1337,7 +1354,16 @@ class StreamService : Service() {
                 turn.done()
                 showAlert(a, AlertText.card(a), s, width, height)
             }
-        }
+        } }
+    }
+
+    /**
+     * A side loop failed and is being started again ([keepGoing]): in the session log by what it was, never the
+     * message (it could quote a viewer), and not on every repeat.
+     */
+    private fun sideLoopFailed(what: String, e: Throwable, failures: Int) {
+        Log.e(TAG, "$what failed (x$failures); starting again", e)
+        if (failures <= 3 || failures % 20 == 0) sessionLog?.line("$what: stopped on ${e.javaClass.simpleName}, started again (x$failures)")
     }
 
     /**
@@ -1397,7 +1423,7 @@ class StreamService : Service() {
      */
     private fun startOverlays(width: Int, height: Int) {
         overlayJob?.cancel()
-        overlayJob = scope.launch(Dispatchers.Default) {
+        overlayJob = scope.launch(Dispatchers.Default) { keepGoing(onFailure = { e, n -> sideLoopFailed("overlay", e, n) }) {
             var lastKey: Any? = null
             var lastBrowser: String? = null
             var image: android.graphics.Bitmap? = null
@@ -1481,7 +1507,7 @@ class StreamService : Service() {
                 withTimeoutOrNull(minOf(MIN_REDRAW_MS, left()).coerceAtLeast(1L)) { inputs.first { it.card != drawn.card } }
                 if (inputs.value.card == drawn.card && left() > 0) withTimeoutOrNull(left()) { inputs.first { it != drawn } }
             }
-        }
+        } }
     }
 
     /**
@@ -1601,6 +1627,7 @@ class StreamService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        alive = false
         main.removeCallbacksAndMessages(null)
         val log = sessionLog
         sessionLog = null
@@ -1683,6 +1710,10 @@ class StreamService : Service() {
          * the service's own scope, which is cancelled when it's destroyed.
          */
         private val ttsAfterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        /** The service exists (a preview or a stream): nothing should tidy up after "the last stream" meanwhile. */
+        @Volatile internal var alive = false
+            private set
         const val ACTION_START = "app.irlsupreme.START"
         const val ACTION_STOP = "app.irlsupreme.STOP"
         const val ACTION_SCENE = "app.irlsupreme.SCENE"
