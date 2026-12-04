@@ -113,5 +113,7 @@ dependencies {
     implementation(libs.serialization.json) // AltStream chat's JSON (already in the twitch module)
     implementation(libs.zxing.embedded) // pairing QR scanner (Apache-2.0, no Play services)
     testImplementation(libs.junit)
-    testImplementation(libs.okhttp.mockwebserver) // AltStream chat reader tests
+    testImplementation(libs.okhttp.mockwebserver) // AltStream chat reader tests, the BRB control API's pinned TLS
+    testImplementation(libs.okhttp.tls) // a self-signed server key for the pinning tests
+    testImplementation(libs.json.test) // org.json for code that reads the BRB server's answers
 }

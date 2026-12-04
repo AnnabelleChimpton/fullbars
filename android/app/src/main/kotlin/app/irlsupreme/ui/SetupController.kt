@@ -163,6 +163,50 @@ internal fun isCleanTest(s: SessionSummary, wasTest: Boolean): Boolean =
 internal fun serverDecides(combine: Boolean, paired: Boolean, sendToObs: Boolean, useKey: Boolean, hasKey: Boolean, signIn: SignIn) =
     combine && paired && !sendToObs && !(signIn is SignIn.SignedIn && !useKey) && !(useKey && hasKey)
 
+/** Where Go live sends the stream, and through what. */
+internal enum class GoLiveRoute {
+    /** Combine connections is on but no server is paired. */
+    PAIR_FIRST,
+    /** Through the BRB server to home OBS. */
+    BONDED_OBS,
+    /** Through the BRB server to Twitch, with the ingest address the sign-in gives. */
+    BONDED_SIGNED_IN,
+    /** Through the BRB server to Twitch, with the stream key. */
+    BONDED_KEY,
+    /** Through the BRB server to whatever output it already has: the app tells it nothing ([serverDecides]). */
+    BONDED_SERVER_DECIDES,
+    /** Straight to Twitch, signed in. */
+    DIRECT_SIGNED_IN,
+    /** Straight to Twitch, with the stream key. */
+    DIRECT_KEY,
+    /** Straight to Twitch, but there's neither a sign-in in use nor a key. */
+    NEED_KEY,
+    ;
+
+    /**
+     * Whether a start on this route with Test chosen is a Twitch bandwidth test (seen by nobody). Only where the app
+     * itself hands Twitch's address over. Home OBS goes to home OBS whatever was chosen, so it is never called a test
+     * here; with the server's own output, goLive() asks the server what it has instead. Also stream to is held back
+     * only from real tests.
+     */
+    fun isTest(testChosen: Boolean): Boolean = testChosen && (this == BONDED_SIGNED_IN || this == BONDED_KEY || this == DIRECT_SIGNED_IN || this == DIRECT_KEY)
+}
+
+/**
+ * Which way Go live goes. Pure: this is the branching that decides where a stream key is sent and whether a start
+ * counts as a test, pulled out of goLive() so it can be tested. [signedIn]: a finished Twitch sign-in.
+ */
+internal fun goLiveRoute(combine: Boolean, paired: Boolean, sendToObs: Boolean, signedIn: Boolean, useKey: Boolean, hasKey: Boolean): GoLiveRoute = when {
+    combine && !paired -> GoLiveRoute.PAIR_FIRST
+    combine && sendToObs -> GoLiveRoute.BONDED_OBS
+    combine && signedIn && !useKey -> GoLiveRoute.BONDED_SIGNED_IN
+    combine && useKey && hasKey -> GoLiveRoute.BONDED_KEY
+    combine -> GoLiveRoute.BONDED_SERVER_DECIDES
+    signedIn && !useKey -> GoLiveRoute.DIRECT_SIGNED_IN
+    hasKey -> GoLiveRoute.DIRECT_KEY
+    else -> GoLiveRoute.NEED_KEY
+}
+
 /**
  * Why Go live can't work yet, or null when it can. Pure, so the rules are tested (SetupLogicTest) and the button and the
  * hint under it can never disagree. [serverOutput] is the paired server's output kind from its last status, if known.
@@ -1241,6 +1285,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     private fun goLive() {
         error = null
         flushWrites()
+        val route = goLiveRoute(combine, pairing != null, sendToObs, signIn is SignIn.SignedIn, useKey, key.isNotBlank())
         if (combine) {
             // "Combine connections": tell the paired BRB server where to send the stream (the same Twitch ingest URL
             // this phone would use directly; it never leaves the phone otherwise), then bond to it.
@@ -1255,24 +1300,24 @@ class SetupController internal constructor(private val ctx: Context, private val
                     // before can't end this one. Cleared first: the branch that tells the server nothing leaves none.
                     app.irlsupreme.service.BrbStream.clear(ctx)
                     fun streamName() = app.irlsupreme.service.BrbStream.begin(ctx)
-                    when {
-                        sendToObs -> {
+                    when (route) {
+                        GoLiveRoute.BONDED_OBS -> {
                             withContext(Dispatchers.IO) { client.setOutputObs(streamName()) }
                             // Chat and mod commands still work through Twitch when signed in.
                             userId = signedInUserId()
                         }
-                        signIn is SignIn.SignedIn && !useKey -> {
+                        GoLiveRoute.BONDED_SIGNED_IN -> {
                             val setup = withContext(Dispatchers.IO) { twitch.prepareBroadcast(bandwidthTest = testMode) }
                             channel = setup.channel
                             withContext(Dispatchers.IO) { client.setOutput(setup.publishUrl.url, streamName()) }
                             userId = setup.user.id
-                            test = testMode
+                            test = route.isTest(testMode)
                         }
-                        useKey && key.isNotBlank() -> {
+                        GoLiveRoute.BONDED_KEY -> {
                             val k = key.trim()
                             withContext(Dispatchers.IO) { secrets.put("stream_key", k); client.setOutput(keyUrl(k), streamName()) }
                             userId = signedInUserId()
-                            test = testMode
+                            test = route.isTest(testMode)
                         }
                         else -> {
                             // The server keeps its own output. Check it first: its default only records.
@@ -1311,7 +1356,7 @@ class SetupController internal constructor(private val ctx: Context, private val
             }
             return
         }
-        if (signIn is SignIn.SignedIn && !useKey) {
+        if (route == GoLiveRoute.DIRECT_SIGNED_IN) {
             busy = true
             scope.launch {
                 try {

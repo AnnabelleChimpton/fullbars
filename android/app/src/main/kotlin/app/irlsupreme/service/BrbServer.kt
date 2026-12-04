@@ -1,7 +1,5 @@
 package app.irlsupreme.service
 
-import android.net.Uri
-import android.util.Base64
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -45,7 +43,7 @@ data class BrbPairing(val host: String, val port: Int, val token: String, val pi
     /** Encrypts this app's SRT streams to the server (AES; the server requires it once paired). Never shown or logged. */
     val srtPassphrase: String by lazy {
         val sum = MessageDigest.getInstance("SHA-256").digest("fullbars-srt:$token".toByteArray())
-        Base64.encodeToString(sum, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+        base64Url(sum)
     }
 
     val label: String get() = name?.takeIf { it.isNotBlank() } ?: host
@@ -53,14 +51,30 @@ data class BrbPairing(val host: String, val port: Int, val token: String, val pi
     fun toJson(): String = JSONObject().put("h", host).put("p", port).put("k", token).put("f", pin).put("n", name ?: "").toString()
 
     companion object {
+        /**
+         * A pairing link, or null if [link] isn't one. Read by hand rather than with a URL class, so it runs (and is
+         * tested) off a phone, and so a name typed with spaces or accents doesn't make a strict parser refuse the link.
+         */
         fun parse(link: String): BrbPairing? = runCatching {
-            val u = Uri.parse(link.trim())
-            if (u.scheme != "fullbars" || u.host != "pair" || u.getQueryParameter("v") != "1") return null
-            val host = u.getQueryParameter("h")?.takeIf { it.isNotBlank() } ?: return null
-            val token = u.getQueryParameter("k")?.takeIf { it.length >= 40 } ?: return null
-            val pin = u.getQueryParameter("f")?.takeIf { it.length >= 40 } ?: return null
-            val port = u.getQueryParameter("p")?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 5000
-            BrbPairing(host, port, token, pin, u.getQueryParameter("n"))
+            val whole = link.trim().substringBefore('#')
+            if (!whole.startsWith("fullbars://")) return null
+            val rest = whole.removePrefix("fullbars://")
+            val at = rest.indexOfFirst { it == '/' || it == '?' }
+            if (at < 0 || rest.substring(0, at) != "pair") return null
+            val query = rest.substringAfter('?', "")
+            // The first value of each name, decoded as a form field ("%20" and "+" are spaces).
+            val q = HashMap<String, String>()
+            for (part in query.split('&')) {
+                if (part.isEmpty()) continue
+                val name = java.net.URLDecoder.decode(part.substringBefore('='), "UTF-8")
+                if (name !in q) q[name] = java.net.URLDecoder.decode(part.substringAfter('=', ""), "UTF-8")
+            }
+            if (q["v"] != "1") return null
+            val host = q["h"]?.takeIf { it.isNotBlank() } ?: return null
+            val token = q["k"]?.takeIf { it.length >= 40 } ?: return null
+            val pin = q["f"]?.takeIf { it.length >= 40 } ?: return null
+            val port = q["p"]?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 5000
+            BrbPairing(host, port, token, pin, q["n"])
         }.getOrNull()
 
         fun fromJson(s: String): BrbPairing? = runCatching {
@@ -246,13 +260,18 @@ class BrbClient(private val pairing: BrbPairing) {
                 }
                 return if (text.isBlank()) JSONObject() else JSONObject(text)
             }
-        } catch (e: PinMismatch) {
-            throw BrbException("That isn't your BRB server (its security key changed). Pair again if you rebuilt it.")
-        } catch (e: javax.net.ssl.SSLHandshakeException) {
-            if (e.cause is PinMismatch) throw BrbException("That isn't your BRB server (its security key changed). Pair again if you rebuilt it.")
+        } catch (e: BrbException) {
+            throw e
+        } catch (e: IOException) {
+            // The key didn't match. When the server's name has several addresses the client tries each, and what it
+            // throws in the end can be the last one's "couldn't connect", with the mismatch only attached to it.
+            if (wrongKey(e)) throw BrbException("That isn't your BRB server (its security key changed). Pair again if you rebuilt it.")
             throw e
         }
     }
+
+    private fun wrongKey(e: Throwable, depth: Int = 0): Boolean =
+        e is PinMismatch || (depth < 6 && (e.cause?.let { wrongKey(it, depth + 1) } == true || e.suppressed.any { wrongKey(it, depth + 1) }))
 
     companion object {
         /** How long ending a stream waits for the server's OK before going ahead without it. */
@@ -262,13 +281,15 @@ class BrbClient(private val pairing: BrbPairing) {
 
 private class PinMismatch : CertificateException("server key doesn't match the pairing")
 
+/** Base64 for URLs, without padding or line breaks: how the pairing link writes the server's key and the SRT passphrase. */
+internal fun base64Url(bytes: ByteArray): String = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
 /** Trusts exactly one public key: the one whose SHA-256 (base64url) came in the pairing QR. */
 private class PinnedTrustManager(private val pin: String) : X509TrustManager {
     override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
         val leaf = chain.firstOrNull() ?: throw PinMismatch()
         val sum = MessageDigest.getInstance("SHA-256").digest(leaf.publicKey.encoded)
-        val got = Base64.encodeToString(sum, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
-        if (!MessageDigest.isEqual(got.toByteArray(), pin.toByteArray())) throw PinMismatch()
+        if (!MessageDigest.isEqual(base64Url(sum).toByteArray(), pin.toByteArray())) throw PinMismatch()
     }
 
     override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = throw CertificateException()

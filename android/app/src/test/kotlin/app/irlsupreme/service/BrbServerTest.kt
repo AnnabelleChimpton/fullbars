@@ -1,0 +1,122 @@
+package app.irlsupreme.service
+
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.security.MessageDigest
+
+/** The paired BRB server: its pairing link, the one key the app will talk to, and what mods send through it. */
+class BrbServerTest {
+    private val token = "t".repeat(43)
+    private val pin = "p".repeat(43)
+
+    @Test fun `a pairing link gives the server, its token and its key`() {
+        val p = assertNotNull(BrbPairing.parse("fullbars://pair?v=1&h=203.0.113.5&p=5001&k=$token&f=$pin&n=My%20VPS").also { assertNotNull(it) })
+        val got = BrbPairing.parse("  fullbars://pair?v=1&h=203.0.113.5&p=5001&k=$token&f=$pin&n=My%20VPS\n")!!
+        assertEquals(BrbPairing("203.0.113.5", 5001, token, pin, "My VPS"), got)
+        assertEquals("My VPS", got.label)
+        // Round trip through what's stored.
+        assertEquals(got, BrbPairing.fromJson(got.toJson()))
+        // The port is 5000 when it's missing or nonsense; a name is optional, and may be typed with a plus or accents.
+        assertEquals(5000, BrbPairing.parse("fullbars://pair?v=1&h=h.example&k=$token&f=$pin")!!.port)
+        assertEquals(5000, BrbPairing.parse("fullbars://pair?v=1&h=h.example&p=99999&k=$token&f=$pin")!!.port)
+        assertEquals("h.example", BrbPairing.parse("fullbars://pair?v=1&h=h.example&k=$token&f=$pin")!!.label)
+        assertEquals("Café server", BrbPairing.parse("fullbars://pair/?v=1&h=h.example&k=$token&f=$pin&n=Café+server#x")!!.name)
+        assertEquals("2001:db8::5", BrbPairing.parse("fullbars://pair?v=1&h=2001%3Adb8%3A%3A5&k=$token&f=$pin")!!.host)
+        // The first of a repeated field counts: a second host tacked on the end can't replace the first.
+        assertEquals("good.example", BrbPairing.parse("fullbars://pair?v=1&h=good.example&k=$token&f=$pin&h=evil.example")!!.host)
+    }
+
+    @Test fun `anything else is not a pairing link`() {
+        for (bad in listOf(
+            "", "hello", "https://pair?v=1&h=h&k=$token&f=$pin", "fullbars://helper?v=1&h=h&k=$token&f=$pin",
+            "fullbars://pairing?v=1&h=h&k=$token&f=$pin", "fullbars://pair", "fullbars://pair?h=h&k=$token&f=$pin",
+            "fullbars://pair?v=2&h=h&k=$token&f=$pin", "fullbars://pair?v=1&h=&k=$token&f=$pin", "fullbars://pair?v=1&k=$token&f=$pin",
+            "fullbars://pair?v=1&h=h&k=short&f=$pin", "fullbars://pair?v=1&h=h&k=$token&f=short", "fullbars://pair?v=1&h=h&k=$token",
+            "fullbars://pair?v=1&h=h&k=$token&f=$pin%ZZ",
+        )) assertNull(bad, BrbPairing.parse(bad))
+    }
+
+    @Test fun `the stream id and passphrase come from the token alone, and don't give it away`() {
+        val a = BrbPairing("h", 5000, token, pin, null)
+        val b = BrbPairing("other", 1, token, "q".repeat(43), "x")
+        assertEquals(a.publishId, b.publishId)
+        assertEquals(a.srtPassphrase, b.srtPassphrase)
+        assertEquals(16, a.publishId.length)
+        assertTrue(a.srtPassphrase.length >= 40 && a.srtPassphrase.none { it in "+/=\n" })
+        assertTrue(token !in a.publishId && token !in a.srtPassphrase)
+        assertTrue(BrbPairing("h", 5000, "u".repeat(43), pin, null).srtPassphrase != a.srtPassphrase)
+    }
+
+    // --- the pinned key ---------------------------------------------------------------------------------------------
+
+    private val server = MockWebServer()
+    @After fun tearDown() = runCatching { server.close() }.let { }
+
+    private fun pinOf(cert: HeldCertificate): String =
+        base64Url(MessageDigest.getInstance("SHA-256").digest(cert.certificate.publicKey.encoded))
+
+    private fun serve(cert: HeldCertificate) {
+        server.useHttps(HandshakeCertificates.Builder().heldCertificate(cert).build().sslSocketFactory())
+        server.start()
+    }
+
+    @Test fun `the app talks to the server whose key it was paired with, and proves who it is`() {
+        val cert = HeldCertificate.Builder().commonName("brb").build() // self-signed, no name the app could check
+        serve(cert)
+        server.enqueue(MockResponse.Builder().body("""{"state":"waiting","output":{"kind":"twitch","host":"live-video.net","test":true}}""").build())
+        val st = BrbClient(BrbPairing(server.hostName, server.port, token, pinOf(cert), null)).status()
+        assertEquals("waiting", st.state)
+        assertEquals("Twitch (test stream)", st.outputLabel)
+        assertEquals("Bearer $token", server.takeRequest().headers["Authorization"])
+    }
+
+    @Test fun `a server with any other key gets nothing, least of all the stream key`() {
+        val real = HeldCertificate.Builder().commonName("brb").build()
+        val impostor = HeldCertificate.Builder().commonName("brb").build()
+        serve(impostor)
+        server.enqueue(MockResponse.Builder().body("{}").build())
+        val client = BrbClient(BrbPairing(server.hostName, server.port, token, pinOf(real), null))
+        try {
+            client.setOutput("rtmps://ingest.example/app/live_123_SECRET")
+            fail("the stream key was sent to a server with the wrong key")
+        } catch (e: BrbException) {
+            assertTrue(e.message, e.message!!.contains("isn't your BRB server"))
+        }
+        assertEquals("nothing reached the impostor", 0, server.requestCount)
+        // A pin that is a prefix of the right one, or empty, is as wrong as any other.
+        for (bad in listOf("", pinOf(impostor).dropLast(1), pinOf(impostor) + "A")) {
+            try {
+                BrbClient(BrbPairing(server.hostName, server.port, token, bad, null)).status()
+                fail("accepted the pin \"$bad\"")
+            } catch (_: java.io.IOException) {
+            }
+        }
+        assertEquals(0, server.requestCount)
+    }
+
+    // --- what mods send ---------------------------------------------------------------------------------------------
+
+    @Test fun `the mod remote's commands, and nothing this app doesn't know`() {
+        fun of(json: String) = RemoteCommand.of(JSONObject(json))
+        assertEquals(RemoteCommand.Scene("BRB"), of("""{"id":1,"scene":"BRB"}"""))
+        assertEquals(RemoteCommand.SkipTts, of("""{"id":2,"action":"skip"}"""))
+        assertEquals(RemoteCommand.Unraid, of("""{"id":3,"action":"unraid"}"""))
+        assertEquals(RemoteCommand.Raid("some_streamer"), of("""{"id":4,"action":"raid","channel":"Some_Streamer"}"""))
+        // A raid's channel must be a Twitch login: nothing else is passed on to Twitch.
+        for (bad in listOf("", "two words", "a/b", "x".repeat(26), "name;drop", "näme")) {
+            assertNull(bad, of(JSONObject().put("action", "raid").put("channel", bad).toString()))
+        }
+        assertNull(of("""{"id":5,"action":"something-newer"}"""))
+        assertNull(of("""{"id":6}"""))
+    }
+}

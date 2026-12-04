@@ -393,4 +393,37 @@ class SetupLogicTest {
         assertFalse(cancelledPreview(summary(liveMs = 0, bytes = 0, error = "Couldn't reach Twitch")))
         assertFalse(cancelledPreview(summary()))
     }
+
+    @Test fun `where Go live sends the stream`() {
+        fun route(combine: Boolean = false, paired: Boolean = true, obs: Boolean = false, signedIn: Boolean = false, useKey: Boolean = false, hasKey: Boolean = false) =
+            goLiveRoute(combine, paired, obs, signedIn, useKey, hasKey)
+        // Straight to Twitch.
+        assertEquals(GoLiveRoute.DIRECT_SIGNED_IN, route(signedIn = true))
+        assertEquals(GoLiveRoute.DIRECT_SIGNED_IN, route(signedIn = true, hasKey = true)) // a key left typed isn't used
+        assertEquals(GoLiveRoute.DIRECT_KEY, route(signedIn = true, useKey = true, hasKey = true))
+        assertEquals(GoLiveRoute.DIRECT_KEY, route(useKey = true, hasKey = true))
+        assertEquals(GoLiveRoute.NEED_KEY, route(useKey = true))
+        assertEquals(GoLiveRoute.NEED_KEY, route())
+        // Home OBS means nothing without Combine connections.
+        assertEquals(GoLiveRoute.DIRECT_SIGNED_IN, route(obs = true, signedIn = true))
+        // Through the server.
+        assertEquals(GoLiveRoute.PAIR_FIRST, route(combine = true, paired = false, signedIn = true))
+        assertEquals(GoLiveRoute.BONDED_OBS, route(combine = true, obs = true, signedIn = true, useKey = true, hasKey = true))
+        assertEquals(GoLiveRoute.BONDED_SIGNED_IN, route(combine = true, signedIn = true))
+        assertEquals(GoLiveRoute.BONDED_KEY, route(combine = true, signedIn = true, useKey = true, hasKey = true))
+        assertEquals(GoLiveRoute.BONDED_SERVER_DECIDES, route(combine = true))
+        assertEquals(GoLiveRoute.BONDED_SERVER_DECIDES, route(combine = true, useKey = true))
+        // The route and serverDecides must agree: one says what happens, the other what Home warns about.
+        for (obs in listOf(false, true)) for (signedIn in listOf(false, true)) for (useKey in listOf(false, true)) for (hasKey in listOf(false, true)) {
+            val r = route(combine = true, obs = obs, signedIn = signedIn, useKey = useKey, hasKey = hasKey)
+            val signIn = if (signedIn) SignIn.SignedIn("x") else SignIn.SignedOut
+            assertEquals("$obs $signedIn $useKey $hasKey", serverDecides(true, true, obs, useKey, hasKey, signIn), r == GoLiveRoute.BONDED_SERVER_DECIDES)
+        }
+    }
+
+    @Test fun `only a start that hands Twitch its address is ever a test`() {
+        for (r in GoLiveRoute.entries) assertFalse("$r, Live chosen", r.isTest(testChosen = false))
+        val tests = GoLiveRoute.entries.filter { it.isTest(testChosen = true) }.toSet()
+        assertEquals(setOf(GoLiveRoute.BONDED_SIGNED_IN, GoLiveRoute.BONDED_KEY, GoLiveRoute.DIRECT_SIGNED_IN, GoLiveRoute.DIRECT_KEY), tests)
+    }
 }
