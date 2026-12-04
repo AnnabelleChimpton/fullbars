@@ -34,6 +34,8 @@ class TwitchChatClientTest {
     private val sockets = LinkedBlockingQueue<WebSocket>()
     private val closedByClient = LinkedBlockingQueue<Int>()
     private val subscriptions = LinkedBlockingQueue<RecordedRequest>()
+    /** Raids out, Bits, hype trains, every reward and ads: made alongside chat, so kept apart from [subscriptions]. */
+    private val extras = LinkedBlockingQueue<RecordedRequest>()
     private val wsPaths = LinkedBlockingQueue<String>()
     @Volatile private var keepaliveSeconds = 30
     @Volatile private var sessionCounter = 0
@@ -66,7 +68,7 @@ class TwitchChatClientTest {
                     MockResponse.Builder().webSocketUpgrade(FakeEventSub(session)).build()
                 }
                 "/helix/eventsub/subscriptions" -> {
-                    subscriptions.add(request)
+                    if (isExtra(request)) extras.add(request) else subscriptions.add(request)
                     json(202, """{"data":[{"id":"sub-1","status":"enabled","type":"channel.chat.message","version":"1","cost":0}],"total":1,"total_cost":0,"max_total_cost":10}""")
                 }
                 else -> json(404, "{}")
@@ -84,6 +86,91 @@ class TwitchChatClientTest {
         testHttp(),
         ChatOptions(keepaliveGraceMs = 300, initialBackoffMs = 50, maxBackoffMs = 200, welcomeTimeoutMs = 2_000),
     )
+
+    private fun isExtra(request: RecordedRequest): Boolean {
+        val body = Json.parseToJsonElement(request.bodyText()).jsonObject
+        val type = body["type"]!!.jsonPrimitive.content
+        val condition = body["condition"]!!.jsonObject
+        return type in EXTRA_TYPES || (type == "channel.channel_points_custom_reward_redemption.add" && "reward_id" !in condition)
+    }
+
+    private fun LinkedBlockingQueue<RecordedRequest>.types(n: Int): List<String> =
+        List(n) { Json.parseToJsonElement(next().bodyText()).jsonObject["type"]!!.jsonPrimitive.content }
+
+    @Test fun extrasSubscribeWithTheirScopes() = runBlocking(Dispatchers.Default) {
+        withTimeout(20_000) {
+            val chat = client()
+            val job = launch { chat.messages("1001").collect { } }
+            assertEquals(
+                listOf(
+                    "channel.raid", "channel.bits.use",
+                    "channel.hype_train.begin", "channel.hype_train.progress", "channel.hype_train.end",
+                    "channel.channel_points_custom_reward_redemption.add", "channel.channel_points_automatic_reward_redemption.add",
+                    "channel.ad_break.begin",
+                ),
+                extras.types(8),
+            )
+            val subs = chat.alertSubscriptions.first { it.ads != SubscriptionStatus.Pending }
+            assertEquals(SubscriptionStatus.Active, subs.raids)
+            assertEquals(SubscriptionStatus.Active, subs.bits)
+            assertEquals(SubscriptionStatus.Active, subs.hypeTrain)
+            assertEquals(SubscriptionStatus.Active, subs.rewards)
+            assertEquals(SubscriptionStatus.Active, subs.ads)
+            job.cancel()
+        }
+    }
+
+    @Test fun extrasWithoutTheirScopesNeedSignIn() = runBlocking(Dispatchers.Default) {
+        withTimeout(20_000) {
+            val old = token().copy(scopes = TwitchConfig.DEFAULT_SCOPES - setOf(
+                TwitchConfig.SCOPE_READ_BITS, TwitchConfig.SCOPE_READ_HYPE_TRAIN, TwitchConfig.SCOPE_READ_ADS,
+            ))
+            val chat = client(FakeTokens(old))
+            val job = launch { chat.messages("1001").collect { } }
+            // Your raids going out need no permission; rewards still have theirs.
+            assertEquals(
+                listOf("channel.raid", "channel.channel_points_custom_reward_redemption.add", "channel.channel_points_automatic_reward_redemption.add"),
+                extras.types(3),
+            )
+            val subs = chat.alertSubscriptions.first { it.ads != SubscriptionStatus.Pending }
+            assertEquals(SubscriptionStatus.NeedsSignIn, subs.bits)
+            assertEquals(SubscriptionStatus.NeedsSignIn, subs.hypeTrain)
+            assertEquals(SubscriptionStatus.NeedsSignIn, subs.ads)
+            assertNull(extras.poll(300, TimeUnit.MILLISECONDS))
+            job.cancel()
+        }
+    }
+
+    @Test fun hypeTrainAlertsOncePerLevelAndRewardsAndRaidsArrive() = runBlocking(Dispatchers.Default) {
+        withTimeout(20_000) {
+            val chat = client()
+            val alerts = Channel<TwitchAlert>(Channel.UNLIMITED)
+            val raids = Channel<RaidSent>(Channel.UNLIMITED)
+            val collector = launch { chat.alerts.collect { alerts.send(it) } }
+            val raidCollector = launch { chat.raidsOut.collect { raids.send(it) } }
+            val job = launch { chat.messages("1001").collect { } }
+            val socket = sockets.next()
+            extras.types(8)
+            socket.send(hypeNotification("h1", "channel.hype_train.begin", level = 1, progress = 200))
+            socket.send(hypeNotification("h2", "channel.hype_train.progress", level = 1, progress = 600))
+            socket.send(hypeNotification("h3", "channel.hype_train.progress", level = 2, progress = 100))
+            socket.send(hypeNotification("h4", "channel.hype_train.end", level = 2, progress = 0))
+            val phases = List(3) { alerts.receive() as TwitchAlert.HypeTrain }.map { it.phase to it.level }
+            assertEquals(listOf(HypePhase.BEGIN to 1, HypePhase.LEVEL to 2, HypePhase.END to 2), phases)
+            assertTrue(chat.hypeTrain.value!!.ended)
+            assertEquals("Sam", chat.hypeTrain.value!!.top.first().name)
+
+            // Another of the channel's rewards (not the TTS one) is an alert.
+            socket.send(redemptionNotification("r1", "hi", rewardId = "other-reward", eventId = "e-r1"))
+            val reward = alerts.receive() as TwitchAlert.Reward
+            assertEquals("Make me talk", reward.title)
+            assertEquals(500, reward.cost)
+
+            socket.send(raidOutNotification("o1"))
+            assertEquals(RaidSent("7", "friend", "Friend", 34), raids.receive())
+            collector.cancel(); raidCollector.cancel(); job.cancel()
+        }
+    }
 
     private fun <T> LinkedBlockingQueue<T>.next(): T = poll(5, TimeUnit.SECONDS) ?: error("timed out waiting")
 
@@ -240,23 +327,23 @@ class TwitchChatClientTest {
             chat.alertSubscriptions.first { it.redemptions == SubscriptionStatus.Active }
 
             val ws = sockets.next()
-            ws.send(redemptionNotification("r-other", "not ours", rewardId = "another-reward"))
-            ws.send(redemptionNotification("r-1", " hello chat "))
+            ws.send(redemptionNotification("r-other", "not ours", rewardId = "another-reward", eventId = "e-other"))
+            ws.send(redemptionNotification("r-1", " hello chat ", eventId = "e-1"))
             val r = got.receive()
             assertEquals("hello chat", r.text)
             assertEquals("Cooler_User", r.user)
             assertEquals(REWARD_ID, r.rewardId)
-            ws.send(redemptionNotification("r-1", " hello chat ")) // duplicate delivery: dropped
+            ws.send(redemptionNotification("r-1b", " hello chat ", eventId = "e-1")) // the same redemption again: dropped
 
             // Cleared mid-stream: no new subscription, and the old reward's redemptions are dropped.
             chat.setRedemptionReward(null)
             chat.alertSubscriptions.first { it.redemptions == SubscriptionStatus.Pending }
-            ws.send(redemptionNotification("r-2", "after clearing"))
+            ws.send(redemptionNotification("r-2", "after clearing", eventId = "e-2"))
             // A new reward subscribes on the live session at once.
             chat.setRedemptionReward("reward-2")
             val sub2 = Json.parseToJsonElement(subscriptions.next().bodyText()).jsonObject
             assertEquals("reward-2", sub2["condition"]!!.jsonObject["reward_id"]!!.jsonPrimitive.content)
-            ws.send(redemptionNotification("r-3", "new reward", rewardId = "reward-2"))
+            ws.send(redemptionNotification("r-3", "new reward", rewardId = "reward-2", eventId = "e-3"))
             assertEquals("new reward", got.receive().text)
             assertTrue("dropped redemptions never arrive", got.tryReceive().isFailure)
 
@@ -308,19 +395,41 @@ class TwitchChatClientTest {
         const val REWARD_ID = "92af127c-7326-4483-a52b-b0da0be61c01"
 
         /** Shape follows the channel.channel_points_custom_reward_redemption.add example in the EventSub reference. */
-        fun redemptionNotification(id: String, input: String, rewardId: String = REWARD_ID) = """
+        fun redemptionNotification(id: String, input: String, rewardId: String = REWARD_ID, eventId: String = "17fa2df1-ad76-4804-bfa5-a40ef63efe63") = """
             {"metadata":{"message_id":"$id","message_type":"notification","message_timestamp":"2026-11-22T17:16:03.17106713Z","subscription_type":"channel.channel_points_custom_reward_redemption.add","subscription_version":"1"},
              "payload":{
                "subscription":{"id":"f1c2a387-161a-49f9-a165-0f21d7a4e1c4","type":"channel.channel_points_custom_reward_redemption.add","version":"1","status":"enabled","cost":0,
                  "condition":{"broadcaster_user_id":"1001","reward_id":"$rewardId"},"transport":{"method":"websocket","session_id":"session-1"},"created_at":"2026-11-22T17:10:12.634234626Z"},
                "event":{
-                 "id":"17fa2df1-ad76-4804-bfa5-a40ef63efe63",
+                 "id":"$eventId",
                  "broadcaster_user_id":"1001","broadcaster_user_login":"streamer","broadcaster_user_name":"Streamer",
                  "user_id":"9001","user_login":"cooler_user","user_name":"Cooler_User",
                  "user_input":"$input","status":"unfulfilled",
                  "reward":{"id":"$rewardId","title":"Make me talk","cost":500,"prompt":"Type what I should say"},
                  "redeemed_at":"2026-11-22T17:16:03.17106713Z"
                }}}
+        """.trimIndent()
+
+        val EXTRA_TYPES = setOf(
+            "channel.raid", "channel.bits.use", "channel.hype_train.begin", "channel.hype_train.progress", "channel.hype_train.end",
+            "channel.channel_points_automatic_reward_redemption.add", "channel.ad_break.begin",
+        )
+
+        fun hypeNotification(id: String, type: String, level: Int, progress: Int) = """
+            {"metadata":{"message_id":"$id","message_type":"notification","message_timestamp":"2026-11-30T10:00:00Z","subscription_type":"$type","subscription_version":"2"},
+             "payload":{"subscription":{"id":"s","type":"$type","version":"2","status":"enabled","cost":0,"condition":{"broadcaster_user_id":"1001"},"transport":{"method":"websocket","session_id":"session-1"},"created_at":"2026-11-30T10:00:00Z"},
+               "event":{"id":"train-1","broadcaster_user_id":"1001","broadcaster_user_login":"streamer","broadcaster_user_name":"Streamer",
+                 "total":${level * 1000 + progress},"progress":$progress,"goal":1000,"level":$level,
+                 "top_contributions":[{"user_id":"5","user_login":"sam","user_name":"Sam","type":"bits","total":800}],
+                 "shared_train_participants":null,"started_at":"2026-11-30T10:00:00Z","expires_at":"2026-11-30T10:05:00Z",
+                 "type":"regular","is_shared_train":false}}}
+        """.trimIndent()
+
+        fun raidOutNotification(id: String) = """
+            {"metadata":{"message_id":"$id","message_type":"notification","message_timestamp":"2026-11-30T10:00:00Z","subscription_type":"channel.raid","subscription_version":"1"},
+             "payload":{"subscription":{"id":"s","type":"channel.raid","version":"1","status":"enabled","cost":0,"condition":{"from_broadcaster_user_id":"1001"},"transport":{"method":"websocket","session_id":"session-1"},"created_at":"2026-11-30T10:00:00Z"},
+               "event":{"from_broadcaster_user_id":"1001","from_broadcaster_user_login":"streamer","from_broadcaster_user_name":"Streamer",
+                 "to_broadcaster_user_id":"7","to_broadcaster_user_login":"friend","to_broadcaster_user_name":"Friend","viewers":34}}}
         """.trimIndent()
 
         fun welcome(sessionId: String, keepalive: Int) = """

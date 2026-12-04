@@ -54,10 +54,16 @@ connection. For bonding and staying live through dropouts, set up a BRB server.
   automatic Signal lost, Weak signal and Camera lost cards. Use your own words, font, text size and colour, a
   picture, a still or GIF background, a layout and any accent colour. Add a countdown, a time-away counter, chat on
   the card, music under it, or show a web page instead of the card.
-- **Alerts drawn on the phone.** Follows, subs, gift subs, bits, raids, and tips through StreamElements or
-  Streamlabs. For each kind: whether it shows and the smallest worth showing, how long it stays up, its words,
-  picture, colours and its own sound. Where alerts go and how big they are is yours too. You feel each one land:
-  a firm buzz, and who sent it in the notice line.
+- **Alerts drawn on the phone.** Follows, subs, gift subs, bits, Power-ups, raids, charity donations, hype trains,
+  channel points rewards, and tips through StreamElements or Streamlabs. For each kind: whether it shows and the
+  smallest worth showing, how long it stays up, its words, picture, colours and its own sound. Where alerts go and
+  how big they are is yours too.
+- **Support you can't miss.** Everything viewers give or redeem buzzes your phone as it arrives (big gifts, raids and
+  hype train levels harder), is named in the notice line and highlighted in chat, and is kept in a Support list with
+  a Thank button that thanks them in chat. A hype train shows its level and time left; ad breaks count down; the
+  recap lists who to thank.
+- **Raid out.** Pick a live channel you follow, a raid friend or anyone by search, and Fullbars starts the raid, puts
+  up your Ending card, sends your raid message, and ends the stream once Twitch sends your viewers.
 - **Viewer TTS.** A "Make me talk" channel points reward that reads viewers' messages out on stream, and alerts said
   out loud ("Thank you Sam for the 500 bits!"), each kind as you choose, with or without their message. Spoken on
   the phone in one bright, dramatic voice and mixed into the stream, never through your mic. Your own blocked words,
@@ -68,11 +74,12 @@ connection. For bonding and staying live through dropouts, set up a BRB server.
 - **Chat with you.** Twitch chat with emotes on the live screen, and chat read aloud into your earbuds (everyone, or
   only mods, VIPs and subs). It reads only while headphones are connected, so it never goes out on stream.
 - **Help from your mods.** Chat commands (`!brb`, `!live`, `!privacy`, `!starting`, `!ending`, `!scene <name>`,
-  `!restartcam`, `!skip` for viewer TTS, and `!end` with a confirmation word) and a web remote they can open in a
-  browser.
+  `!restartcam`, `!skip` for viewer TTS, `!raid name` and `!unraid`, and `!end` with a confirmation word) and a web
+  remote they can open in a browser.
 - **Overlays.** Chat, a line of text, an image such as a logo, and a StreamElements or Streamlabs overlay URL.
-- **Also stream to.** Your BRB server can send the same stream to Kick, YouTube or any RTMP server, up to three at
-  once. Your phone still uploads it only once. Test streams never go anywhere but Twitch's test.
+- **Also stream to.** Your BRB server can send the same stream to Kick, YouTube, AltStream or any RTMP server, up to
+  three at once. Your phone still uploads it only once. Test streams never go anywhere but Twitch's test. AltStream's
+  chat shows with Twitch chat, on your live screen and in the stream's chat, marked AltStream.
 
 Everything viewers see (cards, overlays, alerts, chat) is drawn by the phone before it sends, so it all works the
 same with or without a BRB server.
@@ -100,7 +107,8 @@ combined stream, so they need your BRB server too.
 firmware update could break it.
 
 **Also stream to.** Settings › Also stream to. Needs Combine connections and your BRB server. Each extra destination
-adds your stream's bitrate to the server's upload, not the phone's.
+adds your stream's bitrate to the server's upload, not the phone's. For AltStream, pick the server nearer to you, paste
+your stream key, and add your channel name to see its chat. Reading it needs no AltStream sign-in.
 
 **Mod remote.** Settings › Twitch › Mods › **Get the link**, then **Share** it with your mods. Your BRB server
 serves the page, so it needs one paired. Share it only with people you trust.
@@ -124,8 +132,8 @@ Checked in November 2026:
 ## Limits
 
 - Android only, 12 or newer.
-- Twitch first. Chat, alerts and mod commands are Twitch only. Also stream to sends the video elsewhere, but
-  interaction stays on Twitch.
+- Twitch first. Alerts and mod commands are Twitch only, and so is chat, except AltStream chat, which you can read
+  but not answer from the app. Also stream to sends the video elsewhere, but the rest stays on Twitch.
 - Bonding, staying live through dropouts, helper phones, the mod remote and Also stream to need your own BRB
   server.
 - Pre-release. Tested mainly on a OnePlus 12 as the streaming phone, with a Pixel 5 as a helper.
@@ -204,5 +212,5 @@ Code adapted or re-implemented from other projects, and their licences, are list
 ## Disclaimer
 
 Fullbars is not made by, endorsed by or affiliated with Twitch, DJI, Moblin, BELABOX, StreamElements or Streamlabs.
-DJI Pocket 3 support is unofficial. Twitch, DJI, Kick, YouTube, StreamElements, Streamlabs, Moblin and other names
-are trademarks of their owners.
+DJI Pocket 3 support is unofficial. Twitch, DJI, Kick, YouTube, AltStream, StreamElements, Streamlabs, Moblin and
+other names are trademarks of their owners.

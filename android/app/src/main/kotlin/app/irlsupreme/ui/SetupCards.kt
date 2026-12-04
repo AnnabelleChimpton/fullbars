@@ -454,6 +454,10 @@ fun RecapCard(
     modifier: Modifier = Modifier,
     /** After a Test: the "Hear how you sounded" key, set in the row with the others. */
     hear: (@Composable () -> Unit)? = null,
+    /** What viewers gave and did, for Thanks to. */
+    support: app.irlsupreme.service.SupportSummary? = null,
+    /** How it ended, if with a raid. */
+    raid: String? = null,
 ) {
     val c = LocalFbColors.current
     val reduced = FbMotion.rememberReduced()
@@ -493,6 +497,8 @@ fun RecapCard(
             recapDropLines(s.recoveredDrops, bonded).getOrNull(1)?.let { HelpText(it, Modifier.padding(top = 4.dp)) }
             encoderLine(s.encoderRecoveries)?.let { HelpText(it) }
             Readout(recapCells(s, links, p), Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
+            raid?.let { HelpText(it, Modifier.padding(top = 8.dp)) }
+            support?.let { RecapThanks(it) }
         }
         FlowRow(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp),
@@ -513,6 +519,21 @@ fun RecapCard(
         if (hear != null) HelpText("Headphones tell you the most.")
     }
 }
+
+/** The recap's Thanks to: what came in, then who to thank (at most a dozen shown, the rest counted). */
+@Composable
+private fun RecapThanks(t: app.irlsupreme.service.SupportSummary) {
+    val c = LocalFbColors.current
+    val headline = t.headline() ?: return
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
+        Text("THANKS TO", style = FbType.label, color = c.text2)
+        Text(headline, style = FbType.row, color = c.text)
+        t.thanks.take(RECAP_THANKS_SHOWN).forEach { Text(it, style = FbType.help, color = c.text2) }
+        if (t.thanks.size > RECAP_THANKS_SHOWN) Text("and ${t.thanks.size - RECAP_THANKS_SHOWN} more", style = FbType.help, color = c.text2)
+    }
+}
+
+private const val RECAP_THANKS_SHOWN = 12
 
 /**
  * After DONE, for a stream that didn't start or dropped: one hairline row below the checklist, the duration in mono and

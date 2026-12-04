@@ -450,6 +450,7 @@ private fun RecapSlot(c: SetupController, countUp: Boolean, reduced: Boolean, on
                 v.summary, wasTest = c.lastStartWasTest, bonded = c.lastStartWasBonded, links = c.recapLinks,
                 countUp = countUp, onOpenInspector = c::openInspector, onDone = onDone,
                 hear = if (c.lastStartWasTest && v.summary.liveDurationMs > 0) ({ HearTestStream(v.summary.endedAtMs) }) else null,
+                support = c.recapSupport, raid = c.recapRaid,
             )
         }
     }
@@ -494,8 +495,8 @@ private fun SignedInHome(c: SetupController, nav: Navigator, pf: Preflight?, arr
         if (!twitchTicked) { delay(FbMotion.TICK_HOLD_MS.toLong()); twitchTicked = true }
     }
     DestinationRow(c, nav, ticked = twitchTicked)
-    if (c.followAlertsNeedSignIn && c.overlays.alertsOn && c.signInAvailable && c.signIn is SignIn.SignedIn) {
-        FollowAlertsOff(onSignIn = c::startSignIn)
+    if ((c.supportNeedsSignIn || (c.followAlertsNeedSignIn && c.overlays.alertsOn)) && c.signInAvailable && c.signIn is SignIn.SignedIn) {
+        FollowAlertsOff(follows = c.followAlertsNeedSignIn, onSignIn = c::startSignIn)
     }
     // A sign-in again that didn't finish says why here, where it was started, not only on the welcome screen.
     c.signInError?.let { if (c.signIn is SignIn.SignedIn) InlineError(it, modifier = Modifier.padding(bottom = 8.dp)) }
@@ -1084,7 +1085,7 @@ fun TwitchButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
  * row and a way to fix it, rather than a line deep in Settings.
  */
 @Composable
-private fun FollowAlertsOff(onSignIn: () -> Unit) {
+private fun FollowAlertsOff(follows: Boolean, onSignIn: () -> Unit) {
     val colors = LocalFbColors.current
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 8.dp)
@@ -1092,7 +1093,8 @@ private fun FollowAlertsOff(onSignIn: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            "Follow alerts are off. Twitch needs you to sign in again once to show who follows.",
+            if (follows) "Follow alerts, raids and hype trains need a new Twitch permission. Sign in again once."
+            else "Raiding, shoutouts, hype trains, Power-ups and ad breaks need a new Twitch permission. Sign in again once.",
             style = FbType.help, color = colors.text2, modifier = Modifier.weight(1f),
         )
         Spacer(Modifier.width(8.dp))

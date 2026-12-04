@@ -278,3 +278,35 @@ func TestModRemoteOwnScenes(t *testing.T) {
 		t.Fatal("the page must draw the streamer's own scenes, as text")
 	}
 }
+
+func TestModRemoteRaid(t *testing.T) {
+	for in, want := range map[string]string{
+		"SomeStreamer": "somestreamer", " @some_streamer ": "some_streamer", "https://www.twitch.tv/Friend": "friend",
+		"twitch.tv/friend": "friend", "two words": "", "": "", "bad-name": "", "abcdefghijklmnopqrstuvwxyz": "",
+	} {
+		if got := raidChannel(in); got != want {
+			t.Errorf("raidChannel(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	rm := &remote{dir: t.TempDir()}
+	t0 := time.Unix(1000, 0)
+	if rm.live(remoteCmd{Action: remoteRaid, Channel: "friend"}, t0) {
+		t.Fatal("not live: a raid must be refused")
+	}
+	rm.poll(remoteStatus{Live: true, Scene: "ENDING", Raid: "  Raiding Friend in 1:12  "}, t0)
+	if !rm.live(remoteCmd{Action: remoteRaid, Channel: "friend"}, t0) || !rm.live(remoteCmd{Action: remoteUnraid}, t0) {
+		t.Fatal("live: raid and unraid must be queued")
+	}
+	if s := rm.snapshot(t0); s["raid"] != "Raiding Friend in 1:12" {
+		t.Fatalf("the page shows the phone's raid line, trimmed: %v", s["raid"])
+	}
+	got := rm.poll(remoteStatus{Live: true, Scene: "ENDING"}, t0)
+	b, _ := json.Marshal(got)
+	if string(b) != `[{"id":1,"action":"raid","channel":"friend"},{"id":2,"action":"unraid"}]` {
+		t.Fatalf("commands: %s", b)
+	}
+	if s := rm.snapshot(t0.Add(remoteOnline + time.Second)); s["raid"] != "" {
+		t.Fatalf("an offline phone's raid line isn't shown: %v", s["raid"])
+	}
+}

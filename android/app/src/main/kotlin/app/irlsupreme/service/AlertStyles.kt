@@ -19,6 +19,10 @@ enum class AlertKind(val title: String, val defaultLabel: String) {
     BITS("Bits", "CHEER"),
     RAID("Raid", "RAID"),
     TIP("Tip", "TIP"),
+    POWER_UP("Power-ups", "POWER-UP"),
+    CHARITY("Charity", "CHARITY"),
+    HYPE_TRAIN("Hype train", "HYPE TRAIN"),
+    REWARD("Channel points", "REWARD"),
     ;
 
     companion object {
@@ -29,6 +33,10 @@ enum class AlertKind(val title: String, val defaultLabel: String) {
             is TwitchAlert.Cheer -> BITS
             is TwitchAlert.Raid -> RAID
             is TwitchAlert.Tip -> TIP
+            is TwitchAlert.PowerUp -> POWER_UP
+            is TwitchAlert.Charity -> CHARITY
+            is TwitchAlert.HypeTrain -> HYPE_TRAIN
+            is TwitchAlert.Reward -> REWARD
         }
     }
 }

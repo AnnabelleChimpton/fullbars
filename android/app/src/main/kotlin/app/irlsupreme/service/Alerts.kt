@@ -88,6 +88,7 @@ object AlertText {
                 listOfNotNull(
                     a.months?.takeIf { resub }?.let { "$it months" },
                     if (a.prime) "Prime" else tierName(a.tier),
+                    "Upgraded".takeIf { a.upgrade },
                 ).joinToString(" · ").ifEmpty { null },
                 AlertSounds.Style.BRIGHT,
                 resub = resub,
@@ -101,6 +102,17 @@ object AlertText {
         is TwitchAlert.Cheer -> AlertCard(a.id, "CHEER", a.user, plural(a.bits, "bit"), AlertSounds.Style.BRIGHT)
         // The tip's message isn't shown: anyone can type anything, and it would be on stream unmoderated.
         is TwitchAlert.Tip -> AlertCard(a.id, "TIP", a.user, a.amount.trim().ifEmpty { null }, AlertSounds.Style.BRIGHT)
+        is TwitchAlert.PowerUp -> AlertCard(
+            a.id, "POWER-UP", a.user, listOf(SupportWords.capitalised(a.what), plural(a.bits, "bit")).joinToString(" · "), AlertSounds.Style.BRIGHT,
+        )
+        is TwitchAlert.Charity -> AlertCard(a.id, "CHARITY", a.user, a.amount.trim().ifEmpty { null }, AlertSounds.Style.BRIGHT)
+        // The level is the news; whoever leads it isn't drawn (it changes by the minute).
+        is TwitchAlert.HypeTrain -> AlertCard(
+            a.id, "HYPE TRAIN", if (a.phase == app.irlsupreme.twitch.HypePhase.END) "Ended at level ${a.level}" else "Level ${a.level}",
+            null, if (a.phase == app.irlsupreme.twitch.HypePhase.END) AlertSounds.Style.SOFT else AlertSounds.Style.BIG,
+        )
+        // The reward's title, not the viewer's typed words, which nobody moderated.
+        is TwitchAlert.Reward -> AlertCard(a.id, "REWARD", a.user, a.title.trim().ifEmpty { null }, AlertSounds.Style.SOFT)
     }
 
     /**
@@ -118,6 +130,10 @@ object AlertText {
             AlertKind.BITS -> "Cheer from ${c.name}"
             AlertKind.TIP -> "Tip from ${c.name}"
             AlertKind.RAID -> "Raid from ${c.name}"
+            AlertKind.POWER_UP -> "Power-up from ${c.name}"
+            AlertKind.CHARITY -> "Charity donation from ${c.name}"
+            AlertKind.HYPE_TRAIN -> return "Hype train, ${c.name}" + (c.message?.let { ". $it" } ?: "")
+            AlertKind.REWARD -> "Channel points from ${c.name}"
         }
         val said = if (amount != null) "$lead, $amount" else lead
         return c.message?.let { "$said. $it" } ?: said
@@ -254,7 +270,14 @@ object AlertQueue {
      */
     val current: StateFlow<AlertCard?> get() = _current
 
+    /**
+     * Told of every alert as it arrives, before it waits its turn on stream: the stream service puts it in the Support
+     * list and buzzes the streamer then, not when (or whether) its card shows.
+     */
+    @Volatile var onPosted: ((TwitchAlert) -> Unit)? = null
+
     fun post(a: TwitchAlert) {
+        onPosted?.invoke(a)
         waiting.add(a)
         posted.trySend(Unit)
     }

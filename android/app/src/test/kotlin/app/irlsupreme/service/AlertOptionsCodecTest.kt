@@ -18,7 +18,13 @@ class AlertOptionsCodecTest {
             assertFalse(o.of(k).isCustom(k))
             assertEquals(AlertKindOptions.defaults(k), AlertOptions().of(k))
         }
-        assertEquals(AlertKindOptions(), o.of(AlertKind.RAID))
+        assertEquals(AlertKindOptions(), o.of(AlertKind.FOLLOW))
+        // Bigger moments buzz harder: 5 gift subs, 500 bits, 20 raiders, 10.00 in tips; rewards don't show on stream.
+        assertEquals(5L, o.of(AlertKind.GIFT).bigFrom)
+        assertEquals(500L, o.of(AlertKind.BITS).bigFrom)
+        assertEquals(20L, o.of(AlertKind.RAID).bigFrom)
+        assertEquals(1_000L, o.of(AlertKind.TIP).bigFrom)
+        assertFalse(o.of(AlertKind.REWARD).on)
     }
 
     @Test fun `Bits are said with their message from 100 bits unless the streamer changes it`() {
@@ -29,7 +35,7 @@ class AlertOptionsCodecTest {
         for (k in AlertKind.entries - AlertKind.BITS) assertEquals(AlertSay.OFF, decode(emptyMap()).of(k).say)
         // The general defaults are a change for Bits, and are stored as one.
         assertTrue(AlertKindOptions().isCustom(AlertKind.BITS))
-        assertFalse(AlertKindOptions().isCustom(AlertKind.RAID))
+        assertFalse(AlertKindOptions().isCustom(AlertKind.FOLLOW))
         val off = AlertKindOptions.defaults(AlertKind.BITS).copy(say = AlertSay.OFF)
         assertEquals(mapOf<String, Any?>("alert_bits_say" to "OFF"), AlertOptionsCodec.encodeKind(AlertKind.BITS, off).filterValues { it != null })
         assertEquals(off, AlertOptionsCodec.normalize(AlertKind.BITS, off))
@@ -41,8 +47,19 @@ class AlertOptionsCodecTest {
 
     @Test fun `an install from before keeps its words and gets the defaults for the rest`() {
         val o = decode(mapOf("alert_raid_label" to "Incoming", "alert_raid_message" to "{name} is here", "alerts_on" to true))
-        assertEquals(AlertKindOptions(), o.of(AlertKind.RAID))
+        assertEquals(AlertKindOptions.defaults(AlertKind.RAID), o.of(AlertKind.RAID))
         assertEquals(AlertKindOptions.defaults(AlertKind.BITS), o.of(AlertKind.BITS))
+    }
+
+    @Test fun `buzz-harder values and a reward turned on are stored and read back`() {
+        val gift = AlertKindOptions.defaults(AlertKind.GIFT).copy(bigFrom = 20)
+        assertEquals(mapOf<String, Any?>("alert_gift_big_from" to 20L), AlertOptionsCodec.encodeKind(AlertKind.GIFT, gift).filterValues { it != null })
+        assertEquals(gift, AlertOptionsCodec.normalize(AlertKind.GIFT, gift))
+        val reward = AlertKindOptions.defaults(AlertKind.REWARD).copy(on = true)
+        assertEquals(mapOf<String, Any?>("alert_reward_on" to true), AlertOptionsCodec.encodeKind(AlertKind.REWARD, reward).filterValues { it != null })
+        assertEquals(reward, AlertOptionsCodec.normalize(AlertKind.REWARD, reward))
+        // No amount, no buzz-harder value.
+        assertEquals(0L, AlertOptionsCodec.normalize(AlertKind.FOLLOW, AlertKindOptions(bigFrom = 9)).bigFrom)
     }
 
     @Test fun `what's stored reads back`() {

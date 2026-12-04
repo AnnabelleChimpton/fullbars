@@ -22,25 +22,34 @@ object ChatSpeechText {
     private val url = Regex("""(?i)\b(?:https?://|www\.)\S+""")
     private val repeats = Regex("""(.)\1{4,}""") // "!!!!!!!!" or "hahahahaha"-style runs of one character
 
-    fun shouldRead(m: ChatMessage, mode: ReadAloud, isCommand: Boolean): Boolean = when {
-        mode == ReadAloud.OFF || isCommand || m.isBroadcaster || m.isFromSharedChat -> false
-        m.text.trimStart().startsWith("!") -> false // someone else's bot command
+    fun shouldRead(m: ChatMessage, mode: ReadAloud, isCommand: Boolean): Boolean =
+        shouldRead(m.text, mode, isCommand, fromStreamer = m.isBroadcaster || m.isFromSharedChat, trusted = m.isModerator || m.isVip || m.isSubscriber)
+
+    /**
+     * The rule for any chat: never your own messages ([fromStreamer]: yours, or another channel's in a shared chat), mod
+     * commands or bot commands; everyone's on [ReadAloud.EVERYONE], only [trusted] people's (mods, VIPs, subs) otherwise.
+     */
+    fun shouldRead(text: String, mode: ReadAloud, isCommand: Boolean, fromStreamer: Boolean, trusted: Boolean): Boolean = when {
+        mode == ReadAloud.OFF || isCommand || fromStreamer -> false
+        text.trimStart().startsWith("!") -> false // someone else's bot command
         mode == ReadAloud.EVERYONE -> true
-        else -> m.isModerator || m.isVip || m.isSubscriber
+        else -> trusted
     }
 
     /**
      * "Sam says this view is unreal", links as "a link", runs of one character shortened, at most [MAX] characters. A
      * notice is said too: "Sam watched 12 streams in a row", then "and says ..." if they wrote something.
      */
-    fun utterance(m: ChatMessage): String? {
-        val text = repeats.replace(url.replace(m.text, "a link")) { it.value.take(3) }.trim()
+    fun utterance(m: ChatMessage): String? = utterance(m.chatterDisplayName, m.text, m.notice)
+
+    fun utterance(name: String, message: String, notice: String?): String? {
+        val text = repeats.replace(url.replace(message, "a link")) { it.value.take(3) }.trim()
         val clipped = if (text.length <= MAX) text else text.take(MAX).substringBeforeLast(' ') + "…"
         return when {
-            m.notice != null && text.isEmpty() -> "${m.chatterDisplayName} ${m.notice}"
-            m.notice != null -> "${m.chatterDisplayName} ${m.notice}, and says $clipped"
+            notice != null && text.isEmpty() -> "$name $notice"
+            notice != null -> "$name $notice, and says $clipped"
             text.isEmpty() -> null
-            else -> "${m.chatterDisplayName} says $clipped"
+            else -> "$name says $clipped"
         }
     }
 

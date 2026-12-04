@@ -385,6 +385,7 @@ internal fun notice(
     battery: String? = null,
     alert: String? = null,
     tts: String? = null,
+    adBreak: String? = null,
 ): String? = when {
     holdHint -> HOLD_HINT
     noAudio != null -> noAudio
@@ -393,6 +394,8 @@ internal fun notice(
     firstMute -> FIRST_MUTE_HINT
     // Good news, but news the streamer may have missed while looking at the camera: ahead of the standing notices.
     alert != null -> alert
+    // Viewers are away for the ad: worth knowing before chatting to an empty room.
+    adBreak != null -> adBreak
     tts != null -> tts
     battery != null -> battery
     pocketHint -> POCKET_HINT
@@ -415,8 +418,19 @@ internal fun pocketHintDue(thermalRung: Int, thermalStatus: Int, thermalHeadroom
 internal fun ttsNotice(now: app.irlsupreme.service.TtsNow): String =
     if (now.speaking) "TTS from ${now.user}" else "TTS from ${now.user}, next · Skip in Scenes"
 
-/** How long an alert ("Gift subs from …, 5 subs") stays in the notice line after it lands. */
+/** How long support ("Sam gifted 5 subs") stays in the notice line after it arrives. */
 internal const val ALERT_NOTICE_MS = 12_000L
+
+/** How long a big moment (a big gift, a hype train level) stays in the notice line unless tapped. */
+internal const val BIG_NOTICE_MS = 60_000L
+
+/** The notice line for support: "Sam gifted 5 subs", and for a big moment a nudge to tap. Pure. */
+internal fun supportNoticeText(e: app.irlsupreme.service.SupportEntry): String =
+    "${e.name} ${e.did}" + when {
+        e.canShoutOut -> " · tap to shout out"
+        e.big && e.thanksFor != null -> " · tap to thank"
+        else -> ""
+    }
 
 /** How long the Pocket screen offer and a mic change stay in the notice line. */
 internal const val LONG_NOTICE_MS = 6_000L

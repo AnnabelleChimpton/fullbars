@@ -371,6 +371,10 @@ class SetupController internal constructor(private val ctx: Context, private val
     var lastStream by mutableStateOf<SessionSummary?>(null); private set
     /** The bonding links the last stream used, when this app session saw it (null after a restart: unknown). */
     var recapLinks by mutableStateOf<Int?>(null); private set
+    /** The last stream's support, for the recap's Thanks to; null when nobody gave or did anything. */
+    var recapSupport by mutableStateOf<app.irlsupreme.service.SupportSummary?>(null); private set
+    /** "Raided Sam with 34 viewers" when the last stream ended with a raid. */
+    var recapRaid by mutableStateOf<String?>(null); private set
     /**
      * A clean test just ended and the bus moved to LIVE by itself: Home moves focus to "Go live now" once, then clears
      * this.
@@ -496,6 +500,13 @@ class SetupController internal constructor(private val ctx: Context, private val
     private val TTS_SCOPES = listOf(TwitchConfig.SCOPE_MANAGE_REDEMPTIONS, TwitchConfig.SCOPE_READ_BLOCKED_TERMS)
     /** This sign-in can't make or refund the viewer TTS reward (it predates that permission). */
     var ttsNeedsSignIn by mutableStateOf(false); private set
+    /** The 0.10 permissions (raids, followed channels, hype trains, bits, ads), which older sign-ins lack. */
+    private val SUPPORT_SCOPES = listOf(
+        TwitchConfig.SCOPE_MANAGE_RAIDS, TwitchConfig.SCOPE_READ_FOLLOWS, TwitchConfig.SCOPE_READ_HYPE_TRAIN,
+        TwitchConfig.SCOPE_READ_BITS, TwitchConfig.SCOPE_READ_ADS, TwitchConfig.SCOPE_MANAGE_SHOUTOUTS,
+    )
+    /** Raiding, hype trains, Power-ups and ad breaks need a new sign-in. */
+    var supportNeedsSignIn by mutableStateOf(false); private set
 
     /**
      * At launch and on every return to the app. Shows the saved account at once (no "Checking" flash, no welcome for
@@ -513,22 +524,24 @@ class SetupController internal constructor(private val ctx: Context, private val
         if (resumePendingSignIn()) return
         val stored = withContext(Dispatchers.IO) { runCatching { twitch.session.stored() }.getOrNull() }
         if (stored == null) {
-            signIn = SignIn.SignedOut; followAlertsNeedSignIn = false; ttsNeedsSignIn = false; channel = null
+            signIn = SignIn.SignedOut; followAlertsNeedSignIn = false; ttsNeedsSignIn = false; supportNeedsSignIn = false; channel = null
             return
         }
         val savedLogin = stored.login ?: "your channel"
         if (signIn !is SignIn.SignedIn) signIn = SignIn.SignedIn(savedLogin)
         followAlertsNeedSignIn = !stored.hasScopes(listOf(TwitchConfig.SCOPE_READ_FOLLOWERS))
         ttsNeedsSignIn = !stored.hasScopes(TTS_SCOPES)
+        supportNeedsSignIn = !stored.hasScopes(SUPPORT_SCOPES)
         try {
             val token = withContext(Dispatchers.IO) { twitch.session.current() }
             signIn = SignIn.SignedIn(token.login ?: savedLogin)
             followAlertsNeedSignIn = !token.hasScopes(listOf(TwitchConfig.SCOPE_READ_FOLLOWERS))
             ttsNeedsSignIn = !token.hasScopes(TTS_SCOPES)
+            supportNeedsSignIn = !token.hasScopes(SUPPORT_SCOPES)
             if (channel == null) loadChannel()
         } catch (e: TwitchException) {
             Log.w(TAG, "sign-in check failed: ${e.message}")
-            if (!e.isTransient) { signIn = SignIn.SignedOut; followAlertsNeedSignIn = false; ttsNeedsSignIn = false; channel = null }
+            if (!e.isTransient) { signIn = SignIn.SignedOut; followAlertsNeedSignIn = false; ttsNeedsSignIn = false; supportNeedsSignIn = false; channel = null }
         } catch (e: java.io.IOException) {
             Log.w(TAG, "sign-in check failed: ${e.javaClass.simpleName}")
         }
@@ -601,6 +614,8 @@ class SetupController internal constructor(private val ctx: Context, private val
         // A preview closed before going live (nothing sent, nothing wrong) has nothing to recap.
         val r = session.unseenSummary()?.takeUnless { cancelledPreview(it) }
         recap = r
+        recapSupport = if (r != null) session.support() else null
+        recapRaid = if (r != null) session.raidLine() else null
         recapLinks = when {
             !lastStartWasBonded -> 1
             afterStream && peakLinks > 0 -> peakLinks
@@ -668,7 +683,8 @@ class SetupController internal constructor(private val ctx: Context, private val
             signIn = SignIn.SignedIn(token.login ?: "your channel")
             followAlertsNeedSignIn = !token.hasScopes(listOf(TwitchConfig.SCOPE_READ_FOLLOWERS))
             ttsNeedsSignIn = !token.hasScopes(TTS_SCOPES)
-            if (again) snackbar = if (followAlertsNeedSignIn) "Signed in again." else "Signed in again. Follow alerts are on."
+            supportNeedsSignIn = !token.hasScopes(SUPPORT_SCOPES)
+            if (again) snackbar = if (followAlertsNeedSignIn || supportNeedsSignIn) "Signed in again." else "Signed in again. Raids, hype trains and every alert are on."
             signInBefore = null
             loadChannel()
         } catch (e: TwitchException) {
@@ -721,7 +737,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     fun signOut() {
         scope.launch {
             withContext(Dispatchers.IO) { runCatching { twitch.session.signOut() } }
-            signIn = SignIn.SignedOut; channel = null; followAlertsNeedSignIn = false; ttsNeedsSignIn = false
+            signIn = SignIn.SignedOut; channel = null; followAlertsNeedSignIn = false; ttsNeedsSignIn = false; supportNeedsSignIn = false; supportNeedsSignIn = false
         }
     }
 

@@ -90,6 +90,11 @@ data class AlertKindOptions(
     val say: AlertSay = AlertSay.OFF,
     /** The smallest that's said, in [minimum]'s units; 0 says every one that shows. */
     val sayFrom: Long = 0,
+    /**
+     * The smallest that's a big moment for the streamer, in [minimum]'s units: a longer, stronger buzz and a notice
+     * that stays until tapped. 0: none of this kind is (a hype train starting or levelling up always is).
+     */
+    val bigFrom: Long = 0,
 ) {
     /** Anything set beyond [k]'s own [defaults]. */
     fun isCustom(k: AlertKind): Boolean = this != defaults(k)
@@ -99,8 +104,17 @@ data class AlertKindOptions(
          * What [k] is with nothing stored. Bits: their thanks and message said out loud from 100 bits, as the old
          * "Cheers with a message" switch did, so a 100-bit cheer is read without the streamer finding a setting.
          */
-        fun defaults(k: AlertKind): AlertKindOptions =
-            if (k == AlertKind.BITS) AlertKindOptions(say = AlertSay.MESSAGE, sayFrom = BITS_SAY_FROM) else AlertKindOptions()
+        fun defaults(k: AlertKind): AlertKindOptions = when (k) {
+            AlertKind.BITS -> AlertKindOptions(say = AlertSay.MESSAGE, sayFrom = BITS_SAY_FROM, bigFrom = 500)
+            AlertKind.POWER_UP -> AlertKindOptions(bigFrom = 500)
+            AlertKind.GIFT -> AlertKindOptions(bigFrom = 5)
+            AlertKind.RAID -> AlertKindOptions(bigFrom = 20)
+            // Hundredths: 10.00 in any currency.
+            AlertKind.TIP, AlertKind.CHARITY -> AlertKindOptions(bigFrom = 1_000)
+            // Channel points rewards are listed and buzzed, but not drawn on stream unless the streamer wants them.
+            AlertKind.REWARD -> AlertKindOptions(on = false)
+            else -> AlertKindOptions()
+        }
 
         const val BITS_SAY_FROM = 100L
     }
@@ -130,6 +144,11 @@ object AlertFilter {
             is TwitchAlert.Raid -> a.viewers >= o.minimum
             // An amount that can't be read is shown: a tip is never dropped on a guess.
             is TwitchAlert.Tip -> o.minimum <= 0 || (TipAmount.hundredths(a.amount)?.let { it >= o.minimum } ?: true)
+            is TwitchAlert.PowerUp -> a.bits >= o.minimum
+            is TwitchAlert.Charity -> o.minimum <= 0 || (TipAmount.hundredths(a.amount)?.let { it >= o.minimum } ?: true)
+            // An ended train is told to the streamer, not drawn: viewers already saw it go.
+            is TwitchAlert.HypeTrain -> a.phase != app.irlsupreme.twitch.HypePhase.END
+            is TwitchAlert.Reward -> true
         }
         return if (shows) AlertVerdict.SHOW else AlertVerdict.BELOW_MINIMUM
     }
@@ -146,7 +165,30 @@ object AlertFilter {
             is TwitchAlert.Cheer -> a.bits >= o.sayFrom
             is TwitchAlert.Raid -> a.viewers >= o.sayFrom
             is TwitchAlert.Tip -> o.sayFrom <= 0 || (TipAmount.hundredths(a.amount)?.let { it >= o.sayFrom } ?: true)
+            is TwitchAlert.PowerUp -> a.bits >= o.sayFrom
+            is TwitchAlert.Charity -> o.sayFrom <= 0 || (TipAmount.hundredths(a.amount)?.let { it >= o.sayFrom } ?: true)
+            is TwitchAlert.HypeTrain -> a.phase != app.irlsupreme.twitch.HypePhase.END
+            is TwitchAlert.Reward -> true
         }
+    }
+
+    /**
+     * Whether [a] is a big moment for the streamer: a hype train starting or reaching a new level, or at least its
+     * kind's [AlertKindOptions.bigFrom] (bits, gift subs, raiders, or a tip's or donation's hundredths).
+     */
+    fun isBig(a: TwitchAlert, o: AlertKindOptions): Boolean {
+        if (a is TwitchAlert.HypeTrain) return a.phase != app.irlsupreme.twitch.HypePhase.END
+        if (o.bigFrom <= 0) return false
+        val amount: Long = when (a) {
+            is TwitchAlert.GiftSubs -> a.count.toLong()
+            is TwitchAlert.Cheer -> a.bits.toLong()
+            is TwitchAlert.PowerUp -> a.bits.toLong()
+            is TwitchAlert.Raid -> a.viewers.toLong()
+            is TwitchAlert.Tip -> TipAmount.hundredths(a.amount) ?: return false
+            is TwitchAlert.Charity -> TipAmount.hundredths(a.amount) ?: return false
+            else -> return false
+        }
+        return amount >= o.bigFrom
     }
 
     /** The session log's line for a held-back alert: its kind and why, never who sent it. */
@@ -332,7 +374,7 @@ object AlertOptionsCodec {
         val d = AlertKindOptions.defaults(k)
         fun color(field: String): Int? = if (r.has(key(k, field))) AlertColors.opaque(r.int(key(k, field), 0)) else null
         return AlertKindOptions(
-            on = r.bool(key(k, "on"), true),
+            on = r.bool(key(k, "on"), d.on),
             minimum = if (hasMinimum(k)) boundMinimum(k, r.long(key(k, "min"), 0)) else 0,
             skipPrime = k == AlertKind.SUB && r.bool(key(k, "skip_prime"), false),
             resubMonths = if (k == AlertKind.SUB) boundMonths(r.int(key(k, "resub_months"), 0)) else 0,
@@ -345,6 +387,7 @@ object AlertOptionsCodec {
             ),
             say = enumOf(r.string(key(k, "say")), d.say).let { if (it == AlertSay.MESSAGE && !hasMessage(k)) AlertSay.THANKS else it },
             sayFrom = if (hasMinimum(k)) boundMinimum(k, r.long(key(k, "say_from"), d.sayFrom)) else 0,
+            bigFrom = if (hasMinimum(k)) boundMinimum(k, r.long(key(k, "big_from"), d.bigFrom)) else 0,
         )
     }
 
@@ -353,7 +396,7 @@ object AlertOptionsCodec {
      * space. A value that differs from [k]'s default is stored even when it's the general one (Bits said Off, or from 0).
      */
     fun encodeKind(k: AlertKind, o: AlertKindOptions): Map<String, Any?> = AlertKindOptions.defaults(k).let { d -> mapOf(
-        key(k, "on") to o.on.takeIf { !it },
+        key(k, "on") to o.on.takeIf { it != d.on },
         key(k, "min") to boundMinimum(k, o.minimum).takeIf { it > 0 && hasMinimum(k) },
         key(k, "skip_prime") to o.skipPrime.takeIf { it && k == AlertKind.SUB },
         key(k, "resub_months") to boundMonths(o.resubMonths).takeIf { it > 0 && k == AlertKind.SUB },
@@ -364,6 +407,7 @@ object AlertOptionsCodec {
         key(k, "accent_color") to AlertColors.opaque(o.paint.accentColor).takeIf { it != AlertColors.DEFAULT_ACCENT },
         key(k, "say") to o.say.let { if (it == AlertSay.MESSAGE && !hasMessage(k)) AlertSay.THANKS else it }.takeIf { it != d.say }?.name,
         key(k, "say_from") to boundMinimum(k, o.sayFrom).takeIf { it != d.sayFrom && hasMinimum(k) },
+        key(k, "big_from") to boundMinimum(k, o.bigFrom).takeIf { it != d.bigFrom && hasMinimum(k) },
     ) }
 
     fun encodeGlobal(place: AlertPlace, size: AlertSize): Map<String, Any?> = mapOf(
@@ -375,13 +419,17 @@ object AlertOptionsCodec {
     fun normalize(k: AlertKind, o: AlertKindOptions): AlertKindOptions =
         decode(MapReader(encodeKind(k, o).filterValues { it != null })).of(k)
 
-    /** Kinds whose alerts carry the viewer's own words: resubs' messages and cheers'. */
-    fun hasMessage(k: AlertKind): Boolean = k == AlertKind.SUB || k == AlertKind.BITS
+    /** Kinds whose alerts carry the viewer's own words: resubs', cheers', Power-ups' and channel points rewards'. */
+    fun hasMessage(k: AlertKind): Boolean = k == AlertKind.SUB || k == AlertKind.BITS || k == AlertKind.POWER_UP || k == AlertKind.REWARD
 
-    /** Kinds with a minimum: bits, gift subs, raids and tips. */
-    fun hasMinimum(k: AlertKind): Boolean = k == AlertKind.BITS || k == AlertKind.GIFT || k == AlertKind.RAID || k == AlertKind.TIP
+    /** Kinds with a minimum: bits, Power-ups' bits, gift subs, raids, tips and charity donations. */
+    fun hasMinimum(k: AlertKind): Boolean = k == AlertKind.BITS || k == AlertKind.POWER_UP || k == AlertKind.GIFT ||
+        k == AlertKind.RAID || isMoney(k)
 
-    fun boundMinimum(k: AlertKind, v: Long): Long = v.coerceIn(0, if (k == AlertKind.TIP) MAX_TIP else MAX_COUNT)
+    /** Kinds whose minimum is money, in hundredths. */
+    fun isMoney(k: AlertKind): Boolean = k == AlertKind.TIP || k == AlertKind.CHARITY
+
+    fun boundMinimum(k: AlertKind, v: Long): Long = v.coerceIn(0, if (isMoney(k)) MAX_TIP else MAX_COUNT)
 
     /** 0 (every sub) or 2 and up: a resub is at least its second month. */
     fun boundMonths(v: Int): Int = when {
@@ -401,6 +449,10 @@ fun alertPlaceholders(k: AlertKind): List<String> = when (k) {
     AlertKind.BITS -> listOf("{name}", "{amount}", "{message}")
     AlertKind.RAID -> listOf("{name}", "{viewers}")
     AlertKind.TIP -> listOf("{name}", "{amount}")
+    AlertKind.POWER_UP -> listOf("{name}", "{what}", "{bits}", "{message}")
+    AlertKind.CHARITY -> listOf("{name}", "{amount}", "{charity}")
+    AlertKind.HYPE_TRAIN -> listOf("{name}", "{level}")
+    AlertKind.REWARD -> listOf("{name}", "{reward}", "{message}")
 }
 
 /**

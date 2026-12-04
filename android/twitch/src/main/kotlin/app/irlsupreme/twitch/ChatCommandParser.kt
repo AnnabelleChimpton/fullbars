@@ -22,6 +22,10 @@ sealed interface ChatCommand {
     data object RestartCam : ChatCommand
     /** `!skip`: stops the viewer TTS message that's speaking. */
     data object Skip : ChatCommand
+    /** `!raid <channel>`: starts a raid to [login] (lowercase, no @). It goes after Twitch's 90 s countdown. */
+    data class Raid(val login: String) : ChatCommand
+    /** `!unraid`: cancels a raid that's counting down. */
+    data object Unraid : ChatCommand
 }
 
 /** Who may issue commands. The broadcaster is always allowed. */
@@ -59,7 +63,10 @@ data class CommandSender(
 
 /** Pure parser for mod commands. No I/O, no state. */
 object ChatCommandParser {
-    private val COMMANDS = setOf("brb", "live", "privacy", "starting", "ending", "scene", "end", "restartcam", "skip")
+    private val COMMANDS = setOf("brb", "live", "privacy", "starting", "ending", "scene", "end", "restartcam", "skip", "raid", "unraid")
+
+    /** A Twitch login: 1-25 letters, digits or underscores. */
+    private val LOGIN = Regex("[a-z0-9_]{1,25}")
 
     /** The most of a `!scene` name kept: longer than any scene's name, short enough to echo back. */
     const val MAX_SCENE_NAME = 40
@@ -77,6 +84,8 @@ object ChatCommandParser {
         CommandHelp("!scene <name>", "Shows any scene by its name, your own too. !scene camera goes back to your camera."),
         CommandHelp("!restartcam", "Restarts the camera."),
         CommandHelp("!skip", "Stops the viewer TTS that's speaking."),
+        CommandHelp("!raid name", "Raids the channel called name after Twitch's 90 second countdown."),
+        CommandHelp("!unraid", "Cancels a raid that's counting down."),
         CommandHelp("!end ${policy.endConfirmationWord}", "Ends the stream."),
     )
 
@@ -111,6 +120,12 @@ object ChatCommandParser {
             "ending" -> ChatCommand.Ending
             "restartcam" -> ChatCommand.RestartCam
             "skip" -> ChatCommand.Skip
+            "unraid" -> ChatCommand.Unraid
+            "raid" -> {
+                val target = args.singleOrNull()?.removePrefix("@")?.lowercase()
+                if (target == null || !LOGIN.matches(target)) return CommandResult.Invalid(name, "Type !raid and a channel's name, like !raid somestreamer")
+                ChatCommand.Raid(target)
+            }
             "scene" -> {
                 if (args.isEmpty()) return CommandResult.Invalid(name, "Type !scene and a scene's name, like !scene brb")
                 ChatCommand.ShowScene(args.joinToString(" ").take(MAX_SCENE_NAME))

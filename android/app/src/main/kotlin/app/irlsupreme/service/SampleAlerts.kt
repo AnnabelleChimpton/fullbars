@@ -14,6 +14,10 @@ enum class SampleAlert(val title: String) {
     BITS("Bits"),
     RAID("Raid"),
     TIP("Tip"),
+    POWER_UP("Power-up"),
+    CHARITY("Charity"),
+    HYPE_TRAIN("Hype train"),
+    REWARD("Channel points"),
     ;
 
     /** A fresh alert of this kind; [seq] keeps each one's id unique so the queue never takes it for a repeat. */
@@ -26,6 +30,10 @@ enum class SampleAlert(val title: String) {
             BITS -> TwitchAlert.Cheer(id, "kit_irl", 500, message = "this view is unreal")
             RAID -> TwitchAlert.Raid(id, "BigStreamer", 230)
             TIP -> TwitchAlert.Tip(id, "kit_irl", "$5.00")
+            POWER_UP -> TwitchAlert.PowerUp(id, "kit_irl", 100, "a giant emote")
+            CHARITY -> TwitchAlert.Charity(id, "kit_irl", "$10.00", "Water.org")
+            HYPE_TRAIN -> TwitchAlert.HypeTrain(id, "kit_irl", 2, app.irlsupreme.twitch.HypePhase.LEVEL, 2_400)
+            REWARD -> TwitchAlert.Reward(id, "kit_irl", "Hydrate", 500)
         }
     }
 

@@ -14,6 +14,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.text.style.TypefaceSpan
 import android.util.Size
 import androidx.core.graphics.createBitmap
@@ -278,9 +279,18 @@ object OverlayComposer {
         val textMax = (plateMax - chrome).toInt().coerceAtLeast(1)
         return lines.map { l ->
             val sb = SpannableStringBuilder().apply {
+                // Another platform's line (AltStream) says so first, smaller and in the message's colour, so viewers on
+                // either platform can tell whose chat it is.
+                l.platform.mark?.let { mark ->
+                    append(mark)
+                    setSpan(TypefaceSpan(BrandType.sc500), 0, mark.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(RelativeSizeSpan(PLATFORM_MARK_SIZE), 0, mark.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    append(" ")
+                }
+                val nameStart = length
                 append(l.name)
-                setSpan(TypefaceSpan(BrandType.sc600), 0, l.name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                setSpan(ForegroundColorSpan(StreamPalette.BONE), 0, l.name.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(TypefaceSpan(BrandType.sc600), nameStart, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(ForegroundColorSpan(StreamPalette.BONE), nameStart, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 append(" ")
                 // A notice (a watch streak) reads as part of the name, in the same weight, then the viewer's words.
                 l.notice?.let { n ->
@@ -313,6 +323,9 @@ object OverlayComposer {
         c.drawRect(x + padLeft, y + padTop, x + padLeft + tickW, y + row.h - padTop, tickPaint)
         c.withTranslation(x + padLeft + tickW + CHAT_TICK_GAP_U * u, y + padTop) { row.layout.draw(this) }
     }
+
+    /** The platform mark's size against the chat text. */
+    private const val PLATFORM_MARK_SIZE = 0.8f
 
     // The chat line's chrome, in u.
     private const val CHAT_PAD_TOP_U = 0.9f

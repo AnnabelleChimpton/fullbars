@@ -197,9 +197,9 @@ class BrbClient(private val pairing: BrbPairing) {
      * Tells the server what viewers see and collects the mods' picks since the last poll (scene names). [own] are the
      * streamer's own scenes, (enum name, name as shown), so the remote can offer them. Blocking.
      */
-    fun pollRemote(live: Boolean, scene: String, micOn: Boolean, own: List<Pair<String, String>> = emptyList()): List<RemoteCommand> {
+    fun pollRemote(live: Boolean, scene: String, micOn: Boolean, own: List<Pair<String, String>> = emptyList(), raid: String = ""): List<RemoteCommand> {
         val scenes = org.json.JSONArray().apply { own.forEach { (id, name) -> put(JSONObject().put("id", id).put("name", name)) } }
-        val body = JSONObject().put("live", live).put("scene", scene).put("mic", micOn).put("scenes", scenes)
+        val body = JSONObject().put("live", live).put("scene", scene).put("mic", micOn).put("scenes", scenes).put("raid", raid)
             .toString().toRequestBody("application/json".toMediaType())
         val cmds = call(Request.Builder().url("$base/v1/remote/poll").post(body)).optJSONArray("commands") ?: return emptyList()
         return (0 until cmds.length()).mapNotNull { cmds.optJSONObject(it)?.let(RemoteCommand::of) }
@@ -399,17 +399,26 @@ object PendingPairing {
     val link = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
 }
 
-/** What a mod picked on the remote: a scene by name, or a skip of the viewer TTS being said (`{"action":"skip"}`). */
+/**
+ * What a mod picked on the remote: a scene by name, a skip of the viewer TTS being said (`{"action":"skip"}`), or a
+ * raid started or cancelled (`{"action":"raid","channel":"name"}`, `{"action":"unraid"}`).
+ */
 sealed interface RemoteCommand {
     data class Scene(val name: String) : RemoteCommand
     data object SkipTts : RemoteCommand
+    data class Raid(val login: String) : RemoteCommand
+    data object Unraid : RemoteCommand
 
     companion object {
         /** One command from the server's poll answer; null for one this app doesn't know (a newer server's). */
         fun of(o: JSONObject): RemoteCommand? = when {
             o.optString("action") == "skip" -> SkipTts
+            o.optString("action") == "raid" -> o.optString("channel").lowercase().takeIf { LOGIN.matches(it) }?.let { Raid(it) }
+            o.optString("action") == "unraid" -> Unraid
             o.optString("scene").isNotEmpty() -> Scene(o.optString("scene"))
             else -> null
         }
+
+        private val LOGIN = Regex("[a-z0-9_]{1,25}")
     }
 }

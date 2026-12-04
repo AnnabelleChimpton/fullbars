@@ -17,7 +17,7 @@ import android.view.View
  * The haptic vocabulary. Each pattern means one thing, so a streamer who can't look at the phone still
  * knows what happened: a click for their own toggle, a double low tick for "worse", three for a lost camera.
  */
-enum class HapticPattern { KEY, TOGGLE, WENT_LIVE, WORSE, CAMERA_LOST, RECONNECTING, RECOVERED, ALERT, HOLD_DONE, HOLD_RELEASED, COPIED, SIGNED_IN }
+enum class HapticPattern { KEY, TOGGLE, WENT_LIVE, WORSE, CAMERA_LOST, RECONNECTING, RECOVERED, ALERT, HOLD_DONE, HOLD_RELEASED, COPIED, SIGNED_IN, ALERT_BIG, HYPE_TRAIN }
 
 /**
  * Plays [HapticPattern]s with VibrationEffect.Composition primitives (crisper and more distinct than View constants)
@@ -48,6 +48,16 @@ object FbHaptics {
         HapticPattern.ALERT -> listOf(
             Step(Composition.PRIMITIVE_QUICK_RISE, 0.8f), Step(Composition.PRIMITIVE_CLICK, 1f, 80), Step(Composition.PRIMITIVE_CLICK, 1f, 120),
         )
+        // A big gift, raid or tip: the alert's rise, then a thud and two more clicks, so it can't pass for a follow.
+        HapticPattern.ALERT_BIG -> listOf(
+            Step(Composition.PRIMITIVE_QUICK_RISE, 1f), Step(Composition.PRIMITIVE_THUD, 1f, 60),
+            Step(Composition.PRIMITIVE_CLICK, 1f, 120), Step(Composition.PRIMITIVE_CLICK, 1f, 120),
+        )
+        // A hype train starting or levelling up: three rises, each firmer, like a train picking up speed.
+        HapticPattern.HYPE_TRAIN -> listOf(
+            Step(Composition.PRIMITIVE_QUICK_RISE, 0.5f), Step(Composition.PRIMITIVE_QUICK_RISE, 0.75f, 100),
+            Step(Composition.PRIMITIVE_QUICK_RISE, 1f, 100), Step(Composition.PRIMITIVE_CLICK, 1f, 60),
+        )
         HapticPattern.HOLD_DONE -> listOf(Step(Composition.PRIMITIVE_THUD, 1f))
         HapticPattern.HOLD_RELEASED -> listOf(Step(Composition.PRIMITIVE_LOW_TICK, 0.4f))
         HapticPattern.COPIED -> listOf(Step(Composition.PRIMITIVE_TICK, 0.6f))
@@ -62,6 +72,10 @@ object FbHaptics {
         HapticPattern.WORSE, HapticPattern.CAMERA_LOST -> listOf(Fallback(HapticFeedbackConstants.REJECT))
         HapticPattern.RECONNECTING, HapticPattern.HOLD_DONE -> listOf(Fallback(HapticFeedbackConstants.LONG_PRESS))
         HapticPattern.ALERT -> listOf(Fallback(HapticFeedbackConstants.CONFIRM), Fallback(HapticFeedbackConstants.CONFIRM, 200))
+        HapticPattern.ALERT_BIG -> listOf(
+            Fallback(HapticFeedbackConstants.LONG_PRESS), Fallback(HapticFeedbackConstants.CONFIRM, 250), Fallback(HapticFeedbackConstants.CONFIRM, 200),
+        )
+        HapticPattern.HYPE_TRAIN -> List(3) { Fallback(HapticFeedbackConstants.CONFIRM, if (it == 0) 0 else 180) }
         HapticPattern.HOLD_RELEASED -> emptyList()
     }
 
@@ -96,6 +110,10 @@ object FbHaptics {
      */
     fun waveform(p: HapticPattern): LongArray = when (p) {
         HapticPattern.ALERT -> longArrayOf(0, 80, 90, 80, 90, 80)
+        // Long, then three firm pulses: about a second, unmistakable through a pocket.
+        HapticPattern.ALERT_BIG -> longArrayOf(0, 300, 120, 100, 90, 100, 90, 100)
+        // Pulses that get longer and closer, like a train picking up speed.
+        HapticPattern.HYPE_TRAIN -> longArrayOf(0, 60, 160, 90, 120, 130, 80, 200)
         else -> fallback(p).flatMapIndexed { i, f -> listOf(if (i == 0) 0L else f.delayMs.toLong(), 40L) }.toLongArray()
     }
 

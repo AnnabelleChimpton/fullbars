@@ -33,6 +33,8 @@ object AlertSpeech {
     private fun message(a: TwitchAlert): String? = when (a) {
         is TwitchAlert.Sub -> a.message
         is TwitchAlert.Cheer -> a.message
+        is TwitchAlert.PowerUp -> a.message
+        is TwitchAlert.Reward -> a.text
         else -> null
     }
 
@@ -61,6 +63,17 @@ object AlertSpeech {
                 if (name == null) "Thank you for $tip!" else "Thank you $name for $tip!"
             }
             is TwitchAlert.Raid -> if (name == null) "Welcome, raiders!" else "Welcome, raiders! Thank you $name for the raid!"
+            is TwitchAlert.PowerUp -> if (name == null) "Thank you for ${a.what}!" else "Thank you $name for ${a.what}!"
+            is TwitchAlert.Charity -> {
+                val gift = a.amount.trim().takeIf { it.isNotEmpty() }?.let { "the $it donation" } ?: "the donation"
+                if (name == null) "Thank you for $gift!" else "Thank you $name for $gift!"
+            }
+            is TwitchAlert.HypeTrain -> when (a.phase) {
+                app.irlsupreme.twitch.HypePhase.BEGIN -> "Hype train! All aboard!"
+                app.irlsupreme.twitch.HypePhase.LEVEL -> "Hype train level ${a.level}!"
+                app.irlsupreme.twitch.HypePhase.END -> "The hype train made it to level ${a.level}. Thank you all!"
+            }
+            is TwitchAlert.Reward -> if (name == null) "Thank you for redeeming ${a.title}!" else "Thank you $name for redeeming ${a.title}!"
         }
     }
 }

@@ -27,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -114,6 +115,34 @@ fun AlertsPage(c: SetupController, nav: Navigator) = PageScaffold("Customize ale
         "To see one move on stream, use Test an alert in Scenes during a Test stream. Test alerts ignore the minimums, " +
             "and viewers never see them.",
     )
+
+    ThanksSection()
+}
+
+/** The thank-you sent to chat from the live screen's Support list, and whether it's sent by itself. */
+@Composable
+private fun ThanksSection() {
+    val ctx = LocalContext.current
+    SectionHeader("Thank-yous")
+    var template by rememberSaveable { mutableStateOf(app.irlsupreme.service.ThankSettings.template(ctx)) }
+    var auto by remember { mutableStateOf(app.irlsupreme.service.ThankSettings.auto(ctx)) }
+    PlainField(
+        template,
+        { v -> template = v.take(app.irlsupreme.service.ThankSettings.MAX_TEMPLATE); app.irlsupreme.service.ThankSettings.setTemplate(ctx, template) },
+        "Thank-you message",
+        supporting = "{name} is who it's for, {what} what they did (\u201cthe 5 gift subs\u201d). Blank goes back to the default.",
+    )
+    val sample = app.irlsupreme.service.ThankText.of(
+        app.irlsupreme.service.SupportWords.entry(SampleAlert.GIFT.alert(0).let { (it as app.irlsupreme.twitch.TwitchAlert.GiftSubs).copy(user = "kit_irl") }, false, 0),
+        template,
+    )
+    sample?.let { HelpText("\u201c$it\u201d") }
+    SwitchRow(
+        "Thank automatically in chat",
+        supporting = "Thanks each new supporter as they come in. Leave off if a chat bot already does this.",
+        checked = auto,
+        onCheckedChange = { auto = it; app.irlsupreme.service.ThankSettings.setAuto(ctx, it) },
+    )
 }
 
 /** Which kind [AlertKindPage] shows: set by the row tapped on Customize alerts. */
@@ -136,8 +165,8 @@ internal fun alertKindSummary(
     if (!o.on) return "Off"
     val parts = buildList {
         when {
-            kind == AlertKind.TIP && o.minimum > 0 -> add("From ${TipAmount.format(o.minimum)}")
-            kind != AlertKind.TIP && o.minimum > 0 -> add("From ${o.minimum}")
+            AlertOptionsCodec.isMoney(kind) && o.minimum > 0 -> add("From ${TipAmount.format(o.minimum)}")
+            !AlertOptionsCodec.isMoney(kind) && o.minimum > 0 -> add("From ${o.minimum}")
         }
         if (kind == AlertKind.SUB && o.resubMonths > 0) add("Resubs from ${o.resubMonths} months")
         if (kind == AlertKind.SUB && o.skipPrime) add("No Prime")
@@ -221,12 +250,22 @@ private fun AlertKindSettings(kind: AlertKind, o: AlertKindOptions, soundsOn: Bo
     SectionHeader("Show")
     SwitchRow(
         "Show ${kind.title.lowercase()} alerts",
-        supporting = if (o.on) null else "Off: these won't show or chime.",
+        supporting = if (o.on) null else "Off: these won't show on stream or chime. You still see them in Support.",
         checked = o.on,
         onCheckedChange = { set(o.copy(on = it)) },
     )
     if (o.on) MinimumRows(kind, o, ::set)
     if (o.on) SayRows(kind, o, ::set)
+
+    SectionHeader("On your phone")
+    HelpText(
+        when (kind) {
+            AlertKind.HYPE_TRAIN -> "Your phone buzzes as a hype train starts and at each new level, and the live screen shows how far it has to go."
+            AlertKind.REWARD -> "Every redemption is listed in Support and buzzes your phone, whether or not it shows on stream."
+            else -> "Each one is listed in Support on the live screen, with a button to thank them in chat."
+        },
+    )
+    BigRows(kind, o, ::set)
 
     SectionHeader("Length")
     KeyChoice("Length", AlertLength.entries, o.length, { it.title }) { set(o.copy(length = it)) }
@@ -272,15 +311,16 @@ private fun SayRows(kind: AlertKind, o: AlertKindOptions, set: (AlertKindOptions
         )
     }
     when (kind) {
-        AlertKind.FOLLOW, AlertKind.SUB -> Unit
-        AlertKind.TIP -> NumberField(
-            "Smallest tip to say", if (o.sayFrom > 0) TipAmount.format(o.sayFrom) else "", decimal = true,
-            supporting = "Blank says every tip that shows.",
+        AlertKind.FOLLOW, AlertKind.SUB, AlertKind.HYPE_TRAIN, AlertKind.REWARD -> Unit
+        AlertKind.TIP, AlertKind.CHARITY -> NumberField(
+            if (kind == AlertKind.TIP) "Smallest tip to say" else "Smallest donation to say",
+            if (o.sayFrom > 0) TipAmount.format(o.sayFrom) else "", decimal = true,
+            supporting = "Blank says every one that shows.",
             parse = TipAmount::parseMinimum,
         ) { set(o.copy(sayFrom = AlertOptionsCodec.boundMinimum(kind, it))) }
         else -> {
             val label = when (kind) {
-                AlertKind.BITS -> "Fewest bits to say"
+                AlertKind.BITS, AlertKind.POWER_UP -> "Fewest bits to say"
                 AlertKind.GIFT -> "Fewest gift subs to say"
                 else -> "Fewest raiders to say"
             }
@@ -297,7 +337,7 @@ private fun SayRows(kind: AlertKind, o: AlertKindOptions, set: (AlertKindOptions
 @Composable
 private fun MinimumRows(kind: AlertKind, o: AlertKindOptions, set: (AlertKindOptions) -> Unit) {
     when (kind) {
-        AlertKind.FOLLOW -> Unit
+        AlertKind.FOLLOW, AlertKind.HYPE_TRAIN, AlertKind.REWARD -> Unit
         AlertKind.SUB -> {
             SwitchRow("Skip Prime subs", checked = o.skipPrime, onCheckedChange = { set(o.copy(skipPrime = it)) })
             SwitchRow(
@@ -314,14 +354,16 @@ private fun MinimumRows(kind: AlertKind, o: AlertKindOptions, set: (AlertKindOpt
                 ) { set(o.copy(resubMonths = AlertOptionsCodec.boundMonths(it.toInt()))) }
             }
         }
-        AlertKind.TIP -> NumberField(
-            "Smallest tip to show", if (o.minimum > 0) TipAmount.format(o.minimum) else "", decimal = true,
-            supporting = "Just the number, in the tip's own currency: 5 is $5, €5 or ¥5 alike. Blank shows every tip.",
+        AlertKind.TIP, AlertKind.CHARITY -> NumberField(
+            if (kind == AlertKind.TIP) "Smallest tip to show" else "Smallest donation to show",
+            if (o.minimum > 0) TipAmount.format(o.minimum) else "", decimal = true,
+            supporting = "Just the number, in its own currency: 5 is $5, €5 or ¥5 alike. Blank shows every one.",
             parse = TipAmount::parseMinimum,
         ) { set(o.copy(minimum = AlertOptionsCodec.boundMinimum(kind, it))) }
         else -> {
             val (label, unit) = when (kind) {
                 AlertKind.BITS -> "Fewest bits to show" to "cheer"
+                AlertKind.POWER_UP -> "Fewest bits to show" to "Power-up"
                 AlertKind.GIFT -> "Fewest gift subs to show" to "gift"
                 else -> "Fewest raiders to show" to "raid"
             }
@@ -331,6 +373,33 @@ private fun MinimumRows(kind: AlertKind, o: AlertKindOptions, set: (AlertKindOpt
                 parse = { s -> if (s.isBlank()) 0 else s.trim().toLongOrNull()?.takeIf { it >= 0 } },
             ) { set(o.copy(minimum = AlertOptionsCodec.boundMinimum(kind, it))) }
         }
+    }
+}
+
+/**
+ * The smallest of [kind] that's a big moment for the streamer: a longer, stronger buzz and a notice that stays until
+ * it's seen. Only for kinds with an amount.
+ */
+@Composable
+private fun BigRows(kind: AlertKind, o: AlertKindOptions, set: (AlertKindOptions) -> Unit) {
+    if (!AlertOptionsCodec.hasMinimum(kind)) return
+    val supporting = "A longer, stronger buzz, and the notice stays until you tap it. Blank: never."
+    if (AlertOptionsCodec.isMoney(kind)) {
+        NumberField(
+            "Buzz harder from", if (o.bigFrom > 0) TipAmount.format(o.bigFrom) else "", decimal = true,
+            supporting = supporting, parse = TipAmount::parseMinimum,
+        ) { set(o.copy(bigFrom = AlertOptionsCodec.boundMinimum(kind, it))) }
+    } else {
+        val unit = when (kind) {
+            AlertKind.GIFT -> "gift subs"
+            AlertKind.RAID -> "raiders"
+            else -> "bits"
+        }
+        NumberField(
+            "Buzz harder from ($unit)", if (o.bigFrom > 0) "${o.bigFrom}" else "", decimal = false,
+            supporting = supporting,
+            parse = { s -> if (s.isBlank()) 0 else s.trim().toLongOrNull()?.takeIf { it >= 0 } },
+        ) { set(o.copy(bigFrom = AlertOptionsCodec.boundMinimum(kind, it))) }
     }
 }
 

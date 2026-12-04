@@ -57,7 +57,12 @@ import app.irlsupreme.ui.StreamOrientation
  *   --ez debug_restore true) puts back what they were before the first debug change.
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --ei debug_pocket_kbps 6000
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_browser test   (or crash, off)
- *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_alert raid   (follow|sub|resub|gift|raid|cheer)
+ *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_alert raid
+ *     (follow|sub|resub|upgrade|gift|biggift|raid|cheer|bigcheer|tip|powerup|charity|reward|hype)
+ *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_hype begin   (or level, end: a pretend hype train)
+ *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --ei debug_ad 90   (a pretend ad break, in seconds)
+ *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --ei debug_raid_sim 34
+ *     (a pretend raid: 20 s countdown, then "sent" with that many viewers, so the auto-end runs; Twitch is never asked)
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_weak on   (or off, auto)
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_hotspot on   (or off: the camera hotspot alone)
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_helpers PASSWORD   (or on, off: accept helper phones)
@@ -167,10 +172,48 @@ class DebugActivity : ComponentActivity() {
                 "sub" -> TwitchAlert.Sub(id, "KitIRL", "1000", prime = false, months = null)
                 "resub" -> TwitchAlert.Sub(id, "KitIRL", "2000", prime = false, months = 14)
                 "gift" -> TwitchAlert.GiftSubs(id, "Anonymous", 5, "1000")
-                "raid" -> TwitchAlert.Raid(id, "BigStreamer", 230)
+                "raid" -> TwitchAlert.Raid(id, "BigStreamer", 230, userId = "debug-raider", login = "bigstreamer")
                 "cheer" -> TwitchAlert.Cheer(id, "KitIRL", 100)
+                "bigcheer" -> TwitchAlert.Cheer(id, "KitIRL", 1000, "big one")
+                "biggift" -> TwitchAlert.GiftSubs(id, "KitIRL", 10, "1000")
+                "upgrade" -> TwitchAlert.Sub(id, "KitIRL", "1000", prime = false, months = null, upgrade = true)
+                "tip" -> TwitchAlert.Tip(id, "KitIRL", "$5.00")
+                "powerup" -> TwitchAlert.PowerUp(id, "KitIRL", 100, "a giant emote")
+                "charity" -> TwitchAlert.Charity(id, "KitIRL", "$10.00", "Water.org")
+                "reward" -> TwitchAlert.Reward(id, "KitIRL", "Hydrate", 500)
+                "hype" -> TwitchAlert.HypeTrain(id, "KitIRL", 2, app.irlsupreme.twitch.HypePhase.LEVEL, 2_400)
                 else -> null
             }?.let { AlertQueue.post(it) }
+        }
+        intent.getStringExtra("debug_hype")?.let { phase -> // a pretend hype train, without Twitch
+            val now = System.currentTimeMillis()
+            val prev = app.irlsupreme.service.HypeTrainNow.state.value
+            val level = when (phase) { "begin" -> 1; "level" -> (prev?.level ?: 1) + 1; else -> prev?.level ?: 1 }
+            val t = app.irlsupreme.twitch.HypeTrainState(
+                id = "debug-train", level = level, progress = if (phase == "end") 0 else 350, goal = 1_000, total = level * 1_000,
+                expiresAt = if (phase == "end") null else java.time.Instant.ofEpochMilli(now + 300_000).toString(),
+                kind = "regular", shared = false,
+                top = listOf(app.irlsupreme.twitch.HypeContributor("KitIRL", "bits", 800), app.irlsupreme.twitch.HypeContributor("NewFan", "subscription", 500)),
+                ended = phase == "end",
+            )
+            app.irlsupreme.service.HypeTrainNow.set(t)
+            val p = when (phase) { "begin" -> app.irlsupreme.twitch.HypePhase.BEGIN; "level" -> app.irlsupreme.twitch.HypePhase.LEVEL; else -> app.irlsupreme.twitch.HypePhase.END }
+            AlertQueue.post(TwitchAlert.HypeTrain("debug-hype-${System.nanoTime()}", "KitIRL", level, p, t.total))
+        }
+        intent.getIntExtra("debug_ad", 0).takeIf { it > 0 }?.let { s ->
+            app.irlsupreme.service.AdBreaks.started(app.irlsupreme.twitch.AdBreak(s, false), System.currentTimeMillis())
+        }
+        intent.getIntExtra("debug_raid_sim", 0).takeIf { it > 0 }?.let { viewers ->
+            val target = app.irlsupreme.service.RaidTarget("debug-raid", "testfriend", "TestFriend")
+            val now = System.currentTimeMillis()
+            app.irlsupreme.service.RaidState.set(app.irlsupreme.service.RaidPhase.Pending(target, now, now + 20_000, confirmable = true))
+            Thread {
+                Thread.sleep(20_000)
+                val p = app.irlsupreme.service.RaidState.phase.value
+                if (p is app.irlsupreme.service.RaidPhase.Pending && p.target.id == target.id) {
+                    app.irlsupreme.service.RaidState.request(app.irlsupreme.service.RaidRequest.SimulateSent(target, viewers))
+                }
+            }.start()
         }
         intent.getStringExtra("debug_weak")?.let { v ->
             withEngine { it.forceWeakSignal(when (v) { "on" -> true; "off" -> false; else -> null }) }

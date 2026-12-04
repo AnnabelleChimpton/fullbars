@@ -31,6 +31,10 @@ class AudioCustomRulesTest {
             AlertKind.BITS to TwitchAlert.Cheer("1", "a", 100),
             AlertKind.RAID to TwitchAlert.Raid("1", "a", 20),
             AlertKind.TIP to TwitchAlert.Tip("1", "a", "$5"),
+            AlertKind.POWER_UP to TwitchAlert.PowerUp("1", "a", 100, "a giant emote"),
+            AlertKind.CHARITY to TwitchAlert.Charity("1", "a", "$5.00"),
+            AlertKind.HYPE_TRAIN to TwitchAlert.HypeTrain("1", "a", 2, app.irlsupreme.twitch.HypePhase.LEVEL, 2000),
+            AlertKind.REWARD to TwitchAlert.Reward("1", "a", "Hydrate", 100),
         )
         assertEquals(AlertKind.entries.toSet(), samples.keys)
         for ((k, a) in samples) assertEquals(k.name, AlertText.card(a, AlertLook()).style, AlertSoundRules.chimeFor(k))

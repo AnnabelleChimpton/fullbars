@@ -104,10 +104,12 @@ import app.irlsupreme.engine.Scene
 import app.irlsupreme.engine.StreamEngine
 import app.irlsupreme.engine.CameraPhase
 import app.irlsupreme.service.AlertQueue
+import app.irlsupreme.service.adBreakNotice
 import app.irlsupreme.service.CameraPrefs
 import app.irlsupreme.service.CaptionSettings
 import app.irlsupreme.service.ChatFeed
 import app.irlsupreme.service.ChatLine
+import app.irlsupreme.service.ChatPlatform
 import app.irlsupreme.service.HelperHotspotStatus
 import app.irlsupreme.engine.audio.InputClass
 import app.irlsupreme.service.MicNotice
@@ -117,6 +119,9 @@ import app.irlsupreme.service.OverlayStore
 import app.irlsupreme.service.PocketStatus
 import app.irlsupreme.service.StreamService
 import app.irlsupreme.ui.live.ChatSheet
+import app.irlsupreme.ui.live.chatSheetStatus
+import app.irlsupreme.ui.live.BIG_NOTICE_MS
+import app.irlsupreme.ui.live.supportNoticeText
 import app.irlsupreme.ui.live.FLIP_RESERVE_DP
 import app.irlsupreme.ui.live.OncePerStream
 import app.irlsupreme.ui.live.pocketNotice
@@ -199,14 +204,17 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
     var scenesOpen by remember { mutableStateOf(false) }
     var micOpen by remember { mutableStateOf(false) }
     var chatOpen by remember { mutableStateOf(false) }
+    var raidOpen by remember { mutableStateOf(false) }
+    var chatTab by remember { mutableStateOf(app.irlsupreme.ui.live.ChatTab.CHAT) }
     // Which sheet the shared slot draws, kept through its exit animation so the closing sheet doesn't swap content.
     var sheetKind by remember { mutableStateOf(SheetKind.SCENES) }
-    val anySheet = scenesOpen || micOpen || chatOpen
+    val anySheet = scenesOpen || micOpen || chatOpen || raidOpen
     // Reloaded when the overlay settings change, so the ticker always knows what the stream itself shows.
     val overlayRev by OverlayStore.changes.collectAsState()
     val overlays = remember(overlayRev) { OverlayStore.load(ctx) }
     BackHandler(enabled = details || anySheet) {
         when {
+            raidOpen -> raidOpen = false
             chatOpen -> chatOpen = false
             micOpen -> micOpen = false
             scenesOpen -> scenesOpen = false
@@ -437,13 +445,36 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
     // the stream service (felt whatever is on screen); the notice line keeps who and what up for a glance afterwards.
     val alert by AlertQueue.current.collectAsState()
     var alertText by remember { mutableStateOf<String?>(null) }
-    var alertNotice by remember { mutableStateOf<String?>(null) }
+    val hype by app.irlsupreme.service.HypeTrainNow.state.collectAsState()
+    val raid by app.irlsupreme.service.RaidState.phase.collectAsState()
+    val adBreak by app.irlsupreme.service.AdBreaks.now.collectAsState()
+    // Chat has a status only on a stream signed in to Twitch.
+    val chatStatus by app.irlsupreme.service.ChatFeed.status.collectAsState()
+    val twitchSignedIn = chatStatus != null
     val ttsPrefs by app.irlsupreme.service.TtsSettings.state(ctx).collectAsState()
     val ttsNow by app.irlsupreme.service.TtsQueue.now.collectAsState()
+    // The notice line names support as it arrives (not when its card gets its turn on stream): who and what, for a
+    // glance afterwards. A big moment stays until tapped (or a minute), and a smaller one doesn't push it out.
+    val supportEntries by app.irlsupreme.service.SupportLog.entries.collectAsState()
+    var supportNotice by remember { mutableStateOf<app.irlsupreme.service.SupportEntry?>(null) }
+    var supportNoticeUntil by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(supportEntries.firstOrNull()?.id) {
+        val e = supportEntries.firstOrNull() ?: return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        if (now - e.atMs > ALERT_NOTICE_MS) return@LaunchedEffect // from before the screen opened
+        val shown = supportNotice
+        if (shown != null && shown.big && !e.big && now < supportNoticeUntil) return@LaunchedEffect
+        supportNotice = e
+        supportNoticeUntil = now + if (e.big) BIG_NOTICE_MS else ALERT_NOTICE_MS
+    }
+    LaunchedEffect(supportNotice?.id, supportNoticeUntil) {
+        val e = supportNotice ?: return@LaunchedEffect
+        delay((supportNoticeUntil - System.currentTimeMillis()).coerceAtLeast(0))
+        if (supportNotice?.id == e.id) supportNotice = null
+    }
+    val alertNotice = supportNotice?.let { supportNoticeText(it) }
     LaunchedEffect(alert?.id) {
         val a = alert ?: return@LaunchedEffect
-        alertNotice = a.spoken
-        launch { delay(ALERT_NOTICE_MS); if (alertNotice == a.spoken) alertNotice = null }
         while (true) {
             val wait = alertWaitMs(System.currentTimeMillis(), lastAssertiveAt)
             if (wait <= 0L) break
@@ -518,6 +549,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         // On a card the pill already says "mic off"; the hint is for the camera, where nothing else does.
         firstMute = firstMuteAt != 0L && state.scene == Scene.LIVE,
         alert = alertNotice,
+        adBreak = adBreakNotice(adBreak, now),
         tts = ttsNow?.let(::ttsNotice),
         cameraLink = cameraLink,
         helperProblem = helperProblem?.takeIf { it != seenProblem }?.let { "No helper hotspot. Tap the pill for why." },
@@ -536,7 +568,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         brbState = if (brb) "Viewers see your ${sceneName(state.scene)} card" else "Off",
         onEnd = onEnd,
         onEarlyRelease = { holdHintAt = System.currentTimeMillis() },
-        onScenes = { scenesOpen = !scenesOpen; micOpen = false; chatOpen = false; sheetKind = SheetKind.SCENES },
+        onScenes = { scenesOpen = !scenesOpen; micOpen = false; chatOpen = false; raidOpen = false; sheetKind = SheetKind.SCENES },
         onMute = { onMic(!state.micMuted) },
         onBrb = { chooseScene(if (brb) Scene.LIVE else Scene.BRB) },
     )
@@ -546,7 +578,27 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         ?.let { app.irlsupreme.service.CardStore.elements(ctx, it).showChat } == true
     val showChat = !overlays.chat || programHidesChat(state.scene, state.weakSignal, overlays.onCards || cardShowsChat)
     // The ticker opens the full chat, even when the stream draws it: the overlay is just as short.
-    val onChat: (() -> Unit)? = if (ending) null else ({ chatOpen = !chatOpen; scenesOpen = false; micOpen = false; sheetKind = SheetKind.CHAT })
+    val onChat: (() -> Unit)? = if (ending) null else ({ chatOpen = !chatOpen; scenesOpen = false; micOpen = false; raidOpen = false; sheetKind = SheetKind.CHAT })
+    // Tapping the notice while it names support opens the Support list on it.
+    val openSupport: () -> Unit = {
+        chatTab = app.irlsupreme.ui.live.ChatTab.SUPPORT
+        chatOpen = true; scenesOpen = false; micOpen = false; raidOpen = false; sheetKind = SheetKind.CHAT
+        supportNotice = null
+    }
+    val onNotice: (() -> Unit)? = if (!ending && noticeText != null && noticeText == alertNotice) openSupport else null
+    // Raiding is for real streams on Twitch: a Test stream isn't live, so Twitch would refuse.
+    val canRaid = !isTest && !ending && !state.preview && twitchSignedIn
+    val openRaid: () -> Unit = { raidOpen = true; scenesOpen = false; micOpen = false; chatOpen = false; sheetKind = SheetKind.RAID }
+    val panel: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.widthIn(max = 420.dp)) {
+            hype?.let { app.irlsupreme.ui.live.HypePanel(it, Modifier.fillMaxWidth(), onClick = openSupport) }
+            if (raid != app.irlsupreme.service.RaidPhase.Idle) {
+                app.irlsupreme.ui.live.RaidPanel(raid, onEnd = onEnd, modifier = Modifier.fillMaxWidth())
+            } else if (canRaid && state.scene == Scene.ENDING) {
+                FbButton("Raid", openRaid, kind = FbButtonKind.Secondary)
+            }
+        }
+    }
     // On a card the camera isn't on air, so the flip key goes (the Scenes sheet's Flip row still sets it for the return).
     val flipButton: (() -> Unit)? = if (phoneCamera && !ending && state.scene == Scene.LIVE) ({ flip(true) }) else null
     // The portrait plate's height, so the picture can stop above it (0 in landscape, where the plate is a side column).
@@ -599,6 +651,11 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                 if (sheetKind == SheetKind.CHAT) ChatSheet(
                     reduced,
                     if (landscape) m else m.heightIn(max = chatMax),
+                    tab = chatTab,
+                    onTab = { chatTab = it },
+                ) else if (sheetKind == SheetKind.RAID) app.irlsupreme.ui.live.RaidSheet(
+                    if (landscape) m else m.heightIn(max = chatMax),
+                    onStarted = { raidOpen = false },
                 ) else if (sheetKind == SheetKind.MIC) MicSheet(
                     level = engine.micLevel, muted = state.micMuted,
                     onGain = { db ->
@@ -629,13 +686,14 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                     ttsOn = ttsPrefs.on, ttsNow = ttsNow,
                     onTts = { on -> app.irlsupreme.service.TtsSettings.update(ctx) { it.copy(on = on) } },
                     onTtsSkip = { app.irlsupreme.service.TtsQueue.skip() },
+                    onRaid = if (canRaid) openRaid else null,
                 )
             }
             val instrument: @Composable (InstrumentLayout, Modifier) -> Unit = { layout, m ->
                 InstrumentLine(
                     timer, links, mic, layout, reduced, m,
                     micLevel = engine.micLevel, micOnly = state.preview,
-                    onMic = if (ending) null else ({ micOpen = !micOpen; scenesOpen = false; chatOpen = false; sheetKind = SheetKind.MIC }),
+                    onMic = if (ending) null else ({ micOpen = !micOpen; scenesOpen = false; chatOpen = false; raidOpen = false; sheetKind = SheetKind.MIC }),
                 )
             }
             val rail: @Composable (Boolean, Modifier) -> Unit = { vertical, m ->
@@ -660,6 +718,8 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                             flip = flipButton,
                             notice = noticeText,
                             noticeHeight = noticeHeight(big).dp,
+                            onNotice = onNotice,
+                            panel = panel,
                         )
                         // At most 60% of the space above the plate, so the pill and the picture stay in view while you choose.
                         BoxWithConstraints(Modifier.align(Alignment.BottomCenter)) {
@@ -698,6 +758,8 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                             notice = noticeText,
                             noticeHeight = noticeHeight(big).dp,
                             bottom = bottomPad,
+                            onNotice = onNotice,
+                            panel = panel,
                         )
                         SheetSlot(anySheet, reduced, fromSide = true, Modifier.align(Alignment.BottomEnd)) {
                             sheet(Modifier.widthIn(max = 380.dp).fillMaxHeight().padding(top = 12.dp))
@@ -769,6 +831,8 @@ private fun Slots(
     notice: String?,
     noticeHeight: Dp,
     bottom: Dp = 0.dp,
+    onNotice: (() -> Unit)? = null,
+    panel: @Composable () -> Unit = {},
 ) {
     BoxWithConstraints(
         Modifier
@@ -786,17 +850,18 @@ private fun Slots(
             }
             Spacer(Modifier.height(8.dp))
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                if (details) detailsContent(Modifier.widthIn(max = 420.dp).verticalScroll(rememberScrollState()))
+                // The hype train and the raid live in the open space under the pill; Details, when open, covers them.
+                if (details) detailsContent(Modifier.widthIn(max = 420.dp).verticalScroll(rememberScrollState())) else panel()
             }
             ChatTicker(showChat, onChat, Modifier.widthIn(max = chatMax).padding(top = 8.dp))
-            NoticeSlot(notice, noticeHeight)
+            NoticeSlot(notice, noticeHeight, onNotice)
         }
     }
 }
 
 /** The reserved notice line: one plain sentence on a scrim tag, spoken politely when it changes. */
 @Composable
-private fun NoticeSlot(text: String?, height: Dp) {
+private fun NoticeSlot(text: String?, height: Dp, onClick: (() -> Unit)? = null) {
     Box(
         Modifier
             .fillMaxWidth()
@@ -809,7 +874,7 @@ private fun NoticeSlot(text: String?, height: Dp) {
                 text, style = FbLiveType.L2, color = OverVideo.text,
                 modifier = Modifier
                     .padding(vertical = 4.dp)
-                    .absorbTouches()
+                    .then(if (onClick != null) Modifier.clickable(onClickLabel = "Open Support", role = Role.Button) { onClick() } else Modifier.absorbTouches())
                     .background(OverVideo.scrim, FbShape.small)
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             )
@@ -841,7 +906,7 @@ private fun FlipButton(onFlip: () -> Unit) {
 }
 
 /** Which sheet the shared slot shows. One at a time: opening one closes the others. */
-private enum class SheetKind { SCENES, MIC, CHAT }
+private enum class SheetKind { SCENES, MIC, CHAT, RAID }
 
 /** The start side is applied once per stream, across rebuilds of this screen (see [OncePerStream]). */
 private val StartFacingOnce = OncePerStream()
@@ -967,9 +1032,10 @@ internal fun tickerLines(lines: List<ChatLine>, nowMs: Long, showChat: Boolean, 
 private fun ChatTicker(showChat: Boolean, onOpen: (() -> Unit)?, modifier: Modifier = Modifier) {
     val lines by ChatFeed.lines.collectAsState()
     val status by ChatFeed.status.collectAsState()
+    val altStreamStatus by ChatFeed.altStreamStatus.collectAsState()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(1_000); now = System.currentTimeMillis() } }
-    if (status == null && lines.isEmpty()) return
+    if (status == null && altStreamStatus == null && lines.isEmpty()) return
     val message = FbLiveType.L2.copy(fontWeight = FontWeight.Normal)
     val openable = onOpen != null && lines.isNotEmpty()
     Column(
@@ -984,7 +1050,8 @@ private fun ChatTicker(showChat: Boolean, onOpen: (() -> Unit)?, modifier: Modif
         verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.Bottom),
     ) {
         tickerLines(lines, now, showChat).forEach { l ->
-            val tick = l.color?.let { runCatching { Color(it.toColorInt()) }.getOrNull() } ?: OverVideo.keyOutline
+            // Support gets its platform's colour: Twitch's purple, or plain text for AltStream's.
+            val tick = if (l.support) (if (l.platform == ChatPlatform.TWITCH) app.irlsupreme.ui.theme.Steady.TwitchPurple else OverVideo.text) else l.color?.let { runCatching { Color(it.toColorInt()) }.getOrNull() } ?: OverVideo.keyOutline
             Row(
                 Modifier
                     .height(IntrinsicSize.Min)
@@ -1000,8 +1067,8 @@ private fun ChatTicker(showChat: Boolean, onOpen: (() -> Unit)?, modifier: Modif
                 )
             }
         }
-        val s = status
-        if (s != null && s != "Chat connected") {
+        val s = chatSheetStatus(status, altStreamStatus)
+        if (s != null) {
             Text(
                 s, style = message, color = OverVideo.text2, maxLines = 1,
                 modifier = Modifier.background(OverVideo.scrim, FbShape.small).padding(horizontal = 8.dp, vertical = 3.dp),

@@ -96,6 +96,8 @@ internal fun ScenesSheet(
     /** Turns viewer TTS on or off (null hides the row). */
     onTts: ((Boolean) -> Unit)? = null,
     onTtsSkip: () -> Unit = {},
+    /** Opens the Raid sheet (null hides the row: Test streams, or not signed in to Twitch). */
+    onRaid: (() -> Unit)? = null,
 ) {
     val c = LocalFbColors.current
     Column(
@@ -113,6 +115,11 @@ internal fun ScenesSheet(
                     Hairline(color = c.rule)
                     SceneRow(s, s == scene, sceneConsequence(s, muted, s in musicMicOff), thumbs[s], landscapeThumbs) { onChoose(s) }
                 }
+            }
+            // Raiding goes with the scenes: it's how a stream ends, next to the Ending card.
+            if (onRaid != null) {
+                Hairline(color = c.rule)
+                RaidRow(onRaid)
             }
             // The tools scroll with the scenes, so at a large font size they never squeeze the scene list away.
             if (onTestAlert != null) {
@@ -204,6 +211,24 @@ private fun TtsRow(on: Boolean, now: app.irlsupreme.service.TtsNow?, onChange: (
 }
 
 /** "Pocket screen": the screen goes black and dim while the stream carries on, for a phone in a pocket or bag. */
+@Composable
+private fun RaidRow(onClick: () -> Unit) {
+    val c = LocalFbColors.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable(onClickLabel = "Choose a channel to raid", role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Raid", style = FbType.row, color = c.text)
+            Text("Send your viewers to a live channel", style = FbType.help, color = c.text2)
+        }
+    }
+}
+
 @Composable
 private fun PocketRow(onClick: () -> Unit) {
     val c = LocalFbColors.current

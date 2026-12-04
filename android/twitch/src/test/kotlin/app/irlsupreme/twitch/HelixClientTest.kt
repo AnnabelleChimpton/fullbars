@@ -306,4 +306,85 @@ class HelixClientTest {
         twitch.updateCustomReward("rw-1", isPaused = false)
         assertEquals("1001", server.take().url.queryParameter("broadcaster_id"))
     }
+
+    @Test fun raidStartAndCancel() = runTest {
+        server.enqueue(json(200, """{"data":[{"created_at":"2026-11-30T10:00:00Z","is_mature":false}]}"""))
+        helix.startRaid(token(), "1001", "77")
+        val start = server.take()
+        assertEquals("POST", start.method)
+        assertEquals("/helix/raids", start.url.encodedPath)
+        assertEquals("1001", start.url.queryParameter("from_broadcaster_id"))
+        assertEquals("77", start.url.queryParameter("to_broadcaster_id"))
+
+        server.enqueue(MockResponse.Builder().code(204).build())
+        assertTrue(helix.cancelRaid(token(), "1001"))
+        val cancel = server.take()
+        assertEquals("DELETE", cancel.method)
+        assertEquals("1001", cancel.url.queryParameter("broadcaster_id"))
+        server.enqueue(json(404, """{"error":"Not Found","status":404,"message":"no raid"}"""))
+        assertFalse(helix.cancelRaid(token(), "1001"))
+    }
+
+    @Test fun raidRefusalsInPlainKinds() = runTest {
+        for ((code, kind) in listOf(400 to RaidRefusal.REFUSED, 409 to RaidRefusal.ALREADY_RAIDING, 404 to RaidRefusal.NOT_FOUND, 429 to RaidRefusal.TOO_MANY, 401 to RaidRefusal.SIGN_IN)) {
+            server.enqueue(json(code, """{"status":$code,"message":"no"}"""))
+            try {
+                helix.startRaid(token(), "1001", "77")
+                fail("expected a refusal for $code")
+            } catch (e: TwitchException) {
+                assertEquals(kind, raidRefusal(e))
+            }
+        }
+    }
+
+    @Test fun followedLiveStreamsAndSearch() = runTest {
+        server.enqueue(json(200, """{"data":[{"id":"s1","user_id":"7","user_login":"friend","user_name":"Friend","game_name":"Just Chatting","title":"hi","viewer_count":123,"started_at":"2026-11-30T09:00:00Z"}],"pagination":{"cursor":"p2"}}"""))
+        server.enqueue(json(200, """{"data":[{"id":"s2","user_id":"8","user_login":"other","user_name":"","game_name":"","title":"x","viewer_count":5}],"pagination":{}}"""))
+        val live = helix.getFollowedStreams(token(), "1001")
+        assertEquals(listOf(
+            LiveChannel("7", "friend", "Friend", "Just Chatting", "hi", 123, "2026-11-30T09:00:00Z"),
+            LiveChannel("8", "other", "other", null, "x", 5, null),
+        ), live)
+        val first = server.take()
+        assertEquals("/helix/streams/followed", first.url.encodedPath)
+        assertEquals("1001", first.url.queryParameter("user_id"))
+        assertEquals("p2", server.take().url.queryParameter("after"))
+
+        server.enqueue(json(200, """{"data":[{"id":"9","broadcaster_login":"irlfriend","display_name":"IRLFriend","game_name":"IRL","title":"walk","is_live":true,"started_at":"2026-11-30T08:00:00Z"},{"id":"10","broadcaster_login":"off","display_name":"Off","is_live":false,"started_at":""}]}"""))
+        assertEquals(listOf(LiveChannel("9", "irlfriend", "IRLFriend", "IRL", "walk", null, "2026-11-30T08:00:00Z")), helix.searchLiveChannels(token(), " irl "))
+        val search = server.take()
+        assertEquals("/helix/search/channels", search.url.encodedPath)
+        assertEquals("irl", search.url.queryParameter("query"))
+        assertEquals("true", search.url.queryParameter("live_only"))
+        assertEquals(emptyList<LiveChannel>(), helix.searchLiveChannels(token(), "  "))
+    }
+
+    @Test fun usersByLoginAndLiveStreams() = runTest {
+        server.enqueue(json(200, """{"data":[{"id":"7","login":"friend","display_name":"Friend"}]}"""))
+        assertEquals("7", helix.getUsersByLogin(token(), listOf("@Friend")).single().id)
+        assertEquals(listOf("friend"), server.take().url.queryParameterValues("login"))
+        server.enqueue(json(200, """{"data":[],"pagination":{}}"""))
+        helix.getLiveStreams(token(), listOf("7", "8", "7"))
+        assertEquals(listOf("7", "8"), server.take().url.queryParameterValues("user_id"))
+    }
+
+    @Test fun shoutout() = runTest {
+        server.enqueue(MockResponse.Builder().code(204).build())
+        helix.sendShoutout(token(), "1001", "77")
+        val req = server.take()
+        assertEquals("POST", req.method)
+        assertEquals("/helix/chat/shoutouts", req.url.encodedPath)
+        assertEquals("1001", req.url.queryParameter("from_broadcaster_id"))
+        assertEquals("77", req.url.queryParameter("to_broadcaster_id"))
+        assertEquals("1001", req.url.queryParameter("moderator_id"))
+        for ((code, kind) in listOf(400 to ShoutoutRefusal.NOT_LIVE, 429 to ShoutoutRefusal.TOO_SOON, 403 to ShoutoutRefusal.REFUSED, 500 to ShoutoutRefusal.OTHER)) {
+            server.enqueue(json(code, """{"status":$code,"message":"no"}"""))
+            try {
+                helix.sendShoutout(token(), "1001", "77")
+                fail("expected a refusal for $code")
+            } catch (e: TwitchException) {
+                assertEquals(kind, shoutoutRefusal(e))
+            }
+        }
+    }
 }

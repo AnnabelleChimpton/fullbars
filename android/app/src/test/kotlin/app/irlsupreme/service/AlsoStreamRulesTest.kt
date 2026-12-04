@@ -2,6 +2,8 @@ package app.irlsupreme.service
 
 import app.irlsupreme.ui.alsoStreamValue
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -40,6 +42,40 @@ class AlsoStreamRulesTest {
         )
         assertEquals(listOf("Kick" to "$kickHost/app/sk"), AlsoStreamRules.toSend(m))
         assertEquals(listOf("Kick", "Other server"), AlsoStreamRules.onNames(m))
+    }
+
+    @Test fun `AltStream takes the server you pick and the key`() {
+        val eu = ExtraDestination(true, AltStreamServer.EUROPE.url, "aso_KEY")
+        assertEquals("rtmp://live.altstream.online/live/aso_KEY", AlsoStreamRules.url(ExtraKind.ALTSTREAM, eu))
+        assertEquals(
+            "rtmp://cope.altstream.online/live/aso_KEY",
+            AlsoStreamRules.url(ExtraKind.ALTSTREAM, eu.copy(server = AltStreamServer.NORTH_AMERICA.url)),
+        )
+        assertEquals("Pick the server nearest you.", AlsoStreamRules.problem(ExtraKind.ALTSTREAM, ExtraDestination(true, "", "aso_KEY")))
+        assertEquals(AltStreamServer.NORTH_AMERICA, AltStreamServer.of("rtmp://cope.altstream.online/live/"))
+        assertNull(AltStreamServer.of("rtmp://elsewhere.example/live"))
+    }
+
+    @Test fun `three at most, as the server takes`() {
+        val all = mapOf(
+            ExtraKind.KICK to ExtraDestination(true, kickHost, "sk"),
+            ExtraKind.YOUTUBE to ExtraDestination(true, "", "yt"),
+            ExtraKind.ALTSTREAM to ExtraDestination(true, AltStreamServer.EUROPE.url, "aso"),
+            ExtraKind.OTHER to ExtraDestination(true, "rtmp://x.example/live", "k"),
+        )
+        assertEquals(AlsoStreamRules.MAX_ON, AlsoStreamRules.toSend(all).size)
+        val three = all - ExtraKind.OTHER
+        assertFalse("a fourth can't go on", AlsoStreamRules.canTurnOn(three, ExtraKind.OTHER))
+        assertTrue("one that's on can go off", AlsoStreamRules.canTurnOn(three, ExtraKind.KICK))
+        assertTrue(AlsoStreamRules.canTurnOn(three - ExtraKind.KICK, ExtraKind.OTHER))
+    }
+
+    @Test fun `AltStream chat is read only when the stream goes there and the channel name is usable`() {
+        val d = ExtraDestination(true, AltStreamServer.EUROPE.url, "aso", channel = "https://altstream.online/Sam")
+        assertEquals("sam", AlsoStreamRules.altStreamChannel(mapOf(ExtraKind.ALTSTREAM to d)))
+        assertNull("off", AlsoStreamRules.altStreamChannel(mapOf(ExtraKind.ALTSTREAM to d.copy(on = false))))
+        assertNull("no key: no stream there", AlsoStreamRules.altStreamChannel(mapOf(ExtraKind.ALTSTREAM to d.copy(key = ""))))
+        assertNull("no name", AlsoStreamRules.altStreamChannel(mapOf(ExtraKind.ALTSTREAM to d.copy(channel = ""))))
     }
 
     @Test fun `the Settings row says what's on, or why it won't go`() {

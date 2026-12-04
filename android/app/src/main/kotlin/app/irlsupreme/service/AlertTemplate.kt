@@ -26,6 +26,17 @@ object AlertTemplate {
             is TwitchAlert.Cheer -> a.message?.let { put("message", clean(it).take(MAX_VIEWER_MESSAGE)) }
             is TwitchAlert.Raid -> put("viewers", "${a.viewers}")
             is TwitchAlert.GiftSubs -> put("count", "${a.count}")
+            is TwitchAlert.PowerUp -> {
+                put("what", clean(a.what))
+                put("bits", "${a.bits}")
+                a.message?.let { put("message", clean(it).take(MAX_VIEWER_MESSAGE)) }
+            }
+            is TwitchAlert.Charity -> a.charity?.let { put("charity", clean(it)) }
+            is TwitchAlert.HypeTrain -> put("level", "${a.level}")
+            is TwitchAlert.Reward -> {
+                put("reward", clean(a.title))
+                a.text?.let { put("message", clean(it).take(MAX_VIEWER_MESSAGE)) }
+            }
             is TwitchAlert.Follow, is TwitchAlert.Tip -> Unit
         }
     }.filterValues { it.isNotBlank() }
@@ -114,6 +125,9 @@ object AlertTemplate {
             AlertKind.SUB -> "months" in names
             AlertKind.RAID -> "viewers" in names
             AlertKind.GIFT -> "count" in names
+            AlertKind.POWER_UP -> "bits" in names
+            AlertKind.HYPE_TRAIN -> "level" in names
+            AlertKind.REWARD -> "reward" in names
             else -> false
         }
     }

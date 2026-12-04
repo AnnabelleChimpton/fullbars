@@ -269,6 +269,94 @@ class HelixClient(
         return terms
     }
 
+    /**
+     * `POST /helix/raids?from_broadcaster_id=&to_broadcaster_id=` (scope channel:manage:raids). [fromId] must be the
+     * token's user. Twitch only queues the raid: it goes after its 90 s countdown (or when the streamer presses Raid Now
+     * on Twitch); EventSub `channel.raid` says when it went. Failures: see [raidRefusal].
+     */
+    suspend fun startRaid(token: TwitchToken, fromId: String, toId: String) {
+        val request = authed(token, url("raids", "from_broadcaster_id" to fromId, "to_broadcaster_id" to toId))
+            .post(ByteArray(0).toRequestBody(null)).build()
+        val result = http.execute(request)
+        if (!result.isSuccessful) result.throwHelixError()
+    }
+
+    /** `DELETE /helix/raids?broadcaster_id=` (scope channel:manage:raids). False when there was no raid to cancel (404). */
+    suspend fun cancelRaid(token: TwitchToken, broadcasterId: String): Boolean {
+        val result = http.execute(authed(token, url("raids", "broadcaster_id" to broadcasterId)).delete().build())
+        if (result.code == 404) return false
+        if (!result.isSuccessful) result.throwHelixError()
+        return true
+    }
+
+    /**
+     * `GET /helix/streams/followed?user_id=` (scope user:read:follows): live channels [userId] (the token's user)
+     * follows, most viewers first as Twitch sends them, up to [MAX_FOLLOWED_PAGES] pages of 100.
+     */
+    suspend fun getFollowedStreams(token: TwitchToken, userId: String): List<LiveChannel> {
+        val out = mutableListOf<LiveChannel>()
+        var cursor: String? = null
+        repeat(MAX_FOLLOWED_PAGES) {
+            val query = buildList {
+                add("user_id" to userId)
+                add("first" to "100")
+                cursor?.let { add("after" to it) }
+            }
+            val result = get(token, "streams/followed", *query.toTypedArray())
+            val body = decode("followed streams") { TwitchJson.decodeFromString(StreamsDto.serializer(), result.body) }
+            body.data.mapTo(out) { it.toLiveChannel() }
+            val next = body.pagination?.cursor?.takeIf { it.isNotEmpty() }
+            if (next == null || next == cursor) return out
+            cursor = next
+        }
+        return out
+    }
+
+    /**
+     * `GET /helix/search/channels?query=&live_only=true&first=`: live channels whose name (or category) matches
+     * [query]. Needs no scope. Blank queries return nothing without a request. Viewer counts aren't in this answer.
+     */
+    suspend fun searchLiveChannels(token: TwitchToken, query: String, first: Int = 20): List<LiveChannel> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val result = get(token, "search/channels", "query" to q, "live_only" to "true", "first" to first.coerceIn(1, 100).toString())
+        val body = decode("channel search") { TwitchJson.decodeFromString(DataList.serializer(SearchChannelDto.serializer()), result.body) }
+        return body.data.filter { it.isLive }.map {
+            LiveChannel(it.id, it.broadcasterLogin, it.displayName, it.gameName?.ifBlank { null }, it.title, null, it.startedAt?.ifBlank { null })
+        }
+    }
+
+    /** `GET /helix/streams?user_id=...`: which of [userIds] are live now (up to 100), with viewers and category. */
+    suspend fun getLiveStreams(token: TwitchToken, userIds: List<String>): List<LiveChannel> {
+        val ids = userIds.distinct().take(100)
+        if (ids.isEmpty()) return emptyList()
+        val result = get(token, "streams", *(ids.map { "user_id" to it } + ("first" to "100")).toTypedArray())
+        val body = decode("streams") { TwitchJson.decodeFromString(StreamsDto.serializer(), result.body) }
+        return body.data.map { it.toLiveChannel() }
+    }
+
+    /**
+     * `POST /helix/chat/shoutouts?from_broadcaster_id=&to_broadcaster_id=&moderator_id=` (scope
+     * moderator:manage:shoutouts): Twitch's own shoutout, a card in [fromId]'s chat that viewers can follow [toId] from.
+     * [fromId] must be live; Twitch allows one every 2 minutes, and the same channel once an hour. Failures: see
+     * [shoutoutRefusal].
+     */
+    suspend fun sendShoutout(token: TwitchToken, fromId: String, toId: String, moderatorId: String = fromId) {
+        val request = authed(token, url("chat/shoutouts", "from_broadcaster_id" to fromId, "to_broadcaster_id" to toId, "moderator_id" to moderatorId))
+            .post(ByteArray(0).toRequestBody(null)).build()
+        val result = http.execute(request)
+        if (!result.isSuccessful) result.throwHelixError()
+    }
+
+    /** `GET /helix/users?login=...`: the users with these logins (up to 100); unknown logins are left out. */
+    suspend fun getUsersByLogin(token: TwitchToken, logins: List<String>): List<TwitchUser> {
+        val names = logins.map { it.trim().removePrefix("@").lowercase() }.filter { it.isNotEmpty() }.distinct().take(100)
+        if (names.isEmpty()) return emptyList()
+        val result = get(token, "users", *names.map { "login" to it }.toTypedArray())
+        val body = decode("users") { TwitchJson.decodeFromString(DataList.serializer(UserDto.serializer()), result.body) }
+        return body.data.map { TwitchUser(it.id, it.login, it.displayName, it.profileImageUrl, it.broadcasterType) }
+    }
+
     private fun rewardFrom(result: HttpResult, what: String): CustomReward {
         if (!result.isSuccessful) result.throwHelixError()
         val body = decode(what) { TwitchJson.decodeFromString(DataList.serializer(CustomRewardDto.serializer()), result.body) }
@@ -308,6 +396,8 @@ class HelixClient(
         const val MAX_REWARD_COOLDOWN_SEC = 604_800
         /** 100 terms a page: plenty for any channel, and a stop if Twitch ever kept handing back cursors. */
         internal const val MAX_BLOCKED_TERM_PAGES = 50
+        /** 300 live followed channels is more than any raid picker needs. */
+        internal const val MAX_FOLLOWED_PAGES = 3
         private val JSON = "application/json".toMediaType()
     }
 }
@@ -330,6 +420,77 @@ data class ChannelInfo(
     val title: String,
     val tags: List<String>,
 )
+
+/**
+ * A live channel for the raid picker. [viewers] is null when Twitch didn't say (channel search); [startedAt] is
+ * Twitch's ISO-8601 time the stream started, when known.
+ */
+data class LiveChannel(
+    val id: String,
+    val login: String,
+    val name: String,
+    val category: String?,
+    val title: String,
+    val viewers: Int?,
+    val startedAt: String?,
+)
+
+/** Why Twitch wouldn't start (or cancel) a raid, from its answer. */
+enum class RaidRefusal {
+    /** 400: the channel blocks raids from you, only takes raids from people it knows, or the raid is too big. */
+    REFUSED,
+    /** 409: a raid is already counting down. */
+    ALREADY_RAIDING,
+    /** 429: more than 10 raid starts or cancels in 10 minutes. */
+    TOO_MANY,
+    /** 404: no such channel. */
+    NOT_FOUND,
+    /** 401/403 or a missing permission: sign in to Twitch again. */
+    SIGN_IN,
+    /** No connection, or Twitch had a problem. */
+    OTHER,
+}
+
+/** [e] from [HelixClient.startRaid] / [HelixClient.cancelRaid] as a [RaidRefusal]. */
+fun raidRefusal(e: TwitchException): RaidRefusal = when (e) {
+    is TwitchException.Api -> when (e.status) {
+        400 -> RaidRefusal.REFUSED
+        404 -> RaidRefusal.NOT_FOUND
+        409 -> RaidRefusal.ALREADY_RAIDING
+        429 -> RaidRefusal.TOO_MANY
+        else -> RaidRefusal.OTHER
+    }
+    is TwitchException.RateLimited -> RaidRefusal.TOO_MANY
+    is TwitchException.Unauthorized, is TwitchException.Forbidden, is TwitchException.SignInRequired -> RaidRefusal.SIGN_IN
+    else -> RaidRefusal.OTHER
+}
+
+/** Why Twitch wouldn't send a shoutout, from its answer. */
+enum class ShoutoutRefusal {
+    /** 400: you're not live (a Test stream isn't), or it's your own channel. */
+    NOT_LIVE,
+    /** 429: one shoutout every 2 minutes, and the same channel once an hour. */
+    TOO_SOON,
+    /** 403: Twitch won't let you shout out that channel (it blocked you, say). */
+    REFUSED,
+    /** 401/403 or a missing permission: sign in to Twitch again. */
+    SIGN_IN,
+    /** No connection, or Twitch had a problem. */
+    OTHER,
+}
+
+fun shoutoutRefusal(e: TwitchException): ShoutoutRefusal = when (e) {
+    is TwitchException.Api -> when (e.status) {
+        400 -> ShoutoutRefusal.NOT_LIVE
+        429 -> ShoutoutRefusal.TOO_SOON
+        else -> ShoutoutRefusal.OTHER
+    }
+    is TwitchException.RateLimited -> ShoutoutRefusal.TOO_SOON
+    // 403 is about the two channels, not the sign-in: "may not send the specified broadcaster a Shoutout".
+    is TwitchException.Forbidden -> ShoutoutRefusal.REFUSED
+    is TwitchException.Unauthorized, is TwitchException.SignInRequired -> ShoutoutRefusal.SIGN_IN
+    else -> ShoutoutRefusal.OTHER
+}
 
 /** A Twitch category (usually a game, or "Just Chatting", "IRL", "Travel & Outdoors"). */
 data class TwitchCategory(val id: String, val name: String)
@@ -444,6 +605,36 @@ internal data class BlockedTermDto(val text: String = "")
 
 @Serializable
 internal data class PaginationDto(val cursor: String? = null)
+
+@Serializable
+internal data class StreamsDto(val data: List<StreamDto> = emptyList(), val pagination: PaginationDto? = null)
+
+@Serializable
+internal data class StreamDto(
+    @SerialName("user_id") val userId: String,
+    @SerialName("user_login") val userLogin: String,
+    @SerialName("user_name") val userName: String? = null,
+    @SerialName("game_name") val gameName: String? = null,
+    val title: String = "",
+    @SerialName("viewer_count") val viewerCount: Int? = null,
+    @SerialName("started_at") val startedAt: String? = null,
+) {
+    fun toLiveChannel() = LiveChannel(
+        userId, userLogin, userName?.ifBlank { null } ?: userLogin, gameName?.ifBlank { null }, title, viewerCount,
+        startedAt?.ifBlank { null },
+    )
+}
+
+@Serializable
+internal data class SearchChannelDto(
+    val id: String,
+    @SerialName("broadcaster_login") val broadcasterLogin: String,
+    @SerialName("display_name") val displayName: String,
+    @SerialName("game_name") val gameName: String? = null,
+    val title: String = "",
+    @SerialName("is_live") val isLive: Boolean = false,
+    @SerialName("started_at") val startedAt: String? = null,
+)
 
 @Serializable
 internal data class SubscriptionDto(val id: String, val status: String? = null)

@@ -15,6 +15,7 @@ import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.em
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,6 +30,9 @@ internal class ChatText(val text: AnnotatedString, val inline: Map<String, Inlin
 /** An emote's height in the chat text's em: a touch taller than the letters, as on Twitch. */
 private const val EMOTE_EM = 1.3f
 
+/** The platform mark's size in the chat text's em ("AltStream" in front of the name). */
+private const val PLATFORM_MARK_EM = 0.8f
+
 /**
  * [l]'s name (in [nameStyle]) and message as one text, with each Twitch emote whose image is ready drawn inline at the
  * text's size; an emote still loading shows its name. Rebuilt when another emote image arrives.
@@ -42,6 +46,11 @@ internal fun rememberChatText(l: ChatLine, nameStyle: SpanStyle): ChatText {
 internal fun chatText(l: ChatLine, nameStyle: SpanStyle): ChatText {
     val inline = HashMap<String, InlineTextContent>()
     val text = buildAnnotatedString {
+        // Another platform's line says whose chat it's from, small and in the message's colour, before the name.
+        l.platform.mark?.let { mark ->
+            withStyle(SpanStyle(fontSize = PLATFORM_MARK_EM.em, fontWeight = FontWeight.Medium)) { append(mark) }
+            append(" ")
+        }
         withStyle(nameStyle) { append(l.name) }
         append(" ")
         l.notice?.let { n ->

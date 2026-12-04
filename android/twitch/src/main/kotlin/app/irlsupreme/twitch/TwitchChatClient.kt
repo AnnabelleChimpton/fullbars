@@ -80,6 +80,26 @@ class TwitchChatClient(
 
     private val redemptionRewardId = MutableStateFlow<String?>(null)
 
+    private val _hypeTrain = MutableStateFlow<HypeTrainState?>(null)
+    /**
+     * The channel's hype train as Twitch last described it, while [messages] is collected (needs
+     * channel:read:hype_train). Stays at its ended state after it ends; null until the first one this session.
+     */
+    val hypeTrain: StateFlow<HypeTrainState?> = _hypeTrain.asStateFlow()
+    /** Highest level announced per train, so progress events turn into one alert per level-up. */
+    private val hypeLevels = LinkedHashMap<String, Int>()
+
+    private val _raidsOut = kotlinx.coroutines.flow.MutableSharedFlow<RaidSent>(extraBufferCapacity = 8)
+    /** The streamer's own raids going out (`channel.raid` from their channel), while [messages] is collected. */
+    val raidsOut: kotlinx.coroutines.flow.SharedFlow<RaidSent> = _raidsOut
+
+    private val _adBreaks = kotlinx.coroutines.flow.MutableSharedFlow<AdBreak>(extraBufferCapacity = 8)
+    /** Ad breaks starting on the channel (needs channel:read:ads), while [messages] is collected. */
+    val adBreaks: kotlinx.coroutines.flow.SharedFlow<AdBreak> = _adBreaks
+
+    /** Redemption ids already passed on: the TTS reward's arrive on both its own and the all-rewards subscription. */
+    private val redemptionIds = RecentIds(256)
+
     private val _alertSubscriptions = MutableStateFlow(AlertSubscriptions())
     /**
      * What happened to the alert subscriptions on the current chat session: for the session log, and so the app can
@@ -98,6 +118,8 @@ class TwitchChatClient(
      */
     fun messages(broadcasterId: String, readerUserId: String = broadcasterId): Flow<ChatMessage> = channelFlow {
         config.requireClientId()
+        _hypeTrain.value = null
+        synchronized(hypeLevels) { hypeLevels.clear() }
         runLoop(broadcasterId, readerUserId)
     }
 
@@ -187,6 +209,8 @@ class TwitchChatClient(
             val redemptionWatcher = launch {
                 redemptionRewardId.collectLatest { subscribeRedemptions(broadcasterId, it, welcome.sessionId) }
             }
+            // Support events beyond subs and follows: alongside chat rather than ahead of it, so chat isn't held up.
+            val extras = launch { subscribeExtras(broadcasterId, welcome.sessionId) }
             _state.value = ChatConnectionState.Connected
             onConnected()
             try {
@@ -202,6 +226,7 @@ class TwitchChatClient(
                 }
             } finally {
                 redemptionWatcher.cancel()
+                extras.cancel()
             }
         } finally {
             conn.close()
@@ -215,7 +240,7 @@ class TwitchChatClient(
      * is published in [alertSubscriptions].
      */
     private suspend fun subscribeAlerts(broadcasterId: String, readerUserId: String, sessionId: String) {
-        _alertSubscriptions.value = AlertSubscriptions(SubscriptionStatus.Pending, SubscriptionStatus.Pending)
+        _alertSubscriptions.value = AlertSubscriptions()
         val notifications = subscribeWithRetry {
             helix.createEventSubSubscription(
                 it, type = CHAT_NOTIFICATION_TYPE, version = "1",
@@ -232,6 +257,39 @@ class TwitchChatClient(
         }
         _alertSubscriptions.update { it.copy(follows = follows) }
     }
+
+    /**
+     * Your raids going out (no scope), hype trains, Bits (cheers and Power-ups), ad breaks and every channel points
+     * reward, each when the sign-in has its permission (otherwise [SubscriptionStatus.NeedsSignIn]). Best effort, like
+     * [subscribeAlerts]; while Bits are active, chat-message cheers are ignored so a cheer isn't counted twice.
+     */
+    private suspend fun subscribeExtras(broadcasterId: String, sessionId: String) {
+        val broadcaster = mapOf("broadcaster_user_id" to broadcasterId)
+        suspend fun one(type: String, version: String, condition: Map<String, String> = broadcaster) = subscribeWithRetry {
+            helix.createEventSubSubscription(it, type = type, version = version, condition = condition, sessionId = sessionId)
+        }
+        suspend fun all(scope: String, vararg subs: Pair<String, String>): SubscriptionStatus {
+            if (!hasScope(scope)) return SubscriptionStatus.NeedsSignIn
+            var status: SubscriptionStatus = SubscriptionStatus.Active
+            for ((type, version) in subs) {
+                val s = one(type, version)
+                if (s !is SubscriptionStatus.Active && status is SubscriptionStatus.Active) status = s
+            }
+            return status
+        }
+        _alertSubscriptions.update { it.copy(raids = one(RAID_TYPE, "1", mapOf("from_broadcaster_user_id" to broadcasterId))) }
+        _alertSubscriptions.update { it.copy(bits = all(TwitchConfig.SCOPE_READ_BITS, BITS_TYPE to "1")) }
+        _alertSubscriptions.update {
+            it.copy(hypeTrain = all(TwitchConfig.SCOPE_READ_HYPE_TRAIN, HYPE_BEGIN_TYPE to "2", HYPE_PROGRESS_TYPE to "2", HYPE_END_TYPE to "2"))
+        }
+        _alertSubscriptions.update {
+            it.copy(rewards = all(TwitchConfig.SCOPE_MANAGE_REDEMPTIONS, REDEMPTION_TYPE to "1", AUTOMATIC_REWARD_TYPE to "2"))
+        }
+        _alertSubscriptions.update { it.copy(ads = all(TwitchConfig.SCOPE_READ_ADS, AD_BREAK_TYPE to "1")) }
+    }
+
+    private suspend fun hasScope(scope: String): Boolean =
+        runCatching { tokens.withToken { it.hasScopes(listOf(scope)) } }.getOrDefault(false)
 
     /**
      * The viewer TTS reward's redemptions on [sessionId], when there is a reward ([rewardId] null: none, and the status
@@ -320,7 +378,10 @@ class TwitchChatClient(
                     when (msg.subscriptionType) {
                         CHAT_MESSAGE_TYPE -> {
                             val chat = EventSubParser.parseChatMessage(msg.event)
-                            chat.bits?.let { _alerts.tryEmit(TwitchAlert.Cheer(chat.messageId, chat.chatterDisplayName, it, chat.cheerMessage)) }
+                            // With channel.bits.use active, cheers come from there (Power-ups too); never both.
+                            if (_alertSubscriptions.value.bits !is SubscriptionStatus.Active) {
+                                chat.bits?.let { _alerts.tryEmit(TwitchAlert.Cheer(chat.messageId, chat.chatterDisplayName, it, chat.cheerMessage)) }
+                            }
                             send(chat)
                         }
                         CHAT_NOTIFICATION_TYPE -> {
@@ -331,8 +392,17 @@ class TwitchChatClient(
                         FOLLOW_TYPE -> _alerts.tryEmit(EventSubParser.parseFollow(msg.messageId, msg.event))
                         REDEMPTION_TYPE -> {
                             val r = EventSubParser.parseRedemption(msg.event)
-                            if (r.rewardId == redemptionRewardId.value) _redemptions.tryEmit(r)
+                            if (redemptionIds.add(r.id)) {
+                                if (r.rewardId == redemptionRewardId.value) _redemptions.tryEmit(r)
+                                else _alerts.tryEmit(TwitchAlert.Reward(r.id, r.user, r.rewardTitle.ifBlank { "A channel points reward" }, r.cost, r.text.ifEmpty { null }))
+                            }
                         }
+                        AUTOMATIC_REWARD_TYPE -> _alerts.tryEmit(EventSubParser.parseAutomaticReward(msg.messageId, msg.event))
+                        BITS_TYPE -> EventSubParser.parseBitsUse(msg.messageId, msg.event)?.let { _alerts.tryEmit(it) }
+                        RAID_TYPE -> _raidsOut.tryEmit(EventSubParser.parseRaidOut(msg.event))
+                        AD_BREAK_TYPE -> _adBreaks.tryEmit(EventSubParser.parseAdBreak(msg.event))
+                        HYPE_BEGIN_TYPE, HYPE_PROGRESS_TYPE, HYPE_END_TYPE ->
+                            onHypeTrain(EventSubParser.parseHypeTrain(msg.event, ended = msg.subscriptionType == HYPE_END_TYPE))
                     }
                 } catch (_: TwitchException.Protocol) {
                     return
@@ -343,10 +413,30 @@ class TwitchChatClient(
                 CHAT_MESSAGE_TYPE -> throw TwitchException.SubscriptionRevoked(msg.status)
                 // e.g. the reward was deleted on Twitch: say so, so the app can stop offering it.
                 REDEMPTION_TYPE -> _alertSubscriptions.update { it.copy(redemptions = SubscriptionStatus.Failed("revoked: ${msg.status}")) }
+                BITS_TYPE -> _alertSubscriptions.update { it.copy(bits = SubscriptionStatus.Failed("revoked: ${msg.status}")) }
                 else -> Unit
             }
             is EventSubMessage.Keepalive, is EventSubMessage.Welcome, is EventSubMessage.Unknown, is EventSubMessage.Reconnect -> Unit
         }
+    }
+
+    /**
+     * A hype train event: the new state, and an alert when it begins, reaches a level not announced yet, or ends.
+     * The alert's id is the train's id and phase (and level), so a repeated event doesn't alert twice.
+     */
+    private fun onHypeTrain(t: HypeTrainState) {
+        _hypeTrain.value = t
+        val top = t.top.firstOrNull()?.name?.ifBlank { null } ?: "Chat"
+        val alert = synchronized(hypeLevels) {
+            val seen = hypeLevels[t.id]
+            when {
+                t.ended -> { hypeLevels.remove(t.id); TwitchAlert.HypeTrain("hype-${t.id}-end", top, t.level, HypePhase.END, t.total) }
+                seen == null -> { hypeLevels[t.id] = t.level; TwitchAlert.HypeTrain("hype-${t.id}-begin", top, t.level, HypePhase.BEGIN, t.total) }
+                t.level > seen -> { hypeLevels[t.id] = t.level; TwitchAlert.HypeTrain("hype-${t.id}-${t.level}", top, t.level, HypePhase.LEVEL, t.total) }
+                else -> null
+            }.also { while (hypeLevels.size > 8) hypeLevels.remove(hypeLevels.keys.first()) }
+        }
+        alert?.let { _alerts.tryEmit(it) }
     }
 
     private suspend fun awaitWelcome(conn: WsConnection): EventSubMessage.Welcome {
@@ -398,6 +488,13 @@ class TwitchChatClient(
         const val CHAT_NOTIFICATION_TYPE = "channel.chat.notification"
         const val FOLLOW_TYPE = "channel.follow"
         const val REDEMPTION_TYPE = "channel.channel_points_custom_reward_redemption.add"
+        const val AUTOMATIC_REWARD_TYPE = "channel.channel_points_automatic_reward_redemption.add"
+        const val BITS_TYPE = "channel.bits.use"
+        const val RAID_TYPE = "channel.raid"
+        const val AD_BREAK_TYPE = "channel.ad_break.begin"
+        const val HYPE_BEGIN_TYPE = "channel.hype_train.begin"
+        const val HYPE_PROGRESS_TYPE = "channel.hype_train.progress"
+        const val HYPE_END_TYPE = "channel.hype_train.end"
         /** Waits before each try: at once, then twice more spread over ~20 s. */
         internal val SUBSCRIBE_RETRY_MS = longArrayOf(0, 3_000, 15_000)
 
@@ -458,10 +555,16 @@ sealed interface SubscriptionStatus {
 
 /**
  * Subs/gifts/raids (chat notifications), follows, and the viewer TTS reward's redemptions ([redemptions] stays
- * Pending while no reward is set with [TwitchChatClient.setRedemptionReward]).
+ * Pending while no reward is set with [TwitchChatClient.setRedemptionReward]); then your own raids going out, Bits
+ * (cheers and Power-ups), hype trains, every channel points reward, and ad breaks.
  */
 data class AlertSubscriptions(
     val notifications: SubscriptionStatus = SubscriptionStatus.Pending,
     val follows: SubscriptionStatus = SubscriptionStatus.Pending,
     val redemptions: SubscriptionStatus = SubscriptionStatus.Pending,
+    val raids: SubscriptionStatus = SubscriptionStatus.Pending,
+    val bits: SubscriptionStatus = SubscriptionStatus.Pending,
+    val hypeTrain: SubscriptionStatus = SubscriptionStatus.Pending,
+    val rewards: SubscriptionStatus = SubscriptionStatus.Pending,
+    val ads: SubscriptionStatus = SubscriptionStatus.Pending,
 )

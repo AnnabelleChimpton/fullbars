@@ -235,12 +235,21 @@ class StreamService : Service() {
         stopHotspot()
         startHotspot(target)
         startOverlays(config.width, config.height)
+        SupportLog.clear()
+        RaidState.reset()
+        HypeTrainNow.clear()
+        AdBreaks.clear()
+        AlertQueue.onPosted = { a -> main.post { onAlertArrived(a) } }
         startAlerts(config.width, config.height)
         startTts()
         startTips()
         if (target is OutputTarget.Bonded) startRemote()
         if (ExternalCamera.kind(this) == ExternalCamera.Kind.POCKET) startPocket()
         broadcasterId?.let { startTwitch(it) }
+        // AltStream gets the stream from the BRB server, never on a test stream (Go live sends it nowhere else then).
+        if (target is OutputTarget.Bonded && !getSharedPreferences("settings", MODE_PRIVATE).getBoolean("live_test", false)) {
+            AlsoStreamTo.altStreamChannel(this)?.let { startAltStream(it) }
+        }
     }
 
     /**
@@ -556,6 +565,7 @@ class StreamService : Service() {
         MOD("a mod ended the stream from chat (!end)", true),
         FAILED_START("the stream didn't start", false),
         SYSTEM("Android stopped the service while live", false),
+        RAID("the stream ended after a raid", true),
     }
 
     /**
@@ -608,13 +618,79 @@ class StreamService : Service() {
             launch { runTtsTwitch(twitch) }
             // Which alerts Twitch will actually send this stream: in the log, so a missing follow alert has a reason.
             launch {
+                var logged = mapOf<String, SubscriptionStatus>()
                 twitch.chat.alertSubscriptions.collect { a ->
-                    if (a.notifications !is SubscriptionStatus.Pending) sessionLog?.line("alerts: subs, gifts and raids ${subscriptionWords(a.notifications)}")
-                    if (a.follows !is SubscriptionStatus.Pending) sessionLog?.line("alerts: follows ${subscriptionWords(a.follows)}")
+                    val now = linkedMapOf(
+                        "subs, gifts and raids" to a.notifications, "follows" to a.follows, "your raids" to a.raids,
+                        "bits and Power-ups" to a.bits, "hype trains" to a.hypeTrain, "channel points rewards" to a.rewards,
+                        "ad breaks" to a.ads,
+                    )
+                    for ((what, st) in now) if (st !is SubscriptionStatus.Pending && logged[what] != st) sessionLog?.line("alerts: $what ${subscriptionWords(st)}")
+                    logged = now
+                }
+            }
+            launch {
+                twitch.chat.hypeTrain.collect { t ->
+                    HypeTrainNow.set(t)
+                    if (t != null && t.ended) launch { delay(HypeTrainNow.ENDED_SHOWN_MS); HypeTrainNow.clearEnded(t.id) }
+                }
+            }
+            launch {
+                twitch.chat.adBreaks.collect { ad ->
+                    AdBreaks.started(ad, System.currentTimeMillis())
+                    sessionLog?.line("ad break: ${ad.durationSeconds} s" + if (ad.automatic) " (automatic)" else "")
+                    app.irlsupreme.ui.theme.FbHaptics.play(this@StreamService, app.irlsupreme.ui.theme.HapticPattern.TOGGLE)
+                }
+            }
+            launch { runRaids(twitch, broadcasterId) }
+            // Shoutouts for raiders, from the Support list: the streamer's message in chat, and Twitch's own card (which
+            // needs a live stream, and is allowed once every 2 minutes, the same channel once an hour).
+            launch {
+                for (id in SupportLog.shoutoutRequests) {
+                    val e = SupportLog.entries.value.firstOrNull { it.id == id } ?: continue
+                    val toId = e.userId ?: continue
+                    if (e.shoutedOut) continue
+                    val chatSent = ShoutoutText.of(e, RaidSettings.shoutoutMessage(this@StreamService))?.let { text ->
+                        runCatching { twitch.chat.sendChatMessage(broadcasterId, broadcasterId, text).isSent }.getOrDefault(false)
+                    }
+                    val refused = try {
+                        twitch.shoutout(toId); null
+                    } catch (ex: CancellationException) {
+                        throw ex
+                    } catch (ex: TwitchException) {
+                        sessionLog?.line("shoutout: Twitch answered ${ex.javaClass.simpleName}" + ((ex as? TwitchException.Api)?.status?.let { " $it" } ?: ""))
+                        app.irlsupreme.twitch.shoutoutRefusal(ex)
+                    }
+                    SupportLog.markShoutedOut(id, sent = chatSent == true || refused == null, note = refused?.let { shoutoutNote(it, chatSent == true) })
+                    sessionLog?.line(
+                        "shoutout: chat " + when (chatSent) { null -> "off"; true -> "sent"; false -> "not sent" } +
+                            "; Twitch's card " + (refused?.let { "refused (${it.name.lowercase()})" } ?: "sent"),
+                    )
+                    delay(THANKS_GAP_MS)
+                }
+            }
+            // Thank-yous asked for from the Support list (or automatic ones), one every 2 s so chat isn't flooded.
+            launch {
+                SupportLog.canThank.value = true
+                try {
+                    for (id in SupportLog.thankRequests) {
+                        val e = SupportLog.entries.value.firstOrNull { it.id == id } ?: continue
+                        if (e.thanked) continue
+                        val text = ThankText.of(e, ThankSettings.template(this@StreamService)) ?: continue
+                        val sent = runCatching { twitch.chat.sendChatMessage(broadcasterId, broadcasterId, text).isSent }.getOrDefault(false)
+                        if (sent) SupportLog.markThanked(id)
+                        sessionLog?.line("thanks: " + if (sent) "sent" else "not sent")
+                        delay(THANKS_GAP_MS)
+                    }
+                } finally {
+                    SupportLog.canThank.value = false
                 }
             }
             try {
                 twitch.chat.messages(broadcasterId).collect { msg ->
+                    if (msg.messageType == "bits_badge_tier" && msg.notice != null) {
+                        SupportLog.add(SupportWords.badge(msg.messageId, msg.chatterDisplayName, msg.notice!!, System.currentTimeMillis()))
+                    }
                     val result = ChatCommandParser.parse(msg)
                     ChatFeed.add(msg, isCommand = result is CommandResult.Accepted)
                     readAloud(msg, result is CommandResult.Accepted)
@@ -637,6 +713,132 @@ class StreamService : Service() {
         }
     }
 
+    private var altStreamJob: Job? = null
+    private val altStreamChat by lazy { AltStreamChatClient() }
+
+    /**
+     * While the stream also goes to AltStream: its chat joins Twitch's on the live screen and in the stream's chat,
+     * marked AltStream, and is read aloud by the same rule. Read only: mod commands and replies stay on Twitch. Its
+     * support (tips, memberships, raids, rewards) shows in chat on the phone with a buzz, not as an alert on stream.
+     */
+    private fun startAltStream(channel: String) {
+        altStreamJob?.cancel()
+        altStreamJob = scope.launch {
+            // The status changes in the log, without the channel name.
+            launch {
+                ChatFeed.altStreamStatus.collect { s ->
+                    if (s != null) sessionLog?.line(
+                        "AltStream chat: " + when (s) {
+                            AltStreamChatClient.CONNECTED -> "connected"
+                            AltStreamChatClient.RECONNECTING -> "reconnecting"
+                            else -> "channel not found"
+                        },
+                    )
+                }
+            }
+            altStreamChat.events(channel) { ChatFeed.setAltStreamStatus(it) }.collect { onAltStreamEvent(it) }
+        }
+    }
+
+    private fun onAltStreamEvent(e: AltStreamEvent) {
+        val now = System.currentTimeMillis()
+        when (e) {
+            // What was missed while the connection was down goes in chat quietly: no voice, no buzz.
+            is AltStreamEvent.Message -> {
+                ChatFeed.addLine(AltStreamLines.of(e, now))
+                if (!e.missed && ChatSpeechText.shouldRead(e.text, readAloudMode(), isCommand = false, fromStreamer = e.broadcaster, trusted = e.trusted)) {
+                    ChatSpeechText.utterance(e.name, e.text, null)?.let { chatSpeaker().say(it) }
+                }
+            }
+            is AltStreamEvent.Support -> {
+                ChatFeed.addLine(AltStreamLines.of(e, now))
+                sessionLog?.line(if (e.missed) "AltStream support (missed while reconnecting)" else "AltStream support")
+                if (!e.missed) {
+                    app.irlsupreme.ui.theme.FbHaptics.play(this, app.irlsupreme.ui.theme.HapticPattern.ALERT)
+                    if (readAloudMode() != ReadAloud.OFF) chatSpeaker().say("${e.name} ${e.did}")
+                }
+            }
+            is AltStreamEvent.Delete -> ChatFeed.remove(AltStreamLines.lineId(e.targetId))
+            AltStreamEvent.Clear -> ChatFeed.clear(ChatPlatform.ALTSTREAM)
+        }
+    }
+
+    /**
+     * The streamer's raid: requests from the live screen and mods ([RaidState.requests]), and Twitch saying it went.
+     * Ends the stream by itself only after Twitch confirms a raid started here ([RaidRules.END_AFTER_MS] later, unless
+     * the streamer taps Keep streaming): whether going offline during the countdown cancels a raid isn't documented.
+     */
+    private suspend fun runRaids(twitch: app.irlsupreme.twitch.TwitchClient, broadcasterId: String) = kotlinx.coroutines.coroutineScope {
+        suspend fun chat(text: String) { runCatching { twitch.chat.sendChatMessage(broadcasterId, broadcasterId, text) } }
+        suspend fun start(target: RaidTarget, fromChat: Boolean) {
+            val p = RaidState.phase.value
+            if (p is RaidPhase.Pending || p is RaidPhase.Starting) {
+                if (fromChat) chat("A raid is already counting down. !unraid first.")
+                return
+            }
+            RaidState.set(RaidPhase.Starting(target))
+            try {
+                twitch.startRaid(target.id)
+                val now = System.currentTimeMillis()
+                val confirmable = twitch.chat.alertSubscriptions.value.raids is SubscriptionStatus.Active
+                RaidState.set(RaidPhase.Pending(target, now, now + RaidRules.COUNTDOWN_MS, confirmable))
+                sessionLog?.line("raid: started (90 s countdown${if (confirmable) "" else "; Twitch won't confirm it, so no automatic end"})")
+                if (RaidSettings.endingCard(this@StreamService)) engine.setScene(Scene.ENDING)
+                RaidRules.chatMessage(RaidSettings.message(this@StreamService), target)?.let { chat(it) }
+                if (fromChat) chat("Raiding ${target.name} in 90 seconds. !unraid to cancel.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: TwitchException) {
+                val why = app.irlsupreme.twitch.raidRefusal(e)
+                RaidState.set(RaidPhase.Failed(target, why, System.currentTimeMillis()))
+                sessionLog?.line("raid: refused (${why.name.lowercase()})")
+                if (fromChat) chat(RaidRules.refusalWords(why, target.name))
+            }
+        }
+        fun went(t: RaidTarget, viewers: Int) {
+                if (!t.id.startsWith("debug-")) RaidFriends.remember(this@StreamService, t)
+                val now = System.currentTimeMillis()
+                // Only a raid started here ends the stream by itself; one started on Twitch just offers to.
+                val startedHere = RaidState.phase.value.let { it is RaidPhase.Pending && it.target.id == t.id }
+                val endAt = if (startedHere) RaidRules.endAt(now, RaidSettings.autoEnd(this@StreamService)) else null
+                RaidState.set(RaidPhase.Sent(t, viewers, endAt))
+                sessionLog?.line("raid: sent ($viewers viewers)" + if (endAt != null) "; ending in ${RaidRules.END_AFTER_MS / 1000} s" else "")
+                if (endAt != null) launch {
+                    delay(endAt - now)
+                    val p = RaidState.phase.value
+                    if (p is RaidPhase.Sent && p.endAtMs == endAt) main.post { stopAndForget(EndReason.RAID) }
+                }
+        }
+        launch { twitch.chat.raidsOut.collect { out -> went(RaidTarget(out.toId, out.toLogin, out.toName), out.viewers) } }
+        for (r in RaidState.requests) when (r) {
+            is RaidRequest.Start -> start(r.target, fromChat = false)
+            is RaidRequest.StartByLogin -> {
+                val u = runCatching { twitch.userByLogin(r.login) }.getOrNull()
+                if (u == null) {
+                    RaidState.set(RaidPhase.Failed(null, app.irlsupreme.twitch.RaidRefusal.NOT_FOUND, System.currentTimeMillis()))
+                    chat(RaidRules.refusalWords(app.irlsupreme.twitch.RaidRefusal.NOT_FOUND, r.login))
+                } else {
+                    start(RaidTarget(u.id, u.login, u.displayName), fromChat = true)
+                }
+            }
+            RaidRequest.Cancel -> {
+                val p = RaidState.phase.value
+                if (p is RaidPhase.Pending || p is RaidPhase.Starting) {
+                    runCatching { twitch.cancelRaid() }
+                    RaidState.set(RaidPhase.Idle)
+                    sessionLog?.line("raid: cancelled")
+                }
+            }
+            RaidRequest.KeepStreaming -> (RaidState.phase.value as? RaidPhase.Sent)?.let {
+                RaidState.set(it.copy(endAtMs = null))
+                sessionLog?.line("raid: kept streaming")
+            }
+            RaidRequest.EndNow -> main.post { stopAndForget(EndReason.RAID) }
+            is RaidRequest.SimulateSent -> if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) went(r.target, r.viewers)
+            RaidRequest.Dismiss -> RaidState.phase.value.let { if (it is RaidPhase.Failed || (it is RaidPhase.Sent && it.endAtMs == null)) RaidState.set(RaidPhase.Idle) }
+        }
+    }
+
     /** Applies a mod command (chat or the mod remote; any thread); returns a short acknowledgement for chat (null = none). */
     private fun apply(command: ChatCommand): String? = when (command) {
         ChatCommand.Brb -> { engine.setScene(Scene.BRB); "BRB card on" }
@@ -650,6 +852,12 @@ class StreamService : Service() {
         ChatCommand.Privacy -> { engine.setScene(Scene.PRIVACY); engine.setMicMuted(true); "Privacy on: Privacy card, mic off" }
         ChatCommand.StartingSoon -> { engine.setScene(Scene.STARTING_SOON); "Starting soon card on" }
         ChatCommand.Ending -> { engine.setScene(Scene.ENDING); "Ending card on" }
+        // The raid's own replies come once Twitch answers (runRaids).
+        is ChatCommand.Raid -> { RaidState.request(RaidRequest.StartByLogin(command.login)); null }
+        ChatCommand.Unraid -> {
+            val p = RaidState.phase.value
+            if (p is RaidPhase.Pending || p is RaidPhase.Starting) { RaidState.request(RaidRequest.Cancel); "Raid cancelled" } else "No raid to cancel"
+        }
         is ChatCommand.ShowScene -> SceneNames.match(command.name)?.let { showScene(it) }
             ?: ModReplies.noScene(SceneNames.offered().map { SceneNames.name(it) })
         ChatCommand.RestartCam -> {
@@ -750,8 +958,17 @@ class StreamService : Service() {
                 val st = engine.state.value
                 // Your own scenes go up with their names, so the remote shows a button for each.
                 val own = SceneNames.created.map { (scene, name) -> scene.name to name }
-                runCatching { client.pollRemote(st.running, st.scene.name, !st.micMuted, own) }.getOrNull()?.forEach { cmd ->
+                val raid = raidLineForRemote(RaidState.phase.value, System.currentTimeMillis())
+                runCatching { client.pollRemote(st.running, st.scene.name, !st.micMuted, own, raid) }.getOrNull()?.forEach { cmd ->
                     when (cmd) {
+                        is RemoteCommand.Raid -> {
+                            Log.i(TAG, "mod remote: raid")
+                            RaidState.request(RaidRequest.StartByLogin(cmd.login))
+                        }
+                        RemoteCommand.Unraid -> {
+                            Log.i(TAG, "mod remote: cancel the raid")
+                            RaidState.request(RaidRequest.Cancel)
+                        }
                         RemoteCommand.SkipTts -> {
                             Log.i(TAG, "mod remote: skip TTS")
                             TtsQueue.skip()
@@ -772,6 +989,9 @@ class StreamService : Service() {
 
     private var speaker: ChatSpeaker? = null
 
+    /** The one chat speaker, made when first needed. Locked: Twitch chat, AltStream chat and support can ask at once. */
+    @Synchronized private fun chatSpeaker(): ChatSpeaker = speaker ?: ChatSpeaker(this).also { speaker = it }
+
     /** Reads [m] into the streamer's headphones if Settings › Twitch › Read chat aloud says so (and headphones are on). */
     private fun readAloudMode(): ReadAloud =
         ReadAloud.entries.firstOrNull { it.name == getSharedPreferences("settings", MODE_PRIVATE).getString("read_aloud", null) } ?: ReadAloud.OFF
@@ -780,20 +1000,50 @@ class StreamService : Service() {
         val mode = readAloudMode()
         if (!ChatSpeechText.shouldRead(m, mode, isCommand)) return
         val text = ChatSpeechText.utterance(m) ?: return
-        val s = speaker ?: ChatSpeaker(this).also { speaker = it }
-        s.say(text)
+        chatSpeaker().say(text)
     }
 
     /**
-     * An alert reaching viewers, told to the streamer, who is usually looking at the camera, not the phone: a firm buzz
-     * from here, so it's felt whatever is on screen (another app, the Pocket screen), and the sentence read aloud
-     * when chat is. The Live screen also puts it in the notice line. On the first real stream a 5-sub gift went
-     * unnoticed: the only cue was two faint ticks, and only while the Live screen was up.
+     * Support arriving, told to the streamer at once, who is usually looking at the camera, not the phone: into the
+     * Support list and the on-screen chat, a buzz from here (felt whatever is on screen: another app, the Pocket screen)
+     * and the sentence read aloud when chat is. It doesn't wait for the card's turn on stream, or for a card at all:
+     * a held, filtered or turned-off alert is still listed. Buzzes for what shows on stream, every channel points
+     * redemption (they often ask for something), and big moments, which get the longer buzz; a hype train its own.
+     * On the first real stream a 5-sub gift went unnoticed, and later a whole hype train. Main thread.
      */
-    private fun tellStreamer(card: AlertCard) {
-        app.irlsupreme.ui.theme.FbHaptics.play(this, app.irlsupreme.ui.theme.HapticPattern.ALERT)
-        if (readAloudMode() == ReadAloud.OFF) return
-        (speaker ?: ChatSpeaker(this).also { speaker = it }).say(card.spoken)
+    private fun onAlertArrived(a: app.irlsupreme.twitch.TwitchAlert) {
+        if (!live) return
+        val kind = AlertKind.of(a)
+        val o = AlertOptionsStore.state(this).value.of(kind)
+        val shows = SampleAlert.isSample(a) || AlertFilter.verdict(a, o) == AlertVerdict.SHOW
+        val big = AlertFilter.isBig(a, o)
+        val entry = SupportWords.entry(a, big, System.currentTimeMillis())
+        SupportLog.add(entry)
+        ChatFeed.addSupport(entry)
+        val hype = a as? app.irlsupreme.twitch.TwitchAlert.HypeTrain
+        // The kind only: who sent it stays out of the log.
+        sessionLog?.line(
+            if (hype != null) "hype train: " + when (hype.phase) {
+                app.irlsupreme.twitch.HypePhase.BEGIN -> "started at level ${hype.level}"
+                app.irlsupreme.twitch.HypePhase.LEVEL -> "reached level ${hype.level}"
+                app.irlsupreme.twitch.HypePhase.END -> "ended at level ${hype.level}"
+            }
+            else "support: ${kind.name.lowercase()}" + (if (big) " (big)" else "") + (if (shows) "" else " (not shown on stream)"),
+        )
+        if (shows || big || kind == AlertKind.REWARD || hype != null) {
+            val pattern = when {
+                hype != null && hype.phase != app.irlsupreme.twitch.HypePhase.END -> app.irlsupreme.ui.theme.HapticPattern.HYPE_TRAIN
+                big -> app.irlsupreme.ui.theme.HapticPattern.ALERT_BIG
+                else -> app.irlsupreme.ui.theme.HapticPattern.ALERT
+            }
+            app.irlsupreme.ui.theme.FbHaptics.play(this, pattern)
+            if (readAloudMode() != ReadAloud.OFF) chatSpeaker().say("${entry.name} ${entry.did}")
+        }
+        if (entry.thanksFor != null && !SampleAlert.isSample(a) && ThankSettings.auto(this)) SupportLog.thank(entry.id)
+        // A raider is someone to raid back one day.
+        if (a is app.irlsupreme.twitch.TwitchAlert.Raid && !SampleAlert.isSample(a) && a.userId != null && a.login != null) {
+            RaidFriends.remember(this, RaidTarget(a.userId!!, a.login!!, a.user))
+        }
     }
 
     // --- Viewer TTS ---------------------------------------------------------------------------------------------------
@@ -1096,7 +1346,6 @@ class StreamService : Service() {
         try {
             delay(enterMs)
             AlertQueue.show(card) // fully revealed: the Live screen announces it now
-            tellStreamer(card)
             sayAlert(alert, card)
             delay(card.dwellMs)
         } finally {
@@ -1256,12 +1505,16 @@ class StreamService : Service() {
         stopHotspot()
         overlayJob?.cancel(); overlayJob = null
         alertJob?.cancel(); alertJob = null
+        AlertQueue.onPosted = null
+        HypeTrainNow.clear()
+        AdBreaks.clear()
         stopTts()
         tipsJob?.cancel(); tipsJob = null
-        speaker?.shutdown(); speaker = null
+        synchronized(this) { speaker?.shutdown(); speaker = null }
         remoteJob?.cancel(); remoteJob = null
         AlertQueue.clear()
         twitchJob?.cancel(); twitchJob = null
+        altStreamJob?.cancel(); altStreamJob = null
         ChatFeed.clear()
         logJob?.cancel(); logJob = null
         eventsJob?.cancel(); eventsJob = null
@@ -1289,6 +1542,7 @@ class StreamService : Service() {
         val now = System.currentTimeMillis()
         val screenOffMs = screenOffTime.totalMs(now)
         val pocketMs = pocketTime.totalMs(now)
+        SessionStore(this).saveSupport(SupportSummary.of(SupportLog.entries.value), RaidState.recapLine())
         stopSideFeatures()
         engineExec.execute {
             if (reason.deliberate) tellServerEnded(log)
@@ -1405,6 +1659,8 @@ class StreamService : Service() {
         private const val TTS_GAP_MS = 600L
         /** A thank-you starts this long after its card is in, once the chime has landed. */
         private const val ALERT_SAY_DELAY_MS = 900L
+        /** Between thank-yous sent to chat. */
+        private const val THANKS_GAP_MS = 2_000L
         /**
          * Settling viewer TTS on Twitch (refunds, pausing the reward) as a stream ends: short calls that must outlive
          * the service's own scope, which is cancelled when it's destroyed.
@@ -1533,7 +1789,7 @@ internal class HintCooldown(private val windowMs: Long = 10_000) {
 internal fun subscriptionWords(s: SubscriptionStatus): String = when (s) {
     SubscriptionStatus.Pending -> "being set up"
     SubscriptionStatus.Active -> "on"
-    SubscriptionStatus.NeedsSignIn -> "off: this Twitch sign-in can't see followers (sign in again)"
+    SubscriptionStatus.NeedsSignIn -> "off: this Twitch sign-in doesn't allow it (sign in again)"
     is SubscriptionStatus.Failed -> "off: Twitch refused (${s.reason.take(120)})"
 }
 

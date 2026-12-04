@@ -25,6 +25,15 @@ class ChatSpeechTextTest {
         assertFalse("shared chat", ChatSpeechText.shouldRead(msg("hi", source = "99"), ReadAloud.EVERYONE, false))
     }
 
+    @Test fun `the same rule for chat that isn't Twitch's`() {
+        assertTrue(ChatSpeechText.shouldRead("hi", ReadAloud.EVERYONE, false, fromStreamer = false, trusted = false))
+        assertFalse(ChatSpeechText.shouldRead("hi", ReadAloud.TRUSTED, false, fromStreamer = false, trusted = false))
+        assertTrue(ChatSpeechText.shouldRead("hi", ReadAloud.TRUSTED, false, fromStreamer = false, trusted = true))
+        assertFalse("your own", ChatSpeechText.shouldRead("hi", ReadAloud.EVERYONE, false, fromStreamer = true, trusted = true))
+        assertFalse("bot commands", ChatSpeechText.shouldRead("!so x", ReadAloud.EVERYONE, false, fromStreamer = false, trusted = true))
+        assertEquals("Kit says hello", ChatSpeechText.utterance("Kit", "hello", null))
+    }
+
     @Test fun `what gets said`() {
         assertEquals("Sam says this view is unreal", ChatSpeechText.utterance(msg("this view is unreal")))
         assertEquals("Sam says look at a link now", ChatSpeechText.utterance(msg("look at https://example.com/x?y=1 now")))

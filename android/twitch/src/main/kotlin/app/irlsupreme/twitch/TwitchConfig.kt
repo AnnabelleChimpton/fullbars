@@ -46,6 +46,18 @@ data class TwitchConfig(
         const val SCOPE_MANAGE_REDEMPTIONS = "channel:manage:redemptions"
         /** Read the channel's blocked terms (Get Blocked Terms), so viewer TTS never says them. */
         const val SCOPE_READ_BLOCKED_TERMS = "moderator:read:blocked_terms"
+        /** Start and cancel a raid (Start a raid / Cancel a raid): raiding out from the live screen or by `!raid`. */
+        const val SCOPE_MANAGE_RAIDS = "channel:manage:raids"
+        /** Live channels the streamer follows (Get Followed Streams): the raid picker's list. */
+        const val SCOPE_READ_FOLLOWS = "user:read:follows"
+        /** Hype trains via EventSub `channel.hype_train.*` v2. */
+        const val SCOPE_READ_HYPE_TRAIN = "channel:read:hype_train"
+        /** Cheers, Power-ups and Custom Power-ups via EventSub `channel.bits.use`. */
+        const val SCOPE_READ_BITS = "bits:read"
+        /** Ad breaks via EventSub `channel.ad_break.begin`, so the streamer knows viewers are away. */
+        const val SCOPE_READ_ADS = "channel:read:ads"
+        /** Twitch's own shoutout (Send a Shoutout): the Shout out button for whoever raided in. */
+        const val SCOPE_MANAGE_SHOUTOUTS = "moderator:manage:shoutouts"
 
         val DEFAULT_SCOPES: List<String> = listOf(
             SCOPE_READ_STREAM_KEY,
@@ -55,6 +67,12 @@ data class TwitchConfig(
             SCOPE_READ_FOLLOWERS,
             SCOPE_MANAGE_REDEMPTIONS,
             SCOPE_READ_BLOCKED_TERMS,
+            SCOPE_MANAGE_RAIDS,
+            SCOPE_READ_FOLLOWS,
+            SCOPE_READ_HYPE_TRAIN,
+            SCOPE_READ_BITS,
+            SCOPE_READ_ADS,
+            SCOPE_MANAGE_SHOUTOUTS,
         )
 
         /** Config using the client ID baked in at build time from local.properties `twitch.clientId`. */

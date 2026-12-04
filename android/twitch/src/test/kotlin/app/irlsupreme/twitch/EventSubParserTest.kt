@@ -57,6 +57,8 @@ class EventSubParserTest {
                 user = "Cooler_User",
                 userLogin = "cooler_user",
                 text = "deep: hello chat",
+                rewardTitle = "Make me talk",
+                cost = 500,
             ),
             EventSubParser.parseRedemption(n.event),
         )
@@ -66,7 +68,7 @@ class EventSubParserTest {
         val event = kotlinx.serialization.json.Json.parseToJsonElement(
             """{"id":"x","user_id":"9","user_login":"quiet_one","user_input":"","status":"unfulfilled","reward":{"id":"rw","title":"t","cost":1,"prompt":""}}""",
         ) as kotlinx.serialization.json.JsonObject
-        assertEquals(Redemption("x", "rw", "quiet_one", "quiet_one", ""), EventSubParser.parseRedemption(event))
+        assertEquals(Redemption("x", "rw", "quiet_one", "quiet_one", "", "t", 1), EventSubParser.parseRedemption(event))
     }
 
     @Test(expected = TwitchException.Protocol::class)

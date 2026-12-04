@@ -111,5 +111,28 @@ class TwitchClient(
         helix.getBlockedTerms(token, id, id)
     }
 
+    /** Queues a raid from the signed-in channel to [toId] (scope channel:manage:raids). See [HelixClient.startRaid]. */
+    suspend fun startRaid(toId: String) = session.withToken { token -> helix.startRaid(token, userId(token), toId) }
+
+    /** Cancels the signed-in channel's pending raid; false when there was none. */
+    suspend fun cancelRaid(): Boolean = session.withToken { token -> helix.cancelRaid(token, userId(token)) }
+
+    /** Live channels the signed-in user follows (scope user:read:follows), most viewers first. */
+    suspend fun followedLiveChannels(): List<LiveChannel> = session.withToken { token ->
+        helix.getFollowedStreams(token, userId(token)).sortedByDescending { it.viewers ?: 0 }
+    }
+
+    /** Live channels matching [query], for the raid picker's search. */
+    suspend fun searchLiveChannels(query: String): List<LiveChannel> = session.withToken { token -> helix.searchLiveChannels(token, query) }
+
+    /** Twitch's own shoutout for [toId] in the signed-in channel (scope moderator:manage:shoutouts). */
+    suspend fun shoutout(toId: String) = session.withToken { token -> val id = userId(token); helix.sendShoutout(token, id, toId, id) }
+
+    /** Which of [userIds] are live now. */
+    suspend fun liveChannels(userIds: List<String>): List<LiveChannel> = session.withToken { token -> helix.getLiveStreams(token, userIds) }
+
+    /** The user with [login], or null when there's none. */
+    suspend fun userByLogin(login: String): TwitchUser? = session.withToken { token -> helix.getUsersByLogin(token, listOf(login)).firstOrNull() }
+
     private suspend fun userId(token: TwitchToken): String = token.userId ?: helix.getCurrentUser(token).id
 }

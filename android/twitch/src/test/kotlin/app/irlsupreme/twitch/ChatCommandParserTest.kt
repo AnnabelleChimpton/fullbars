@@ -120,4 +120,13 @@ class ChatCommandParserTest {
         assertEquals(CommandResult.NotAllowed("modperson"), parse("!scene lunch", policy = CommandPolicy(allowModerators = false)))
         assertTrue(ChatCommandParser.help().any { it.usage.startsWith("!scene") })
     }
+
+    @Test fun raidAndUnraid() {
+        assertEquals(CommandResult.Accepted(ChatCommand.Raid("somestreamer"), "modperson"), parse("!raid @SomeStreamer"))
+        assertEquals(CommandResult.Accepted(ChatCommand.Unraid, "modperson"), parse("!unraid"))
+        assertTrue(parse("!raid") is CommandResult.Invalid)
+        assertTrue(parse("!raid two words") is CommandResult.Invalid)
+        assertTrue(parse("!raid not-a-login!") is CommandResult.Invalid)
+        assertTrue(parse("!raid someone", viewer) is CommandResult.NotAllowed)
+    }
 }

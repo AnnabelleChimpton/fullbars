@@ -9,6 +9,7 @@ import app.irlsupreme.twitch.TwitchToken
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /** Twitch tokens in the Keystore-encrypted [SecretStore]; never logged. */
 class SecretTokenStore(private val secrets: SecretStore) : TokenStore {
@@ -43,7 +44,20 @@ data class ChatLine(
     val fragments: List<app.irlsupreme.twitch.ChatFragment> = emptyList(),
     /** A Twitch notice in words that follow the name ("watched 12 streams in a row"); [text] is then optional. */
     val notice: String? = null,
+    /**
+     * Support (a sub, a gift, bits, a reward...), put in chat by the app rather than typed: highlighted on the phone,
+     * and left out of the stream's chat, where viewers already see its alert.
+     */
+    val support: Boolean = false,
+    /** Whose chat it came from. Lines from anywhere but Twitch carry the platform's name as a small mark. */
+    val platform: ChatPlatform = ChatPlatform.TWITCH,
 )
+
+/** Where a [ChatLine] was said. [mark]: the small label in front of the name, none for Twitch, the home chat. */
+enum class ChatPlatform(val mark: String?) {
+    TWITCH(null),
+    ALTSTREAM("AltStream"),
+}
 
 /** Where a [ChatLine]'s notice ends and its message starts, when it has both. */
 const val CHAT_NOTICE_SEPARATOR = " · "
@@ -63,15 +77,38 @@ object ChatFeed {
     /** Short chat connection status ("Chat connected", "Chat reconnecting…"), null when not using Twitch. */
     val status: StateFlow<String?> = _status.asStateFlow()
 
+    private val _altStreamStatus = MutableStateFlow<String?>(null)
+    /** AltStream chat's own status, null when not reading it. */
+    val altStreamStatus: StateFlow<String?> = _altStreamStatus.asStateFlow()
+
     fun add(m: ChatMessage, isCommand: Boolean) {
         m.fragments.forEach { if (it is app.irlsupreme.twitch.ChatFragment.Emote) EmoteCache.request(it.id) }
-        _lines.value = (_lines.value + ChatLine(m.messageId, m.chatterDisplayName, m.color, m.text, isCommand, fragments = m.fragments, notice = m.notice)).takeLast(KEEP)
+        _lines.update { (it + ChatLine(m.messageId, m.chatterDisplayName, m.color, m.text, isCommand, fragments = m.fragments, notice = m.notice)).takeLast(KEEP) }
     }
+
+    /** [e] as a highlighted line: the name, what they did, and their message if any. */
+    fun addSupport(e: SupportEntry) {
+        _lines.update { (it + ChatLine("support-${e.id}", e.name, null, e.message.orEmpty(), isCommand = false, notice = e.did, support = true)).takeLast(KEEP) }
+    }
+
+    /** A line from another platform's chat (AltStream), unless one with its id is already here. */
+    fun addLine(l: ChatLine) {
+        _lines.update { lines -> if (lines.any { it.id == l.id }) lines else (lines + l).takeLast(KEEP) }
+    }
+
+    /** A message a mod deleted. */
+    fun remove(id: String) = _lines.update { lines -> lines.filterNot { it.id == id } }
+
+    /** A mod cleared [platform]'s chat: its lines go, the rest stay. */
+    fun clear(platform: ChatPlatform) = _lines.update { lines -> lines.filterNot { it.platform == platform } }
+
+    fun setAltStreamStatus(s: String?) { _altStreamStatus.value = s }
 
     fun setStatus(s: String?) { _status.value = s }
 
     fun clear() {
         _lines.value = emptyList()
         _status.value = null
+        _altStreamStatus.value = null
     }
 }

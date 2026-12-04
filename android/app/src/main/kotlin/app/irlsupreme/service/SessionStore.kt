@@ -55,6 +55,20 @@ class SessionStore(private val context: Context) {
         )
     }
 
+    /** This stream's support and how it ended (a raid), for the recap; null or empty clears it. */
+    fun saveSupport(summary: SupportSummary?, raid: String?) {
+        prefs.edit().apply {
+            if (summary == null || summary.isEmpty) remove(SUPPORT) else putString(SUPPORT, summary.encode())
+            if (raid.isNullOrBlank()) remove(RAID) else putString(RAID, raid)
+        }.apply()
+    }
+
+    /** The last stream's support, for the recap. */
+    fun support(): SupportSummary? = SupportSummary.decode(prefs.getString(SUPPORT, null))
+
+    /** How the last stream ended, if it ended with a raid ("Raided Sam with 34 viewers"). */
+    fun raidLine(): String? = prefs.getString(RAID, null)
+
     fun dismissSummary() = prefs.edit().putBoolean("s_seen", true).apply()
 
     /**
@@ -121,5 +135,7 @@ class SessionStore(private val context: Context) {
     private companion object {
         const val LIVE = "live_intent"
         const val STARTED = "started_at"
+        const val SUPPORT = "s_support"
+        const val RAID = "s_raid"
     }
 }

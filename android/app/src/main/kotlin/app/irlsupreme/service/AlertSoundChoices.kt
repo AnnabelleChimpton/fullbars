@@ -43,7 +43,8 @@ object AlertSoundRules {
     /** The built-in chime each kind has always had. */
     fun chimeFor(kind: AlertKind): AlertSounds.Style = when (kind) {
         AlertKind.FOLLOW -> AlertSounds.Style.SOFT
-        AlertKind.RAID -> AlertSounds.Style.BIG
+        AlertKind.RAID, AlertKind.HYPE_TRAIN -> AlertSounds.Style.BIG
+        AlertKind.REWARD -> AlertSounds.Style.SOFT
         else -> AlertSounds.Style.BRIGHT
     }
 

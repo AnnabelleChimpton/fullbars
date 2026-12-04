@@ -173,7 +173,7 @@ object OverlayLayout {
 
     /** The chat lines to show: newest last, no mod commands, nothing older than [maxAgeMs], at most [max]. */
     fun visibleChat(lines: List<ChatLine>, nowMs: Long, maxAgeMs: Long = CHAT_MAX_AGE_MS, max: Int = CHAT_MAX_LINES): List<ChatLine> =
-        lines.filter { !it.isCommand && nowMs - it.atMs <= maxAgeMs }.takeLast(max)
+        lines.filter { !it.isCommand && !it.support && nowMs - it.atMs <= maxAgeMs }.takeLast(max)
 
     const val CHAT_MAX_AGE_MS = 60_000L
     const val CHAT_MAX_LINES = 6

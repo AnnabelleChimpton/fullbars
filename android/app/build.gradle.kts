@@ -110,6 +110,8 @@ dependencies {
     implementation(libs.core.ktx)
     implementation(libs.coroutines.android)
     implementation(libs.okhttp) // BRB server control API (pinned TLS)
+    implementation(libs.serialization.json) // AltStream chat's JSON (already in the twitch module)
     implementation(libs.zxing.embedded) // pairing QR scanner (Apache-2.0, no Play services)
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver) // AltStream chat reader tests
 }

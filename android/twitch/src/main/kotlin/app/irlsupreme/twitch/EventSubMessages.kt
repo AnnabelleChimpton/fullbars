@@ -77,9 +77,11 @@ data class ChatMessage(
 }
 
 /**
- * Something worth an on-stream alert. From `channel.chat.notification` (subs, resubs, gift subs, raids: all with
- * the chat scope Fullbars already has), cheers in `channel.chat.message`, and `channel.follow` v2 (needs
- * moderator:read:followers). [id] is Twitch's message id, for de-duplication.
+ * Something a viewer gave or did, worth telling the streamer about and maybe an on-stream alert. From
+ * `channel.chat.notification` (subs, resubs, upgrades, gift subs, pay-it-forwards, raids, charity donations: all with
+ * the chat scope Fullbars already has), `channel.bits.use` (cheers, Power-ups; needs bits:read) or cheers in
+ * `channel.chat.message` without it, `channel.follow` v2 (needs moderator:read:followers), `channel.hype_train.*` v2,
+ * and channel points redemptions. [id] is Twitch's message id, for de-duplication.
  */
 sealed interface TwitchAlert {
     val id: String
@@ -89,7 +91,7 @@ sealed interface TwitchAlert {
     data class Follow(override val id: String, override val user: String) : TwitchAlert
     /**
      * [tier]: "1000", "2000", "3000" (or Prime); [months]: cumulative, when Twitch says (resubs). [message]: what the
-     * viewer wrote with it, when they wrote something.
+     * viewer wrote with it, when they wrote something. [upgrade]: a gifted or Prime sub turned into a paid one.
      */
     data class Sub(
         override val id: String,
@@ -98,15 +100,70 @@ sealed interface TwitchAlert {
         val prime: Boolean,
         val months: Int?,
         val message: String? = null,
+        val upgrade: Boolean = false,
     ) : TwitchAlert
-    /** One person gifting [count] subs (a batch shows once, not once per recipient). */
+    /** One person gifting [count] subs (a batch shows once, not once per recipient; a pay-it-forward is one). */
     data class GiftSubs(override val id: String, override val user: String, val count: Int, val tier: String) : TwitchAlert
-    data class Raid(override val id: String, override val user: String, val viewers: Int) : TwitchAlert
+    /** [userId] / [login]: the raider's channel, when Twitch says, so they can be raided back. */
+    data class Raid(
+        override val id: String,
+        override val user: String,
+        val viewers: Int,
+        val userId: String? = null,
+        val login: String? = null,
+    ) : TwitchAlert
     /** [message]: the words cheered with, without the Cheer100-style tokens; null when there are none. */
     data class Cheer(override val id: String, override val user: String, val bits: Int, val message: String? = null) : TwitchAlert
     /** A tip through StreamElements or Streamlabs ([TipsClient]); [amount] is ready to show ("$4.20"). */
     data class Tip(override val id: String, override val user: String, val amount: String) : TwitchAlert
+    /**
+     * A Power-up bought with Bits: [what] in words that follow "used" ("a giant emote", "a message effect", "an
+     * on-screen celebration", or a Custom Power-up's title). [message]: the viewer's words, when there are some.
+     */
+    data class PowerUp(override val id: String, override val user: String, val bits: Int, val what: String, val message: String? = null) : TwitchAlert
+    /** A donation to the channel's charity campaign; [amount] is ready to show ("$10.00"). */
+    data class Charity(override val id: String, override val user: String, val amount: String, val charity: String? = null) : TwitchAlert
+    /**
+     * A hype train starting, reaching a new [level], or ending. [user] is its top contributor, or "Chat" when Twitch
+     * names nobody. [total]: points so far (Bits count 1 each, subs 500/1000/2500 by tier).
+     */
+    data class HypeTrain(override val id: String, override val user: String, val level: Int, val phase: HypePhase, val total: Int) : TwitchAlert
+    /**
+     * A channel points redemption of one of the channel's rewards (not Fullbars' viewer TTS reward), or one of
+     * Twitch's own (a highlighted message, an emote unlock). [cost] in channel points, 0 when unknown. [text]: what the
+     * viewer typed, when the reward asks for something.
+     */
+    data class Reward(override val id: String, override val user: String, val title: String, val cost: Int, val text: String? = null) : TwitchAlert
 }
+
+enum class HypePhase { BEGIN, LEVEL, END }
+
+/**
+ * A hype train as Twitch last described it (`channel.hype_train.begin/progress/end` v2). [progress] of [goal] points
+ * toward the next level; [expiresAt] (ISO-8601) when it runs out unless someone adds to it, null once [ended].
+ * [kind]: regular, treasure, golden_kappa or mythic. [shared]: running across several channels in a Shared Chat.
+ */
+data class HypeTrainState(
+    val id: String,
+    val level: Int,
+    val progress: Int,
+    val goal: Int,
+    val total: Int,
+    val expiresAt: String?,
+    val kind: String,
+    val shared: Boolean,
+    val top: List<HypeContributor>,
+    val ended: Boolean = false,
+)
+
+/** One of a hype train's top contributors: [type] bits, subscription or other; [total] in points. */
+data class HypeContributor(val name: String, val type: String, val total: Int)
+
+/** The streamer's own raid going out (`channel.raid` from their channel): [viewers] went to [toName]. */
+data class RaidSent(val toId: String, val toLogin: String, val toName: String, val viewers: Int)
+
+/** An ad break starting on the channel (`channel.ad_break.begin`), [durationSeconds] long. */
+data class AdBreak(val durationSeconds: Int, val automatic: Boolean)
 
 /**
  * A viewer redeeming Fullbars' channel points reward (`channel.channel_points_custom_reward_redemption.add`).
@@ -119,6 +176,8 @@ data class Redemption(
     val user: String,
     val userLogin: String,
     val text: String,
+    val rewardTitle: String = "",
+    val cost: Int = 0,
 )
 
 /** Parsed EventSub WebSocket frame (https://dev.twitch.tv/docs/eventsub/handling-websocket-events/). */
@@ -195,7 +254,14 @@ internal object EventSubParser {
             "resub" -> e.resub?.let { TwitchAlert.Sub(messageId, who, it.subTier ?: "1000", it.isPrime == true, it.cumulativeMonths, said) }
             "community_sub_gift" -> e.communitySubGift?.let { TwitchAlert.GiftSubs(messageId, who, it.total ?: 1, it.subTier ?: "1000") }
             "sub_gift" -> e.subGift?.takeIf { it.communityGiftId.isNullOrEmpty() }?.let { TwitchAlert.GiftSubs(messageId, who, 1, it.subTier ?: "1000") }
-            "raid" -> e.raid?.let { TwitchAlert.Raid(messageId, it.userName ?: who, it.viewerCount ?: 0) }
+            "raid" -> e.raid?.let { TwitchAlert.Raid(messageId, it.userName ?: who, it.viewerCount ?: 0, it.userId?.ifBlank { null }, it.userLogin?.ifBlank { null }) }
+            "gift_paid_upgrade" -> TwitchAlert.Sub(messageId, who, "1000", prime = false, months = null, message = said, upgrade = true)
+            "prime_paid_upgrade" -> TwitchAlert.Sub(messageId, who, e.primePaidUpgrade?.subTier ?: "1000", prime = false, months = null, message = said, upgrade = true)
+            "pay_it_forward" -> TwitchAlert.GiftSubs(messageId, who, 1, "1000")
+            "charity_donation" -> e.charityDonation?.let { d ->
+                val amount = d.amount?.let { money(it.value, it.decimalPlaces ?: it.decimalPlace ?: 2, it.currency) } ?: return null
+                TwitchAlert.Charity(messageId, who, amount, d.charityName?.ifBlank { null })
+            }
             else -> null
         }
     }
@@ -208,6 +274,7 @@ internal object EventSubParser {
         val e = decodeOrThrow("channel.chat.notification event") { TwitchJson.decodeFromJsonElement(ChatNotificationDto.serializer(), event) }
         val notice = when (e.noticeType) {
             "watch_streak" -> e.watchStreak?.streakCount?.takeIf { it > 0 }?.let { "watched $it streams in a row" } ?: "shared a watch streak"
+            "bits_badge_tier" -> e.bitsBadgeTier?.tier?.takeIf { it > 0 }?.let { "unlocked the ${"%,d".format(java.util.Locale.US, it)} Bits badge" } ?: return null
             else -> return null
         }
         val login = e.chatterUserLogin ?: return null
@@ -238,6 +305,8 @@ internal object EventSubParser {
             user = e.userName ?: e.userLogin,
             userLogin = e.userLogin,
             text = e.userInput.orEmpty().trim(),
+            rewardTitle = e.reward.title.orEmpty(),
+            cost = e.reward.cost ?: 0,
         )
     }
 
@@ -245,6 +314,89 @@ internal object EventSubParser {
         val e = decodeOrThrow("channel.follow event") { TwitchJson.decodeFromJsonElement(FollowDto.serializer(), event) }
         return TwitchAlert.Follow(messageId, e.userName)
     }
+
+    /**
+     * A `channel.bits.use` event: a cheer, a Power-up or a Custom Power-up. Null for kinds this client doesn't know
+     * (Twitch adds them now and then).
+     */
+    fun parseBitsUse(messageId: String, event: JsonObject): TwitchAlert? {
+        val e = decodeOrThrow("channel.bits.use event") { TwitchJson.decodeFromJsonElement(BitsUseDto.serializer(), event) }
+        val who = e.userName?.ifBlank { null } ?: e.userLogin?.ifBlank { null } ?: "Anonymous"
+        val words = e.message?.let { cheerWords(it) }
+        return when (e.type) {
+            "cheer" -> TwitchAlert.Cheer(messageId, who, e.bits, words)
+            "power_up" -> TwitchAlert.PowerUp(messageId, who, e.bits, powerUpWords(e.powerUp?.type), words)
+            "custom_power_up" -> TwitchAlert.PowerUp(messageId, who, e.bits, e.customPowerUp?.title?.ifBlank { null } ?: "a Power-up", words)
+            else -> null
+        }
+    }
+
+    /** A hype train event (begin, progress or end, all v2) as its current state. */
+    fun parseHypeTrain(event: JsonObject, ended: Boolean): HypeTrainState {
+        val e = decodeOrThrow("hype train event") { TwitchJson.decodeFromJsonElement(HypeTrainDto.serializer(), event) }
+        return HypeTrainState(
+            id = e.id,
+            level = e.level.coerceAtLeast(1),
+            progress = e.progress ?: 0,
+            goal = e.goal ?: 0,
+            total = e.total,
+            expiresAt = if (ended) null else e.expiresAt?.ifBlank { null },
+            kind = e.type?.ifBlank { null } ?: "regular",
+            shared = e.isSharedTrain == true,
+            top = e.topContributions.orEmpty().map { HypeContributor(it.userName?.ifBlank { null } ?: it.userLogin.orEmpty(), it.type.orEmpty(), it.total) },
+            ended = ended,
+        )
+    }
+
+    /** A `channel.raid` event from the streamer's own channel: their raid went. */
+    fun parseRaidOut(event: JsonObject): RaidSent {
+        val e = decodeOrThrow("channel.raid event") { TwitchJson.decodeFromJsonElement(RaidEventDto.serializer(), event) }
+        return RaidSent(e.toId, e.toLogin, e.toName?.ifBlank { null } ?: e.toLogin, e.viewers)
+    }
+
+    fun parseAdBreak(event: JsonObject): AdBreak {
+        val e = decodeOrThrow("channel.ad_break.begin event") { TwitchJson.decodeFromJsonElement(AdBreakDto.serializer(), event) }
+        return AdBreak(e.durationSeconds, e.isAutomatic == true)
+    }
+
+    /**
+     * A `channel.channel_points_automatic_reward_redemption.add` v2 event (Twitch's own channel points rewards: a
+     * highlighted message, an emote unlock) as a [TwitchAlert.Reward].
+     */
+    fun parseAutomaticReward(messageId: String, event: JsonObject): TwitchAlert.Reward {
+        val e = decodeOrThrow("automatic reward event") { TwitchJson.decodeFromJsonElement(AutomaticRewardDto.serializer(), event) }
+        val title = when (e.reward?.type) {
+            "send_highlighted_message" -> "Highlight my message"
+            "single_message_bypass_sub_mode" -> "Message in sub-only mode"
+            "random_sub_emote_unlock" -> "Unlock a random emote"
+            "chosen_sub_emote_unlock" -> "Unlock an emote"
+            "chosen_modified_sub_emote_unlock" -> "Unlock a modified emote"
+            else -> "A channel points reward"
+        }
+        return TwitchAlert.Reward(
+            e.id ?: messageId, e.userName?.ifBlank { null } ?: e.userLogin.orEmpty(), title, e.reward?.channelPoints ?: 0,
+            e.message?.text?.trim()?.ifEmpty { null },
+        )
+    }
+}
+
+/** A Power-up's kind in words that follow "used". */
+internal fun powerUpWords(type: String?): String = when (type) {
+    "gigantify_an_emote" -> "a giant emote"
+    "message_effect" -> "a message effect"
+    "celebration" -> "an on-screen celebration"
+    else -> "a Power-up"
+}
+
+/** [value] in the currency's smallest units with [decimals] places, ready to show: "$10.00", "€5.00", "12.50 XYZ". */
+internal fun money(value: Long, decimals: Int, currency: String?): String {
+    val amount = java.math.BigDecimal.valueOf(value, decimals.coerceIn(0, 6))
+    val code = currency?.trim()?.uppercase()?.takeIf { it.length == 3 } ?: return amount.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString()
+    return runCatching {
+        val f = java.text.NumberFormat.getCurrencyInstance(java.util.Locale.US)
+        f.currency = java.util.Currency.getInstance(code)
+        f.format(amount)
+    }.getOrElse { "${amount.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString()} $code" }
 }
 
 @Serializable
@@ -322,7 +474,89 @@ internal data class ChatNotificationDto(
     @SerialName("sub_gift") val subGift: SubGiftDto? = null,
     @SerialName("community_sub_gift") val communitySubGift: CommunitySubGiftDto? = null,
     val raid: RaidDto? = null,
+    @SerialName("prime_paid_upgrade") val primePaidUpgrade: SubDto? = null,
+    @SerialName("charity_donation") val charityDonation: CharityDonationDto? = null,
+    @SerialName("bits_badge_tier") val bitsBadgeTier: BitsBadgeTierDto? = null,
 )
+
+@Serializable
+internal data class CharityDonationDto(@SerialName("charity_name") val charityName: String? = null, val amount: AmountDto? = null)
+
+/** Twitch spells the places both ways: decimal_place in chat notifications, decimal_places in charity events. */
+@Serializable
+internal data class AmountDto(
+    val value: Long = 0,
+    @SerialName("decimal_place") val decimalPlace: Int? = null,
+    @SerialName("decimal_places") val decimalPlaces: Int? = null,
+    val currency: String? = null,
+)
+
+@Serializable
+internal data class BitsBadgeTierDto(val tier: Int? = null)
+
+@Serializable
+internal data class BitsUseDto(
+    @SerialName("user_login") val userLogin: String? = null,
+    @SerialName("user_name") val userName: String? = null,
+    val bits: Int = 0,
+    val type: String = "",
+    val message: ChatTextDto? = null,
+    @SerialName("power_up") val powerUp: PowerUpDto? = null,
+    @SerialName("custom_power_up") val customPowerUp: CustomPowerUpDto? = null,
+)
+
+@Serializable
+internal data class PowerUpDto(val type: String? = null)
+
+@Serializable
+internal data class CustomPowerUpDto(val title: String? = null)
+
+@Serializable
+internal data class HypeTrainDto(
+    val id: String,
+    val level: Int = 1,
+    val total: Int = 0,
+    val progress: Int? = null,
+    val goal: Int? = null,
+    @SerialName("expires_at") val expiresAt: String? = null,
+    val type: String? = null,
+    @SerialName("is_shared_train") val isSharedTrain: Boolean? = null,
+    @SerialName("top_contributions") val topContributions: List<HypeContributionDto>? = null,
+)
+
+@Serializable
+internal data class HypeContributionDto(
+    @SerialName("user_login") val userLogin: String? = null,
+    @SerialName("user_name") val userName: String? = null,
+    val type: String? = null,
+    val total: Int = 0,
+)
+
+@Serializable
+internal data class RaidEventDto(
+    @SerialName("to_broadcaster_user_id") val toId: String,
+    @SerialName("to_broadcaster_user_login") val toLogin: String,
+    @SerialName("to_broadcaster_user_name") val toName: String? = null,
+    val viewers: Int = 0,
+)
+
+@Serializable
+internal data class AdBreakDto(
+    @SerialName("duration_seconds") val durationSeconds: Int = 0,
+    @SerialName("is_automatic") val isAutomatic: Boolean? = null,
+)
+
+@Serializable
+internal data class AutomaticRewardDto(
+    val id: String? = null,
+    @SerialName("user_login") val userLogin: String? = null,
+    @SerialName("user_name") val userName: String? = null,
+    val reward: AutomaticRewardInfoDto? = null,
+    val message: ChatTextDto? = null,
+)
+
+@Serializable
+internal data class AutomaticRewardInfoDto(val type: String? = null, @SerialName("channel_points") val channelPoints: Int? = null)
 
 @Serializable
 internal data class SubDto(@SerialName("sub_tier") val subTier: String? = null, @SerialName("is_prime") val isPrime: Boolean? = null)
@@ -341,7 +575,12 @@ internal data class SubGiftDto(@SerialName("sub_tier") val subTier: String? = nu
 internal data class CommunitySubGiftDto(val total: Int? = null, @SerialName("sub_tier") val subTier: String? = null)
 
 @Serializable
-internal data class RaidDto(@SerialName("user_name") val userName: String? = null, @SerialName("viewer_count") val viewerCount: Int? = null)
+internal data class RaidDto(
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("user_login") val userLogin: String? = null,
+    @SerialName("user_name") val userName: String? = null,
+    @SerialName("viewer_count") val viewerCount: Int? = null,
+)
 
 @Serializable
 internal data class WatchStreakDto(
@@ -360,7 +599,7 @@ internal data class RedemptionDto(
 )
 
 @Serializable
-internal data class RedemptionRewardDto(val id: String)
+internal data class RedemptionRewardDto(val id: String, val title: String? = null, val cost: Int? = null)
 
 @Serializable
 internal data class FollowDto(@SerialName("user_name") val userName: String)

@@ -598,6 +598,8 @@ fun TwitchPage(c: SetupController, nav: Navigator) = PageScaffold("Twitch", nav:
     }
     ValueRow("Mods", modsValue(signedOut, ChatCommandParser.help(CommandPolicy()).size), valueIsFigure = false, onClick = { nav.open(Screen.MODS) })
 
+    RaidSection(signedOut)
+
     if (confirmSignOut) {
         ConfirmDialog(
             title = "Sign out of Twitch?",
@@ -607,6 +609,48 @@ fun TwitchPage(c: SetupController, nav: Navigator) = PageScaffold("Twitch", nav:
             onDismiss = { confirmSignOut = false },
         )
     }
+}
+
+/**
+ * Raiding at the end of a stream (Scenes › Raid, or the Raid key on the Ending card): the chat message sent as it
+ * starts, whether the Ending card goes up, and whether the stream ends by itself once the raid goes.
+ */
+@Composable
+private fun RaidSection(signedOut: Boolean) {
+    val ctx = LocalContext.current
+    SectionHeader("Raid")
+    HelpText(
+        "Raid from Scenes › Raid while you're live, or the Raid key on your Ending card. Mods can type !raid name." +
+            if (signedOut) " Needs Twitch sign-in." else "",
+    )
+    var message by rememberSaveable { mutableStateOf(app.irlsupreme.service.RaidSettings.message(ctx)) }
+    var endingCard by remember { mutableStateOf(app.irlsupreme.service.RaidSettings.endingCard(ctx)) }
+    var autoEnd by remember { mutableStateOf(app.irlsupreme.service.RaidSettings.autoEnd(ctx)) }
+    PlainField(
+        message,
+        { v -> message = v.take(app.irlsupreme.service.RaidSettings.MAX_MESSAGE); app.irlsupreme.service.RaidSettings.setMessage(ctx, message) },
+        "Message to chat as the raid starts",
+        supporting = "{channel} is who you're raiding. Leave it blank to send nothing.",
+    )
+    var shoutout by rememberSaveable { mutableStateOf(app.irlsupreme.service.RaidSettings.shoutoutMessage(ctx)) }
+    PlainField(
+        shoutout,
+        { v -> shoutout = v.take(app.irlsupreme.service.RaidSettings.MAX_MESSAGE); app.irlsupreme.service.RaidSettings.setShoutoutMessage(ctx, shoutout) },
+        "Shoutout message for whoever raids you",
+        supporting = "Sent by Shout out in Support, with Twitch's own shoutout card. {channel} is their name, {login} for their link. Blank sends only the card.",
+    )
+    SwitchRow(
+        "Show your Ending card",
+        supporting = "While Twitch counts down the 90 seconds.",
+        checked = endingCard,
+        onCheckedChange = { endingCard = it; app.irlsupreme.service.RaidSettings.setEndingCard(ctx, it) },
+    )
+    SwitchRow(
+        "End the stream after the raid",
+        supporting = "10 seconds after Twitch sends your viewers, with a button to keep streaming.",
+        checked = autoEnd,
+        onCheckedChange = { autoEnd = it; app.irlsupreme.service.RaidSettings.setAutoEnd(ctx, it) },
+    )
 }
 
 /** A row that shows or hides the rows under it, with its state spoken (TalkBack can't see a chevron's direction). */
