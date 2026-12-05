@@ -140,7 +140,8 @@ object CameraCapabilities {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
             info.isEncoder && info.isHardwareAccelerated && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } &&
                 runCatching {
-                    val v = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+                    // Null for an encoder that isn't a video one: it can't take this stream.
+                    val v = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities ?: return@runCatching false
                     v.areSizeAndRateSupported(width, height, fps.toDouble()) || v.areSizeAndRateSupported(height, width, fps.toDouble())
                 }.getOrDefault(false)
         }

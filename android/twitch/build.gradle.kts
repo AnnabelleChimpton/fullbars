@@ -35,7 +35,7 @@ if (buildsReleaseArtifact && twitchClientId.isBlank()) {
 
 android {
     namespace = "app.irlsupreme.twitch"
-    compileSdk = 36
+    compileSdk = 37
     buildToolsVersion = "36.1.0"
     defaultConfig {
         minSdk = 31

@@ -42,7 +42,7 @@ val releaseSigningProblem: String? = when {
 
 android {
     namespace = "app.irlsupreme"
-    compileSdk = 36
+    compileSdk = 37
     buildToolsVersion = "36.1.0"
 
     defaultConfig {
