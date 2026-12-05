@@ -466,6 +466,12 @@ object AltStreamLines {
         platform = ChatPlatform.ALTSTREAM,
     )
 
+    /**
+     * [e] with its name cleaned like a Twitch tip's ([TipName.safe]): AltStream's tips come from Ko-fi and Buy Me a
+     * Coffee, where the tipper types the name, so one with a link or a blocked word becomes "Someone".
+     */
+    fun safe(e: AltStreamEvent.Support, blocked: Collection<String>): AltStreamEvent.Support = e.copy(name = TipName.safe(e.name, blocked))
+
     private fun at(missed: Boolean, nowMs: Long) = if (missed) nowMs - OverlayLayout.CHAT_MAX_AGE_MS - 1 else nowMs
 
     /** The line id for AltStream message [id]: its own namespace, so it can't clash with a Twitch id. */

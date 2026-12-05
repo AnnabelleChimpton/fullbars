@@ -235,6 +235,17 @@ class AltStreamLinesTest {
         assertTrue(AltStreamLines.of(AltStreamEvent.Support("t", "K", "tipped", null, missed = true), now).atMs < now)
     }
 
+    @Test fun `a supporter's typed name is cleaned like a Twitch tip's`() {
+        fun name(raw: String, blocked: List<String> = emptyList()) =
+            AltStreamLines.safe(AltStreamEvent.Support("t", raw, "tipped $5", "hi"), blocked).name
+        assertEquals("Kit", name("  Kit "))
+        assertEquals("Someone", name("visit win-big.com"))
+        assertEquals("Someone", name("https://x.example"))
+        assertEquals("Someone", name("Kit loves pineapple", listOf("pineapple")))
+        val kept = AltStreamLines.safe(AltStreamEvent.Support("t", "Kit", "tipped $5", "hi", missed = true), emptyList())
+        assertEquals("the rest is left as it was", AltStreamEvent.Support("t", "Kit", "tipped $5", "hi", missed = true), kept)
+    }
+
     @Test fun `support is a highlighted line, kept off the stream's chat`() {
         val l = AltStreamLines.of(AltStreamEvent.Support("t", "Kit", "tipped $5", "ty"), 0)
         assertTrue(l.support)

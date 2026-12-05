@@ -763,11 +763,12 @@ class StreamService : Service() {
                 }
             }
             is AltStreamEvent.Support -> {
-                ChatFeed.addLine(AltStreamLines.of(e, now))
-                sessionLog?.line(if (e.missed) "AltStream support (missed while reconnecting)" else "AltStream support")
-                if (!e.missed) {
+                val s = AltStreamLines.safe(e, blockedWords())
+                ChatFeed.addLine(AltStreamLines.of(s, now))
+                sessionLog?.line(if (s.missed) "AltStream support (missed while reconnecting)" else "AltStream support")
+                if (!s.missed) {
                     app.irlsupreme.ui.theme.FbHaptics.play(this, app.irlsupreme.ui.theme.HapticPattern.ALERT)
-                    if (readAloudMode() != ReadAloud.OFF) chatSpeaker().say("${e.name} ${e.did}")
+                    if (readAloudMode() != ReadAloud.OFF) chatSpeaker().say("${s.name} ${s.did}")
                 }
             }
             is AltStreamEvent.Delete -> ChatFeed.remove(AltStreamLines.lineId(e.targetId))
