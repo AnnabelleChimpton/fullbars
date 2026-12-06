@@ -34,6 +34,36 @@ type sink struct {
 	pull    func() (*pullServer, error) // the "My OBS" output's SRT server (started on demand)
 	w       io.Writer
 	close   func() error
+	opened  outputConfig // what the output was opened with (changed)
+}
+
+// outputConfig is where a stream goes: the main output, the extra outputs actually sent next to it, and the name the
+// app gave the stream.
+type outputConfig struct {
+	main   string
+	extras []extraOutput
+	stream string
+}
+
+func (a outputConfig) same(b outputConfig) bool {
+	return a.main == b.main && a.stream == b.stream && sameExtras(a.extras, b.extras)
+}
+
+// config is where a stream opened now would go.
+func (s *sink) config() outputConfig {
+	u, _ := currentOutput(s.dir, s.env)
+	c := outputConfig{main: u, stream: readStreamID(s.dir)}
+	if extrasAllowed(u) {
+		c.extras = loadExtras(s.dir)
+	}
+	return c
+}
+
+// changed reports whether the app has set up another stream (other outputs, or another name) since the output was
+// opened. The keeper then ends instead of taking a new session for a reconnect: spliced in here, the new stream would
+// go to the old stream's outputs. False before the output opens.
+func (s *sink) changed() bool {
+	return s.w != nil && !s.config().same(s.opened)
 }
 
 func (s *sink) Write(p []byte) (int, error) {
@@ -45,7 +75,8 @@ func (s *sink) Write(p []byte) (int, error) {
 
 func (s *sink) open() {
 	s.w, s.close = io.Discard, func() error { return nil }
-	u, _ := currentOutput(s.dir, s.env)
+	s.opened = s.config()
+	u := s.opened.main
 	switch {
 	case u == obsMode:
 		p, err := s.pull()
@@ -85,10 +116,28 @@ func (s *sink) openExtras(main string) {
 	}
 	closeMain := s.close
 	s.w = f
-	s.close = func() error {
-		f.closeExtras()
-		return closeMain()
+	s.close = func() error { return closeAll(append([]func() error{closeMain}, f.closers()...)...) }
+}
+
+// closeAll closes every output at once and waits for all of them, so one that hangs can't hold up the others: closed
+// one after another, a stuck extra kept Twitch on its last frame for as long as it took. The first error is returned.
+func closeAll(closers ...func() error) error {
+	errs := make([]error, len(closers))
+	var wg sync.WaitGroup
+	for i, c := range closers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = c()
+		}()
 	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Recordings are a test mode (no output set): they must never fill the server's disk.
@@ -193,6 +242,7 @@ type ffmpegOut struct {
 	healthy                time.Duration // a run this long resets the backoff and the quick-failure count
 	settled                time.Duration // a restarted ffmpeg running this long counts as reconnected
 	stallKill              time.Duration // a single write blocked this long means ffmpeg hung: kill it
+	closeWait              time.Duration // how long Close waits for ffmpeg to finish before killing it
 
 	// Keeper side (Write).
 	carry  []byte
@@ -204,8 +254,10 @@ type ffmpegOut struct {
 	closed  bool
 
 	// Shared.
-	live   atomic.Int64 // the running ffmpeg's generation; 0 while there is none
-	queued atomic.Int64 // bytes in ch
+	live   atomic.Int64               // the running ffmpeg's generation; 0 while there is none
+	proc   atomic.Pointer[os.Process] // the running ffmpeg; nil while there is none
+	ending atomic.Bool                // Close was called: an ffmpeg that stops now isn't restarted
+	queued atomic.Int64               // bytes in ch
 	ch     chan tsChunk
 	done   chan struct{}
 
@@ -253,6 +305,9 @@ const (
 // ffmpegCmd builds an output's ffmpeg; tests swap it for a shell command.
 var ffmpegCmd = ffmpegCommand
 
+// outputCloseWait is how long closing an output waits for its ffmpeg to finish the stream before killing it.
+var outputCloseWait = 10 * time.Second
+
 func ffmpegCommand(u string) *exec.Cmd {
 	format := "flv"
 	if strings.HasPrefix(u, "srt://") {
@@ -281,7 +336,7 @@ func newFFmpegOutWith(u string, events func(string), cmd func(string) *exec.Cmd)
 	return &ffmpegOut{
 		url: u, events: events, newCmd: cmd,
 		minBackoff: time.Second, maxBackoff: 30 * time.Second, healthy: 30 * time.Second,
-		settled: 10 * time.Second, stallKill: 20 * time.Second,
+		settled: 10 * time.Second, stallKill: 20 * time.Second, closeWait: outputCloseWait,
 	}
 }
 
@@ -397,16 +452,25 @@ func (t *tsTables) scan(chunk []byte, stopAtKeyframe bool) int {
 	return keyframe
 }
 
-// Close sends ffmpeg the end of its input (the queued data first) and waits briefly for it to finish.
+// Close sends ffmpeg the end of its input (the queued data first) and waits briefly for it to finish. One that
+// hasn't finished by then (stuck writing to a dead ingest, say) is killed, so it can't go on sending.
 func (o *ffmpegOut) Close() error {
 	if o.closed {
 		return nil
 	}
 	o.closed = true
+	o.ending.Store(true)
 	close(o.ch)
+	wait := o.closeWait
+	if wait <= 0 {
+		wait = 10 * time.Second
+	}
 	select {
 	case <-o.done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(wait):
+		if p := o.proc.Load(); p != nil {
+			_ = p.Kill()
+		}
 	}
 	return nil
 }
@@ -425,7 +489,7 @@ func (o *ffmpegOut) loop() {
 		o.live.Store(gen)
 		reason, err := o.runOnce(gen, failedBefore)
 		o.live.Store(0)
-		if errors.Is(err, errOutputClosed) {
+		if errors.Is(err, errOutputClosed) || o.ending.Load() {
 			return
 		}
 		failedBefore = true
@@ -489,9 +553,12 @@ func (o *ffmpegOut) runOnce(gen int64, restarted bool) (reason string, err error
 	if err != nil {
 		return "can't start ffmpeg: " + err.Error(), err
 	}
+	dieWithParent(cmd)
 	if err := cmd.Start(); err != nil {
 		return "can't start ffmpeg: " + err.Error(), err
 	}
+	o.proc.Store(cmd.Process)
+	defer o.proc.Store(nil)
 	var mu sync.Mutex
 	var hung atomic.Bool
 	last := ""

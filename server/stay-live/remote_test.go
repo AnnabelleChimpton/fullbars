@@ -310,3 +310,193 @@ func TestModRemoteRaid(t *testing.T) {
 		t.Fatalf("an offline phone's raid line isn't shown: %v", s["raid"])
 	}
 }
+
+// End stream on the mod remote: the server ends the stream itself (the phone may be dead), only while something is
+// on air, and only as the streamer allows. A phone that has never said whether mods may end (an older app) allows it
+// only while it's offline.
+func TestModRemoteEndStream(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := loadPairing(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	c := &control{dir: dir, events: filepath.Join(dir, "events.jsonl")}
+	h := c.handler()
+	secret, err := c.remote.secret(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path string) (int, string) {
+		req := httptest.NewRequest("POST", path, strings.NewReader(""))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var m map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &m)
+		e, _ := m["error"].(string)
+		return w.Code, e
+	}
+	state := func(s string) { _ = os.WriteFile(filepath.Join(dir, stateFile), []byte(`{"state":"`+s+`"}`), 0o644) }
+	ended := func() bool { _, ok := takeEndRequest(dir); return ok }
+	path := "/remote/" + secret + "/end"
+
+	if code, _ := post("/remote/00000000000000000000000000000000/end"); code != 404 {
+		t.Fatalf("wrong secret: %d", code)
+	}
+	state("waiting")
+	if code, why := post(path); code != 409 || why != "Nothing is on air to end." || ended() {
+		t.Fatalf("nothing on air: %d %q", code, why)
+	}
+	if s := c.remote.snapshot(time.Now()); s["canEnd"] != false {
+		t.Fatalf("nothing on air: the page must not offer it: %v", s)
+	}
+
+	// The phone died mid-stream (it never polled this control process): the slate is held, and a mod ends it.
+	state("slate")
+	if s := c.remote.snapshot(time.Now()); s["canEnd"] != true {
+		t.Fatalf("the page must offer End stream: %v", s)
+	}
+	if code, why := post(path); code != 200 || !ended() {
+		t.Fatalf("dead phone, slate on air: %d %q", code, why)
+	}
+	if appCallsEnd(dir) {
+		t.Fatal("a mod's end says nothing about whether the app calls /v1/end")
+	}
+
+	// An older app that's online: it ends its own stream.
+	c.remote.poll(remoteStatus{Live: true, Scene: "LIVE"}, time.Now())
+	if code, why := post(path); code != 409 || !strings.Contains(why, "phone is connected") || ended() {
+		t.Fatalf("older app online: %d %q", code, why)
+	}
+	if s := c.remote.snapshot(time.Now()); s["canEnd"] != false {
+		t.Fatalf("older app online: %v", s)
+	}
+	// ...and once it stops polling it's the dead-phone case.
+	if code, _ := c.remote.end(time.Now().Add(remoteOnline + time.Second)); code != 200 || !ended() {
+		t.Fatal("older app gone quiet: a mod may end it")
+	}
+
+	// The streamer doesn't let mods end: refused, online or not.
+	no := false
+	c.remote.poll(remoteStatus{Live: true, Scene: "LIVE", ModsCanEnd: &no}, time.Now())
+	if code, why := post(path); code != 409 || why != "The streamer hasn't allowed mods to end the stream." || ended() {
+		t.Fatalf("not allowed: %d %q", code, why)
+	}
+	if code, _ := c.remote.end(time.Now().Add(time.Hour)); code != 409 || ended() {
+		t.Fatal("not allowed, phone offline: still refused")
+	}
+
+	// Allowed, phone online and live: the server ends it, and the phone is told too, so it doesn't reconnect and
+	// start the stream again. A later poll that doesn't mention the setting keeps it.
+	yes := true
+	c.remote.poll(remoteStatus{Live: true, Scene: "LIVE", ModsCanEnd: &yes}, time.Now())
+	c.remote.poll(remoteStatus{Live: true, Scene: "LIVE"}, time.Now())
+	state("live")
+	if code, why := post(path); code != 200 || !ended() {
+		t.Fatalf("allowed: %d %q", code, why)
+	}
+	cmds := c.remote.poll(remoteStatus{Live: true, Scene: "LIVE"}, time.Now())
+	if b, _ := json.Marshal(cmds); len(cmds) != 1 || !strings.Contains(string(b), `"action":"end"`) || cmds[0].Scene != "" {
+		t.Fatalf("the phone must get the end: %s", b)
+	}
+
+	// The page: the button, an inline confirm, no browser dialogs, and the plain reason when refused.
+	for _, want := range []string{">End stream</button>", ">Yes, end it</button>", "s.canEnd", "base+'/end'", "j.error"} {
+		if !strings.Contains(remotePage, want) {
+			t.Errorf("the page lacks %q", want)
+		}
+	}
+	for _, bad := range []string{"alert(", "confirm(", "prompt("} {
+		if strings.Contains(remotePage, bad) {
+			t.Errorf("the page uses %s", bad)
+		}
+	}
+}
+
+// The phone gets a mod's end on its next poll, however long that takes and however many scenes mods press meanwhile,
+// but only for the stream the mod ended: a phone back in preview, or a stream set up since, never gets it.
+func TestModRemoteEndReachesOnlyTheEndedStream(t *testing.T) {
+	dir := t.TempDir()
+	air := "slate"
+	rm := &remote{dir: dir, keeper: func() string { return air }}
+	t0 := time.Unix(1000, 0)
+	setStreamID(dir, "streamAAAAAAAA")
+	yes := true
+	rm.poll(remoteStatus{Live: true, Scene: "LIVE", ModsCanEnd: &yes}, t0)
+
+	// The phone is in a tunnel when the mod ends it.
+	later := t0.Add(time.Minute)
+	if code, why := rm.end(later); code != 200 {
+		t.Fatalf("end: %d %q", code, why)
+	}
+	if !modEnded(dir, later) {
+		t.Fatal("the server must stay off air until a new stream")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, modEndedFile)); !strings.HasPrefix(string(b), "streamAAAAAAAA\n") {
+		t.Fatalf("the mark must name the stream: %q", b)
+	}
+	for i := 0; i < 8; i++ {
+		rm.add("BRB", later)
+	}
+	// Back ten minutes later, still live: it gets the end, once, with the picks.
+	back := later.Add(10 * time.Minute)
+	got := rm.poll(remoteStatus{Live: true, Scene: "LIVE"}, back)
+	n := 0
+	for _, c := range got {
+		if c.Action == remoteEnd {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("the end must reach the phone once: %+v", got)
+	}
+	if got := rm.poll(remoteStatus{Live: true}, back); len(got) != 0 {
+		t.Fatalf("delivered once: %+v", got)
+	}
+
+	// The phone has ended and is in preview for its next stream: the end is dropped.
+	_, _ = rm.end(back)
+	if got := rm.poll(remoteStatus{Live: false}, back); len(got) != 0 {
+		t.Fatalf("not live: %+v", got)
+	}
+	if got := rm.poll(remoteStatus{Live: true}, back); len(got) != 0 {
+		t.Fatalf("dropped, not kept for later: %+v", got)
+	}
+	// A new stream was set up before the phone polled: the end was for the one before.
+	_, _ = rm.end(back)
+	setStreamID(dir, "streamBBBBBBBB")
+	if modEnded(dir, back) {
+		t.Fatal("a new stream clears the mark")
+	}
+	if got := rm.poll(remoteStatus{Live: true}, back); len(got) != 0 {
+		t.Fatalf("the new stream must not get the old one's end: %+v", got)
+	}
+
+	// The main output failing counts as running: mods can still end it.
+	air = "error"
+	if code, _ := rm.end(back); code != 200 {
+		t.Fatal("an output error is a running stream")
+	}
+	if s := rm.snapshot(back); s["canEnd"] != true {
+		t.Fatalf("the page must offer End stream during an output error: %v", s)
+	}
+}
+
+// The streamer's "mods can end" setting survives a restart of the control API: an offline phone that said no isn't
+// taken for an older app that never said.
+func TestModsCanEndIsKept(t *testing.T) {
+	dir := t.TempDir()
+	keeper := func() string { return "slate" }
+	rm := &remote{dir: dir, keeper: keeper}
+	t0 := time.Unix(1000, 0)
+	no := false
+	rm.poll(remoteStatus{Live: true, ModsCanEnd: &no}, t0)
+
+	restarted := &remote{dir: dir, keeper: keeper}
+	if code, why := restarted.end(t0.Add(time.Hour)); code != 409 || !strings.Contains(why, "hasn't allowed") {
+		t.Fatalf("after a restart: %d %q", code, why)
+	}
+	yes := true
+	restarted.poll(remoteStatus{Live: true, ModsCanEnd: &yes}, t0)
+	if code, _ := (&remote{dir: dir, keeper: keeper}).end(t0.Add(time.Hour)); code != 200 {
+		t.Fatal("the newest setting is the one kept")
+	}
+}

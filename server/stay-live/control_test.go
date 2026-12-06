@@ -87,6 +87,10 @@ func TestControlAPIPairingAndOutput(t *testing.T) {
 	if fi, _ := os.Stat(filepath.Join(dir, outputFile)); fi.Mode().Perm() != 0o600 {
 		t.Fatalf("output file mode %v", fi.Mode().Perm())
 	}
+	// The event log says a stream is live: a new output is a new stream, so the server ended that one (end.go).
+	if _, ok := takeEndRequest(dir); !ok {
+		t.Fatal("a new output while a stream is live must end that stream")
+	}
 	_, st = call("GET", "/v1/status", p.Token, "")
 	out := st["output"].(map[string]any)
 	if out["kind"] != "twitch" || out["test"] != true || out["source"] != "app" {

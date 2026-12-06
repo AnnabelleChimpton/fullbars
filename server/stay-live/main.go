@@ -219,10 +219,15 @@ func main() {
 	k.updates = slates
 	k.quality = quality
 	if *dataDir != "" {
-		ends := make(chan struct{}, 1)
+		ends := make(chan endAsk, 1)
 		k.ends = ends
 		k.appEnds = appCallsEnd(*dataDir)
-		k.endPending = func() bool { at, ok := takeEndRequest(*dataDir); return ok && !at.Before(t0) }
+		k.outputChanged = out.changed
+		k.endPending = func() (string, bool) {
+			e, ok := takeEndRequest(*dataDir)
+			return e.by, ok && !e.at.Before(t0)
+		}
+		k.modEnded = func() bool { return modEnded(*dataDir, time.Now()) }
 		go watchEndRequests(ctx, *dataDir, t0, ends)
 	}
 	go acceptLoop(ctx, ln, live, slates, quality, *phoneSlate, *dataDir, events)

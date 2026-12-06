@@ -54,6 +54,14 @@ const (
 	// cleanEndWait: for apps that never call /v1/end, a session the phone closed is the end of the stream if no new
 	// session connects within this long. A reconnect takes a second or two.
 	cleanEndWait = 20 * time.Second
+	// cleanEndWaitApp: the same for apps that do call /v1/end, in case that request never arrives (on 2026-12-05 one
+	// was lost after a raid and the slate stayed on every output for the full hold). A clean close is how the phone
+	// leaves a session it is about to replace: it connects again at once, and its retries back off to at most 8 s
+	// apart, so a phone that is still streaming is back well within this. A clean close only reaches the server
+	// over a working link, so a dead spot right after it is the rare case this could cut short; a dropout (a session
+	// that times out) is held for the full hold as before. The app's own retries of its end request (2, 6, 14, 29 and
+	// 59 s after the first try) usually land before this runs out.
+	cleanEndWaitApp = 90 * time.Second
 	// resyncAfter: live data that keeps arriving but none of which can go on air for this long (its timestamps jumped
 	// back) is spliced in again at its next keyframe, instead of freezing the picture until the phone reconnects.
 	resyncAfter = 500 * time.Millisecond
@@ -137,20 +145,36 @@ type keeper struct {
 	updates <-chan slateUpdate
 	// quality says when the live feed turns weak or recovers (watchLoss); nil = never.
 	quality <-chan qualityEvent
-	// ends delivers the app's "the streamer ended the stream" (POST /v1/end); nil = never.
-	ends <-chan struct{}
-	// appEnds: this server's app calls /v1/end when the streamer stops, so a session the phone closes is a
-	// reconnect, never the end (no cleanEndWait fallback).
+	// ends delivers end requests (the app's POST /v1/end, a mod's End stream, a new stream set up), with when they
+	// were asked and by whom; nil = never.
+	ends <-chan endAsk
+	// appEnds: this server's app calls /v1/end when the streamer stops, so a session the phone closes is most likely
+	// a reconnect: the clean-close fallback waits cleanEndWaitApp instead of cleanEndWait.
 	appEnds bool
-	// endPending takes an end request the watcher hasn't passed on yet (it polls every endPoll); nil = none. The
-	// app asks before it closes its session, so a clean close can arrive first and must not put the slate on air.
-	endPending func() bool
+	// outputChanged reports that the app has set up another stream (other outputs or another name) since the
+	// output opened (sink.changed); nil = never. A new session is then that stream, not a reconnect.
+	outputChanged func() bool
+	// endPending takes an end request the watcher hasn't passed on yet (it polls every endPoll) and says who asked;
+	// nil = none. The app asks before it closes its session, so a clean close can arrive first and must not put the
+	// slate on air.
+	endPending func() (string, bool)
+	// modEnded reports that a mod ended the stream from the remote and the streamer hasn't set up a new one since
+	// (end.go, modEndedFile): nothing goes on air meanwhile. nil = never.
+	modEnded     func() bool
+	modEndedSaid int // the last session told it can't go on air because of that
 
 	endAsked     bool      // the app said the stream ended: finish when the live session closes
 	endAskedAt   time.Time // when it said so (endWait)
+	endBy        string    // who asked (endByApp, endByMod, endByNewStream)
 	cleanEndAt   time.Time // fallback: when the phone closed the live session; zero = not waiting on it
 	cleanEndConn int       // the newest session accepted at cleanEndAt; a newer one cancels the fallback
 	newestConn   int       // the newest session accepted (it may not have sent anything yet)
+	// An end request that arrived while waiting for the phone's first keyframe (when it was asked; zero = none), and
+	// when each session accepted meanwhile connected: a session from before that request is the stream that ended.
+	waitEndAt time.Time
+	waitEndBy string
+	waitConn  map[int]time.Time
+	liveEnded bool // the live session (k.session) has ended: its late quality reports change nothing
 
 	pendingSlate []*au  // received while the slate was on air; swapped in at the next enterSlate
 	slateParams  []byte // SPS+PPS of the slate, to check it against the live video
@@ -444,8 +468,8 @@ func (k *keeper) installWeak(slate []*au) {
 
 // onQuality: the live feed turned weak (packets keep getting lost on the way) or recovered.
 func (k *keeper) onQuality(q qualityEvent, now time.Time) {
-	if q.session != k.session {
-		return
+	if q.session != k.session || k.liveEnded {
+		return // another session's, or a late one from the live session after it ended
 	}
 	if q.weak {
 		if k.weakHeld {
@@ -564,8 +588,8 @@ func (k *keeper) run(live <-chan liveEvent, done <-chan struct{}, waitLive bool)
 			k.replaceSlate(sl)
 		case q := <-k.quality:
 			k.onQuality(q, time.Now())
-		case <-k.ends:
-			if k.onEndRequest(time.Now()); k.finished {
+		case e := <-k.ends:
+			if k.onEndRequest(time.Now(), e); k.finished {
 				return nil
 			}
 		case ev := <-live:
@@ -595,7 +619,7 @@ func (k *keeper) tick(now time.Time) (stop bool, err error) {
 		k.enterSlateAt(now, fmt.Sprintf("feed stalled > %v", k.stall), false, true)
 	}
 	if k.st == stateSlate {
-		if k.hold > 0 && !k.weakHeld && now.Sub(k.slateSince) > k.hold {
+		if k.holdExpired(now) {
 			k.events(fmt.Sprintf("hold timer (%v) expired, ending output", k.hold))
 			return true, nil
 		}
@@ -606,6 +630,21 @@ func (k *keeper) tick(now time.Time) (stop bool, err error) {
 	k.publishStatus(now)
 	k.periodic(now)
 	return false, nil
+}
+
+// holdExpired: the slate has been on air for the hold time with nobody coming back. On the Weak signal slate the
+// phone is still sending, so that time doesn't count, but only while its data keeps arriving: from the last of it, the
+// hold runs as for a dropout. (A weak report processed just after its session's end used to hold the slate on air
+// for good.)
+func (k *keeper) holdExpired(now time.Time) bool {
+	if k.hold <= 0 {
+		return false
+	}
+	from := k.slateSince
+	if k.weakHeld && k.lastLiveAt.After(from) {
+		from = k.lastLiveAt
+	}
+	return now.Sub(from) > k.hold
 }
 
 // publishStatus tells the app what it polls for when it changes.
@@ -665,56 +704,118 @@ func readRSS() int64 {
 }
 
 // finish ends the output: the stream is over.
-func (k *keeper) finish(why string) {
-	k.events("stream ended by the streamer (" + why + ")")
+func (k *keeper) finish(why string) { k.finishBy(endByApp, why) }
+
+// finishBy ends the output on an end request from by, so the event log says who ended the stream.
+func (k *keeper) finishBy(by, why string) {
+	who := "stream ended by the streamer"
+	switch by {
+	case endByMod:
+		who = "stream ended by a mod"
+	case endByNewStream:
+		who = "stream ended for a new stream"
+	}
+	k.events(who + " (" + why + ")")
 	k.finished = true
 }
 
-// onEndRequest: the app says the streamer ended the stream (POST /v1/end). While live, the phone is about to close
-// its session and may still be sending its last frames, so the output ends when that session closes, or after
-// endWait. On a slate the session is already gone or stalled: end now.
-func (k *keeper) onEndRequest(now time.Time) {
+// saidSo is how an end request is described in the events, by who asked.
+func saidSo(by string) string {
+	switch by {
+	case endByMod:
+		return "from the mod remote"
+	case endByNewStream:
+		return "the app set up a new stream"
+	}
+	return "the app said so"
+}
+
+// asks is how the arrival of an end request is described, by who asked.
+func asks(by string) string {
+	switch by {
+	case endByMod:
+		return "a mod ended the stream from the remote"
+	case endByNewStream:
+		return "the app set up a new stream"
+	}
+	return "the app says the stream ended"
+}
+
+// onEndRequest: the app says the streamer ended the stream (POST /v1/end, asked at at). While live, the phone is
+// about to close its session and may still be sending its last frames, so the output ends when that session closes,
+// or after endWait. On a slate the session is already gone or stalled: end now. While waiting for the phone nothing
+// is on air, but a session that had already connected may still go live with its last frames; the request is kept
+// so that it doesn't (onLive), while a stream that connects after it goes live as usual.
+func (k *keeper) onEndRequest(now time.Time, e endAsk) {
+	if e.by == "" {
+		e.by = endByApp
+	}
 	switch {
 	case k.st == stateWaiting:
-		k.events("the app says its stream ended, but nothing is live here: nothing to do")
+		if e.at.IsZero() {
+			e.at = now
+		}
+		k.waitEndAt, k.waitEndBy = e.at, e.by
+		k.events(asks(e.by) + ", but nothing is live here: a session that connected before that won't go on air")
 	case k.st == stateLive:
 		if !k.endAsked {
-			k.endAsked, k.endAskedAt = true, now
-			k.events(fmt.Sprintf("the app says the stream ended: ending the output when session %d closes", k.session))
+			k.endAsked, k.endAskedAt, k.endBy = true, now, e.by
+			k.events(fmt.Sprintf("%s: ending the output when session %d closes", asks(e.by), k.session))
 		}
 	default:
-		k.finish("the app said so")
+		k.finishBy(e.by, saidSo(e.by))
 	}
 }
 
-// endRequested reports an end request that has arrived but not yet been acted on: one already passed on by the
-// watcher, or one still waiting for its next poll.
-func (k *keeper) endRequested() bool {
+// endRequested reports an end request that has arrived but not yet been acted on, and who asked: one already passed
+// on by the watcher, or one still waiting for its next poll.
+func (k *keeper) endRequested() (string, bool) {
 	select {
-	case <-k.ends:
-		return true
+	case e := <-k.ends:
+		return e.by, true
 	default:
 	}
-	return k.endPending != nil && k.endPending()
+	if k.endPending == nil {
+		return "", false
+	}
+	return k.endPending()
 }
 
 // checkEnd runs on every tick: the deadlines of onEndRequest and of the clean-close fallback.
 func (k *keeper) checkEnd(now time.Time) {
 	switch {
 	case k.endAsked && k.st != stateLive:
-		k.finish("the app said so")
+		k.finishBy(k.endBy, saidSo(k.endBy))
 	case k.endAsked && now.Sub(k.endAskedAt) > endWait:
-		k.finish(fmt.Sprintf("the app said so; session %d was still open after %v", k.session, endWait))
-	case !k.cleanEndAt.IsZero() && now.Sub(k.cleanEndAt) > cleanEndWait:
-		k.finish(fmt.Sprintf("the phone closed session %d and nothing reconnected within %v", k.session, cleanEndWait))
+		k.finishBy(k.endBy, fmt.Sprintf("%s; session %d was still open after %v", saidSo(k.endBy), k.session, endWait))
+	case !k.cleanEndAt.IsZero() && now.Sub(k.cleanEndAt) > k.cleanWait():
+		k.finish(fmt.Sprintf("the phone closed session %d and nothing reconnected within %v", k.session, k.cleanWait()))
 	}
 }
 
+// cleanWait is how long the clean-close fallback waits for a reconnect.
+func (k *keeper) cleanWait() time.Duration {
+	if k.appEnds {
+		return cleanEndWaitApp
+	}
+	return cleanEndWait
+}
+
 // onConnected: a new SRT session was accepted. It only takes over once it sends data, but a reconnect cancels the
-// clean-close fallback straight away.
-func (k *keeper) onConnected(session int) {
+// clean-close fallback straight away. If the app has set up a new stream since the output opened, the session is that
+// stream: the keeper ends, and the next one opens the new stream's outputs.
+func (k *keeper) onConnected(session int, now time.Time) {
 	if session > k.newestConn {
 		k.newestConn = session
+	}
+	if k.st == stateWaiting {
+		if k.waitConn == nil {
+			k.waitConn = map[int]time.Time{}
+		}
+		k.waitConn[session] = now
+	}
+	if session > k.session && k.newStreamSetUp(session) {
+		return
 	}
 	if !k.cleanEndAt.IsZero() && session > k.cleanEndConn {
 		k.cleanEndAt = time.Time{}
@@ -728,6 +829,9 @@ func (k *keeper) onConnected(session int) {
 // phone reconnects. The stream only ends here if the app already said so (/v1/end), or, for apps that never call
 // it, through the cleanEndWait fallback.
 func (k *keeper) onEnded(ev liveEvent, now time.Time) {
+	if ev.session == k.session {
+		k.liveEnded = true
+	}
 	if k.st == stateWaiting {
 		return // never went live: nothing on air to cover
 	}
@@ -743,11 +847,13 @@ func (k *keeper) onEnded(ev liveEvent, now time.Time) {
 	case quiet >= endGrace:
 		why = fmt.Sprintf("timed out %.0fs after its last data", quiet.Seconds())
 	}
-	if !k.endAsked && ev.err == nil && quiet < endGrace && k.endRequested() {
-		k.endAsked, k.endAskedAt = true, now
+	if !k.endAsked && ev.err == nil && quiet < endGrace {
+		if by, ok := k.endRequested(); ok {
+			k.endAsked, k.endAskedAt, k.endBy = true, now, by
+		}
 	}
 	if k.endAsked {
-		k.finish(fmt.Sprintf("the app said so; session %d closed", ev.session))
+		k.finishBy(k.endBy, fmt.Sprintf("%s; session %d closed", saidSo(k.endBy), ev.session))
 		return
 	}
 	switch {
@@ -761,15 +867,31 @@ func (k *keeper) onEnded(ev liveEvent, now time.Time) {
 	default:
 		k.events(fmt.Sprintf("session %d lost (%s); the slate stays on air until the phone reconnects", ev.session, why))
 	}
-	if ev.err == nil && quiet < endGrace && !k.appEnds {
+	if ev.err == nil && quiet < endGrace {
 		k.cleanEndAt, k.cleanEndConn = now, k.newestConn
-		k.events(fmt.Sprintf("this app doesn't say when it ends: if nothing reconnects within %v, that was the end of the stream", cleanEndWait))
+		if k.appEnds {
+			k.events(fmt.Sprintf("the phone closed the session: if nothing reconnects within %v (and the app's end request doesn't arrive first), that was the end of the stream", cleanEndWaitApp))
+		} else {
+			k.events(fmt.Sprintf("this app doesn't say when it ends: if nothing reconnects within %v, that was the end of the stream", cleanEndWait))
+		}
 	}
+}
+
+// newStreamSetUp ends the stream when session (newer than the live one) belongs to a stream the app has set up since
+// the output opened, and reports whether it did. Spliced in as a reconnect, a Test stream went to the real channel and
+// an extra output the streamer had turned off still got the stream. Never before the output opens: this keeper then
+// opens it with whatever the app set last.
+func (k *keeper) newStreamSetUp(session int) bool {
+	if k.st == stateWaiting || k.outputChanged == nil || !k.outputChanged() {
+		return false
+	}
+	k.finish(fmt.Sprintf("session %d is a new stream with other outputs; the next one starts with them", session))
+	return true
 }
 
 func (k *keeper) onLive(ev liveEvent, now time.Time) error {
 	if ev.connected {
-		k.onConnected(ev.session)
+		k.onConnected(ev.session, now)
 		return nil
 	}
 	if ev.ended {
@@ -781,7 +903,11 @@ func (k *keeper) onLive(ev liveEvent, now time.Time) error {
 		return nil // stale connection still draining
 	}
 	if ev.session > k.session {
+		if k.newStreamSetUp(ev.session) {
+			return nil
+		}
 		k.session = ev.session
+		k.liveEnded = false
 		k.liveSynced = false
 		k.cleanEndAt = time.Time{} // a new session is sending: the phone is back
 		k.newSessionClock()
@@ -808,6 +934,24 @@ func (k *keeper) onLive(ev liveEvent, now time.Time) error {
 			k.counters.waitKeyframe.Add(1)
 			return nil // wait for an IDR before splicing in
 		}
+		if k.modEnded != nil && k.modEnded() {
+			if k.st != stateWaiting {
+				k.finishBy(endByMod, fmt.Sprintf("from the mod remote; session %d not put back on air", k.session))
+				return nil
+			}
+			if k.modEndedSaid != k.session {
+				k.modEndedSaid = k.session
+				k.events(fmt.Sprintf("a mod ended the stream from the remote: session %d stays off air until the streamer starts a new stream", k.session))
+			}
+			return nil
+		}
+		if k.st == stateWaiting && !k.waitEndAt.IsZero() {
+			if c, ok := k.waitConn[k.session]; ok && c.Before(k.waitEndAt) {
+				k.finishBy(k.waitEndBy, fmt.Sprintf("%s before session %d went live", saidSo(k.waitEndBy), k.session))
+				return nil
+			}
+		}
+		k.waitEndAt, k.waitConn = time.Time{}, nil // going live: an earlier request was for an earlier stream
 		k.liveOffset = k.nextVideoTS() - dts
 		k.liveSynced = true
 		k.lastLiveOutAt = now

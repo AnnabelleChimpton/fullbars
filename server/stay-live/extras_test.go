@@ -239,3 +239,113 @@ func TestSinkFansOutToExtras(t *testing.T) {
 		t.Fatalf("a bandwidth test reached the extras:\n%s", l2.all())
 	}
 }
+
+// The sink remembers what it opened with, so the keeper can tell a new stream (other outputs, or another name) from a
+// reconnect of this one.
+func TestSinkNoticesANewStream(t *testing.T) {
+	dir := t.TempDir()
+	old := ffmpegCmd
+	defer func() { ffmpegCmd = old }()
+	ffmpegCmd = func(string) *exec.Cmd { return exec.Command("sh", "-c", "exec cat >/dev/null") }
+	write := func(name, s string) { _ = os.WriteFile(filepath.Join(dir, name), []byte(s), 0o600) }
+	const mainURL = "rtmp://main.example/app/live_MAINKEY"
+	write(outputFile, mainURL+"\n")
+	kick, _ := json.Marshal([]extraOutput{{"Kick", "rtmps://kick.example/app/KICKKEY"}})
+	write(extrasFile, string(kick))
+	setStreamID(dir, "streamAAAAAAAA")
+
+	s := &sink{dir: dir, events: func(string) {}}
+	if s.changed() {
+		t.Fatal("not open yet: nothing to compare")
+	}
+	mux := newTSOut(s)
+	_ = mux.write(&au{kind: kindVideo, data: idr(0x64, 0xee), key: true}, 9000, 9000)
+	defer s.Close()
+	if s.changed() {
+		t.Fatal("nothing changed since it opened")
+	}
+	write(outputFile, mainURL+"?bandwidthtest=true\n")
+	if !s.changed() {
+		t.Fatal("a Test stream's output is another stream")
+	}
+	write(outputFile, mainURL+"\n")
+	write(extrasFile, "[]")
+	if !s.changed() {
+		t.Fatal("an extra output turned off is another stream")
+	}
+	write(extrasFile, string(kick))
+	setStreamID(dir, "streamBBBBBBBB")
+	if !s.changed() {
+		t.Fatal("another stream name is another stream")
+	}
+	setStreamID(dir, "streamAAAAAAAA")
+	if s.changed() {
+		t.Fatal("back as it was")
+	}
+}
+
+// Closing the outputs: all at once, so an extra whose ffmpeg hangs can't keep Twitch on its last frame, and the hung
+// one is killed when the wait runs out.
+func TestSinkClosesOutputsTogetherAndKillsAHungOne(t *testing.T) {
+	dir := t.TempDir()
+	oldCmd, oldWait := ffmpegCmd, outputCloseWait
+	defer func() { ffmpegCmd, outputCloseWait = oldCmd, oldWait }()
+	outputCloseWait = time.Second
+	ffmpegCmd = func(u string) *exec.Cmd {
+		if strings.Contains(u, "hangs") {
+			return exec.Command("sh", "-c", "exec sleep 30") // never reads: writes to it block
+		}
+		return exec.Command("sh", "-c", fmt.Sprintf("exec cat > '%s/main.ts'", dir))
+	}
+	_ = os.WriteFile(filepath.Join(dir, outputFile), []byte("rtmp://main.example/app/live_MAINKEY\n"), 0o600)
+	b, _ := json.Marshal([]extraOutput{{"Stuck", "rtmp://hangs.example/app/KEY"}})
+	_ = os.WriteFile(filepath.Join(dir, extrasFile), b, 0o600)
+
+	s := &sink{dir: dir, events: func(string) {}}
+	mux := newTSOut(s)
+	i := int64(0)
+	feed := func() {
+		key := i%10 == 0
+		d := append([]byte{0, 0, 0, 1, 0x41}, make([]byte, 1500)...)
+		if key {
+			d = append(idr(0x64, 0xee), make([]byte, 1500)...)
+		}
+		_ = mux.write(&au{kind: kindVideo, data: d, key: key}, 9000+i*3000, 9000+i*3000)
+		i++
+	}
+	for j := 0; j < 200; j++ { // ~300 KB: more than a pipe holds, so the stuck extra's writer blocks
+		feed()
+	}
+	f := s.w.(*fanOut)
+	stuck := f.extras[0]
+	mo := mainOut.Load()
+	waitFor(t, "the stuck extra's ffmpeg to start", 2*time.Second, func() bool { return stuck.proc.Load() != nil }, nil)
+	pid := stuck.proc.Load().Pid
+
+	doneAfter := make(chan time.Duration, 1)
+	start := time.Now()
+	go func() { <-mo.done; doneAfter <- time.Since(start) }()
+	_ = s.Close()
+	took := time.Since(start)
+	if took > outputCloseWait+time.Second {
+		t.Fatalf("closing took %v", took)
+	}
+	if mainDone := <-doneAfter; mainDone >= outputCloseWait/2 {
+		t.Fatalf("the main output finished %v after Close: it waited on the stuck extra", mainDone)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "main.ts")); err != nil || fi.Size() < 100000 {
+		t.Fatal("the main output didn't get the stream")
+	}
+	// The stuck ffmpeg was killed, not left running.
+	waitFor(t, "the stuck ffmpeg to be gone", 3*time.Second, func() bool { return !processRunning(pid) }, nil)
+}
+
+// processRunning: pid is a live process (a zombie waiting to be reaped counts as gone).
+func processRunning(pid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	f := strings.Fields(string(b))
+	return len(f) > 2 && f[2] != "Z"
+}

@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +32,7 @@ import (
 //	POST /remote/{secret}/skip    (no body) skip the viewer TTS message being read; 409 unless the phone is online and live
 //	POST /remote/{secret}/raid    {"channel":"somestreamer"} raid that channel; 409 unless the phone is online and live
 //	POST /remote/{secret}/unraid  (no body) cancel the raid counting down; 409 unless the phone is online and live
+//	POST /remote/{secret}/end     (no body) end the stream on the server; 409 (with the reason) when it isn't allowed
 //
 // A scene command reaches the phone as {"id":1,"scene":"BRB"}, exactly as before skips existed; a skip as
 // {"id":2,"action":"skip"}, with no scene, which phones that predate it ignore (they drop commands without one).
@@ -37,6 +40,19 @@ import (
 // offer a button for each; an older phone sends none and the page shows the built-in five. A raid reaches the phone as
 // {"id":3,"action":"raid","channel":"somestreamer"} and a cancel as {"id":4,"action":"unraid"}; the phone reports how
 // its raid is going as "raid" (empty without one), which the page shows.
+//
+// End stream is for when the streamer can't end it: above all a dead phone, with the server holding the slate on every
+// output for the full hold. So the server ends it itself (an end request for the keeper, as /v1/end leaves), whether
+// or not the phone ever polls again, and only while a stream is running (on air, or an output failing). The phone
+// reports the streamer's "mods can end the stream" setting as "modsCanEnd" in its poll; that decides, and the server
+// keeps it on disk so a restart doesn't forget it. A phone that has never reported it (older apps) only allows it
+// while the phone is offline: a phone that is online can end its own stream.
+//
+// An end must stick: a phone that was in a tunnel would reconnect and start the stream again. So the server also
+// stays off air until the streamer sets up a new stream (end.go, modEndedFile), and the phone gets
+// {"id":N,"action":"end"} on its next poll, whenever that comes, in a slot of its own that scene picks can't push out.
+// It is dropped instead if the phone polls while not live, or a new stream has been set up meanwhile: it is for the
+// stream the mod ended, never the next one. Phones that predate it ignore it.
 type remote struct {
 	dir     string
 	mu      sync.Mutex
@@ -45,6 +61,13 @@ type remote struct {
 	status  remoteStatus
 	seen    time.Time // last poll from the phone
 	keeper  func() string
+	// modsCanEnd: the streamer's "mods can end the stream" setting, as the phone last reported it (modsFile); nil =
+	// never reported (an older app). Read from disk on first use.
+	modsCanEnd *bool
+	modsLoaded bool
+	// endCmd: a mod's end waiting for the phone, for the stream named endFor; nil = none.
+	endCmd *remoteCmd
+	endFor string
 }
 
 type remoteCmd struct {
@@ -61,6 +84,7 @@ const (
 	remoteSkip   = "skip"
 	remoteRaid   = "raid"
 	remoteUnraid = "unraid"
+	remoteEnd    = "end"
 )
 
 // remoteLogin is a Twitch login: 1-25 letters, digits or underscores.
@@ -84,6 +108,8 @@ type remoteStatus struct {
 	Mic    bool          `json:"mic"`
 	Scenes []remoteScene `json:"scenes,omitempty"`
 	Raid   string        `json:"raid,omitempty"` // how the streamer's raid is going, in words; empty without one
+	// ModsCanEnd: the streamer lets mods end the stream (End stream on this page, !end in chat); absent from older apps.
+	ModsCanEnd *bool `json:"modsCanEnd,omitempty"`
 }
 
 // remoteScene is one of the streamer's own scenes: its fixed slot and the name they gave it.
@@ -94,6 +120,7 @@ type remoteScene struct {
 
 const (
 	remoteFile    = "remote.token"
+	modsFile      = "mods-can-end" // the streamer's "mods can end the stream" setting: true or false"
 	remoteCmdTTL  = 30 * time.Second
 	remoteOnline  = 10 * time.Second // the phone counts as connected if it polled within this
 	remoteMaxCmds = 5
@@ -270,6 +297,21 @@ func (rm *remote) routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.Ha
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+	mux.HandleFunc("POST /remote/{secret}/end", func(w http.ResponseWriter, r *http.Request) {
+		if !rm.valid(r.PathValue("secret")) {
+			http.NotFound(w, r)
+			return
+		}
+		if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 1024)); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad request"})
+			return
+		}
+		if code, why := rm.end(time.Now()); code != http.StatusOK {
+			writeJSON(w, code, map[string]string{"error": why})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("POST /remote/{secret}/unraid", func(w http.ResponseWriter, r *http.Request) {
 		if !rm.valid(r.PathValue("secret")) {
 			http.NotFound(w, r)
@@ -285,6 +327,74 @@ func (rm *remote) routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.Ha
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+}
+
+// air is the keeper's state ("unknown" without one wired up).
+func (rm *remote) air() string {
+	if rm.keeper == nil {
+		return "unknown"
+	}
+	return rm.keeper() // a file read: never with rm.mu held
+}
+
+// modsLocked loads the streamer's "mods can end" setting from disk the first time it's needed. rm.mu is held.
+func (rm *remote) modsLocked() {
+	if rm.modsLoaded {
+		return
+	}
+	rm.modsLoaded = true
+	if b, err := os.ReadFile(filepath.Join(rm.dir, modsFile)); err == nil {
+		switch strings.TrimSpace(string(b)) {
+		case "true":
+			v := true
+			rm.modsCanEnd = &v
+		case "false":
+			v := false
+			rm.modsCanEnd = &v
+		}
+	}
+}
+
+// canEndLocked: what the streamer allows (see remote), given whether the phone is online. rm.mu is held.
+func (rm *remote) canEndLocked(now time.Time) (bool, string) {
+	rm.modsLocked()
+	switch {
+	case rm.modsCanEnd != nil && !*rm.modsCanEnd:
+		return false, "The streamer hasn't allowed mods to end the stream."
+	case rm.modsCanEnd == nil && rm.onlineLocked(now):
+		return false, "The streamer's phone is connected, so the stream has to be ended from the phone."
+	}
+	return true, ""
+}
+
+// end is a mod's End stream: the server ends the stream itself (end.go), when something is on air and the streamer
+// allows it. It returns the HTTP status and, when refused, why in words.
+func (rm *remote) end(now time.Time) (int, string) {
+	if !onAir(rm.air()) {
+		return http.StatusConflict, "Nothing is on air to end."
+	}
+	stream := readStreamID(rm.dir)
+	rm.mu.Lock()
+	ok, why := rm.canEndLocked(now)
+	rm.mu.Unlock()
+	if !ok {
+		return http.StatusConflict, why
+	}
+	// The marker first: the keeper must not put the phone back on air once the end has taken this one off.
+	if err := markModEnded(rm.dir, stream, now); err != nil {
+		log.Printf("remote: can't end the stream: %v", err)
+		return http.StatusInternalServerError, "The server couldn't end the stream. Try again."
+	}
+	if err := writeEndRequest(rm.dir, now, endByMod); err != nil {
+		log.Printf("remote: can't end the stream: %v", err)
+		return http.StatusInternalServerError, "The server couldn't end the stream. Try again."
+	}
+	rm.mu.Lock()
+	rm.nextID++
+	rm.endCmd, rm.endFor = &remoteCmd{ID: rm.nextID, Action: remoteEnd, at: now}, stream
+	rm.mu.Unlock()
+	log.Printf("remote: a mod ended the stream")
+	return http.StatusOK, ""
 }
 
 // add queues a mod's pick; the newest few are kept.
@@ -334,8 +444,19 @@ func (rm *remote) poll(st remoteStatus, now time.Time) []remoteCmd {
 	if r := []rune(st.Raid); len(r) > remoteRaidMax {
 		st.Raid = string(r[:remoteRaidMax])
 	}
+	stream := readStreamID(rm.dir) // a file read: outside the lock
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+	if st.ModsCanEnd != nil {
+		rm.modsLocked()
+		if rm.modsCanEnd == nil || *rm.modsCanEnd != *st.ModsCanEnd {
+			v := *st.ModsCanEnd
+			rm.modsCanEnd = &v
+			if err := writeFileAtomic(filepath.Join(rm.dir, modsFile), []byte(strconv.FormatBool(v)+"\n"), 0o600); err != nil {
+				log.Printf("remote: can't keep the streamer's mods-can-end setting: %v", err)
+			}
+		}
+	}
 	rm.status, rm.seen = st, now
 	out := []remoteCmd{}
 	for _, c := range rm.pending {
@@ -344,17 +465,21 @@ func (rm *remote) poll(st remoteStatus, now time.Time) []remoteCmd {
 		}
 	}
 	rm.pending = nil
+	if rm.endCmd != nil {
+		// Only to the stream the mod ended, while it's live: never a later stream's preview or go-live.
+		if st.Live && stream == rm.endFor {
+			out = append(out, *rm.endCmd)
+		}
+		rm.endCmd = nil
+	}
 	return out
 }
 
 // snapshot is what the page shows. "air" is the keeper's own view of what viewers see (live, slate, weak, waiting,
 // error, unknown): during a dropout the phone can't poll, but viewers are watching the BRB slate, and the page
-// should say so rather than "isn't live".
+// should say so rather than "isn't live". "canEnd": End stream would work now (the page only offers it then).
 func (rm *remote) snapshot(now time.Time) map[string]any {
-	air := "unknown"
-	if rm.keeper != nil {
-		air = rm.keeper() // a file read: outside the lock
-	}
+	air := rm.air()
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	online := rm.onlineLocked(now)
@@ -366,7 +491,9 @@ func (rm *remote) snapshot(now time.Time) map[string]any {
 	if online {
 		raid = rm.status.Raid
 	}
-	return map[string]any{"online": online, "live": online && rm.status.Live, "scene": rm.status.Scene, "mic": rm.status.Mic, "air": air, "scenes": scenes, "raid": raid}
+	canEnd, _ := rm.canEndLocked(now)
+	return map[string]any{"online": online, "live": online && rm.status.Live, "scene": rm.status.Scene, "mic": rm.status.Mic, "air": air, "scenes": scenes, "raid": raid,
+		"canEnd": canEnd && onAir(air)}
 }
 
 // remoteGone is what a mod is told once the streamer has made a new link (or the address was never one): before, the
@@ -374,7 +501,8 @@ func (rm *remote) snapshot(now time.Time) map[string]any {
 const remoteGone = "This remote link doesn't work any more. Ask the streamer for a new one."
 
 // remotePage is the mods' page: what viewers see, a button per scene (the streamer's own under the built-in five,
-// named with textContent only), and a quieter Skip TTS button under them. No external resources.
+// named with textContent only), a quieter Skip TTS button under them, the raid, and End stream at the bottom (only
+// while it would work, and only after a second press to confirm). No external resources.
 const remotePage = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
 <title>Fullbars mod remote</title>
@@ -393,6 +521,9 @@ button.sec{display:block;width:100%;min-height:52px;margin-top:20px;background:t
 h2{font-size:16px;margin:24px 0 8px}#raidst{color:var(--accent);margin:0 0 8px;min-height:1.4em}
 .row{display:flex;gap:8px}input{flex:1;min-width:0;min-height:52px;border-radius:14px;border:2px solid #3a3f4a;background:var(--card);color:var(--ink);font:16px system-ui,sans-serif;padding:0 12px}
 .row button{min-height:52px;padding:0 16px}#unraid{width:100%;min-height:52px;margin-top:8px}#unraid[hidden]{display:none}
+#endbox{margin-top:32px}#endbox[hidden],#end[hidden],#endask[hidden]{display:none}
+#end{width:100%;min-height:52px;border-color:#7a2e2e;color:#ffb3b3;background:transparent}
+#endask p{margin:0 0 8px}#endyes{flex:1;border-color:#c0392b;background:#5a1d1d}#endno{flex:1}
 </style></head><body><main>
 <h1>Mod remote</h1><p id="st">Connecting…</p>
 <div class="grid">
@@ -404,6 +535,9 @@ h2{font-size:16px;margin:24px 0 8px}#raidst{color:var(--accent);margin:0 0 8px;m
 <h2>Raid</h2><p id="raidst"></p>
 <div class="row"><input id="ch" placeholder="Channel name" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40"><button id="raid" data-a="raid">Raid</button></div>
 <button id="unraid" data-a="unraid" hidden>Cancel raid</button>
+<div id="endbox" hidden><button id="end" class="end">End stream</button>
+<div id="endask" hidden><p>End the stream for everyone watching? This can't be undone.</p>
+<div class="row"><button id="endyes" class="end">Yes, end it</button><button id="endno" class="end">Cancel</button></div></div></div>
 <p id="msg"></p></main>
 <script>
 var base=location.pathname.replace(/\/$/,''),names={LIVE:'Camera',BRB:'BRB',PRIVACY:'Privacy',STARTING_SOON:'Starting soon',ENDING:'Ending'};
@@ -421,14 +555,23 @@ function render(list){list=list||[];var k=JSON.stringify(list);if(k===ownKey)ret
 list.forEach(function(x){own[x.id]=x.name;var b=document.createElement('button');b.dataset.s=x.id;b.textContent=x.name;b.onclick=function(){send(b)};grid.appendChild(b)})}
 function show(s){render(s.scenes);var on=s.online&&s.live;
 var held=s.air==='slate'||s.air==='weak',screen=s.air==='weak'?'Weak signal':'BRB';
-st.textContent=!s.online?(held?'Viewers see the '+screen+' screen. The streamer\'s phone is reconnecting; scene buttons come back when it does.':'The streamer isn\'t live (or their phone can\'t reach the server).')
+st.textContent=!s.online?(held?'Viewers see the '+screen+' screen. The streamer\'s phone is reconnecting; scene buttons come back when it does.':s.air==='error'?'The stream\'s output has a problem, and the streamer\'s phone isn\'t connected.':'The streamer isn\'t live (or their phone can\'t reach the server).')
 :s.air==='weak'?'Live · viewers see the Weak signal screen until the connection steadies'
 :'Live · viewers see '+nameOf(s.scene)+(s.mic?'':' · mic off');
-document.querySelectorAll('button').forEach(function(b){b.disabled=!on;b.classList.toggle('on',on&&b.dataset.s===s.scene)});
+document.querySelectorAll('button:not(.end)').forEach(function(b){b.disabled=!on;b.classList.toggle('on',on&&b.dataset.s===s.scene)});
+endbox.hidden=!s.canEnd;if(!s.canEnd)askEnd(false);
 var raid=s.raid||'';document.getElementById('raidst').textContent=raid;document.getElementById('unraid').hidden=!/^(Raiding|Starting)/.test(raid)}
 var timer,dead=false,GONE='This remote link doesn\'t work any more. Ask the streamer for a new one.';
 function gone(){dead=true;clearInterval(timer);st.textContent=GONE;msg.textContent='';document.querySelectorAll('button,input').forEach(function(b){b.disabled=true})}
 function poll(){if(dead)return;fetch(base+'/status',{cache:'no-store'}).then(function(r){if(r.status===404){gone();return null}return r.json()}).then(function(s){if(s&&!dead)show(s)}).catch(function(){if(!dead)st.textContent='Can\'t reach the server.'})}
-document.querySelectorAll('button').forEach(function(b){b.onclick=function(){send(b)}});
+document.querySelectorAll('button:not(.end)').forEach(function(b){b.onclick=function(){send(b)}});
+var endbox=document.getElementById('endbox'),endb=document.getElementById('end'),endask=document.getElementById('endask');
+function askEnd(on){endb.hidden=on;endask.hidden=!on}
+endb.onclick=function(){askEnd(true)};
+document.getElementById('endno').onclick=function(){askEnd(false)};
+document.getElementById('endyes').onclick=function(){askEnd(false);msg.textContent='Ending the stream…';
+fetch(base+'/end',{method:'POST'}).then(function(r){if(r.status===404){gone();return}
+return r.json().catch(function(){return {}}).then(function(j){msg.textContent=r.ok?'Stream ended. Viewers see it end within a few seconds.':(j&&j.error)||'Didn\'t work. Reload the page.'})})
+.catch(function(){msg.textContent='Can\'t reach the server.'})};
 poll();timer=setInterval(poll,2000);
 </script></body></html>`

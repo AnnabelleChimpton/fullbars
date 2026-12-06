@@ -18,7 +18,9 @@ import (
 // RTMP(S)/SRT ingest next to the main output. The phone still uploads once; the server runs one ffmpeg -c copy per
 // destination, each with its own queue and retries, so a refused Kick key never touches Twitch.
 //
-//	PUT    /v1/extra-outputs  {"outputs": [{"name": "Kick", "url": "rtmps://.../app/<key>"}]}  (at most maxExtras)
+//	PUT    /v1/extra-outputs  {"outputs": [{"name": "Kick", "url": "rtmps://.../app/<key>"}], "stream": "..."}
+//	                          (at most maxExtras; "stream" is optional: the stream's name, see end.go; 409
+//	                          {"error":"an older go-live"} when that name is older than the newest one's)
 //	DELETE /v1/extra-outputs  none
 //
 // They only go out with a real stream: never with a Twitch bandwidth test (a Test stream must reach nobody) and never
@@ -84,6 +86,10 @@ func loadExtras(dir string) []extraOutput {
 func (c *control) putExtras(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Outputs []extraOutput `json:"outputs"`
+		// Stream: the app's name for the stream it's about to start (see end.go). The app calls this route on every
+		// go-live, also when the server keeps its own output and PUT /v1/output isn't called; absent, the stream's
+		// name stays as it is (older apps).
+		Stream *string `json:"stream"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": `expected {"outputs": [{"name": ..., "url": ...}]}`})
@@ -96,24 +102,62 @@ func (c *control) putExtras(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	stored := readStreamID(c.dir)
+	if body.Stream != nil && olderGoLive(stored, streamIDFor(*body.Stream)) {
+		log.Printf("control: extra outputs for a go-live the app has since replaced arrived late; refused")
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "an older go-live"})
+		return
+	}
+	newStream := body.Stream != nil && streamIDFor(*body.Stream) != stored
+	changed := !sameExtras(loadExtras(c.dir), body.Outputs)
 	if len(body.Outputs) == 0 {
-		_ = os.Remove(filepath.Join(c.dir, extrasFile))
+		if err := os.Remove(filepath.Join(c.dir, extrasFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("control: can't clear extra outputs: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store them"})
+			return
+		}
 		log.Printf("control: extra outputs cleared")
-		writeJSON(w, http.StatusOK, map[string]any{"extras": []extraSummary{}})
-		return
+	} else {
+		b, _ := json.Marshal(body.Outputs)
+		if err := writeFileAtomic(filepath.Join(c.dir, extrasFile), b, 0o600); err != nil {
+			log.Printf("control: can't store extra outputs: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store them"})
+			return
+		}
+		d := make([]string, len(body.Outputs))
+		for i, e := range body.Outputs {
+			d[i] = e.Name + " " + describeURL(e.URL)
+		}
+		log.Printf("control: extra outputs set: %s", strings.Join(d, ", "))
 	}
-	b, _ := json.Marshal(body.Outputs)
-	if err := writeFileAtomic(filepath.Join(c.dir, extrasFile), b, 0o600); err != nil {
-		log.Printf("control: can't store extra outputs: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store them"})
-		return
+	// Stored: now the stream's name, and the end of an earlier stream still running (the keeper that starts after it
+	// must find the new list). An app that names no stream is setting up a new one all the same (clearModEnded).
+	if body.Stream != nil {
+		setStreamID(c.dir, *body.Stream)
+	} else {
+		clearModEnded(c.dir, "")
 	}
-	d := make([]string, len(body.Outputs))
-	for i, e := range body.Outputs {
-		d[i] = e.Name + " " + describeURL(e.URL)
+	switch {
+	case newStream:
+		endEarlierStream(c.dir, c.events, "a new stream is being set up")
+	case changed:
+		endEarlierStream(c.dir, c.events, "the extra outputs changed")
 	}
-	log.Printf("control: extra outputs set: %s", strings.Join(d, ", "))
-	writeJSON(w, http.StatusOK, map[string]any{"extras": summarizeExtras(body.Outputs, nil)})
+	extras := summarizeExtras(body.Outputs, nil)
+	writeJSON(w, http.StatusOK, map[string]any{"extras": extras})
+}
+
+// sameExtras reports whether two lists send to the same places under the same names, in the same order.
+func sameExtras(a, b []extraOutput) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *control) deleteExtras(w http.ResponseWriter, r *http.Request) {
@@ -194,8 +238,11 @@ func (f *fanOut) Write(p []byte) (int, error) {
 	return f.main.Write(p)
 }
 
-func (f *fanOut) closeExtras() {
-	for _, e := range f.extras {
-		_ = e.Close()
+// closers are the extras' Close functions, for closeAll.
+func (f *fanOut) closers() []func() error {
+	c := make([]func() error, len(f.extras))
+	for i, e := range f.extras {
+		c[i] = e.Close
 	}
+	return c
 }

@@ -22,6 +22,7 @@ import (
 //
 //	GET    /v1/status   what the server is doing and where its output goes (never the stream key)
 //	PUT    /v1/output   {"url": "rtmps://..."} or {"mode": "obs"}: where the stream goes from the next go-live on
+//	                    (409 {"error":"an older go-live"}: its stream's name is older than the newest one's, end.go)
 //	DELETE /v1/output   forget it (falls back to OUTPUT_URL from the environment, else recording)
 //	POST   /v1/end      the streamer ended the stream on purpose: the keeper ends the output (end.go)
 //	PUT    /v1/extra-outputs  the "Also stream to" destinations (extras.go)
@@ -135,6 +136,14 @@ func (c *control) putOutput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	stored := readStreamID(c.dir)
+	if olderGoLive(stored, streamIDFor(body.Stream)) {
+		log.Printf("control: an output for a go-live the app has since replaced arrived late; refused")
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "an older go-live"})
+		return
+	}
+	oldURL, _ := currentOutput(c.dir, c.env)
+	newStream := streamIDFor(body.Stream) != stored
 	if err := writeFileAtomic(filepath.Join(c.dir, outputFile), []byte(body.URL+"\n"), 0o600); err != nil {
 		log.Printf("control: can't store output: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store it"})
@@ -142,6 +151,12 @@ func (c *control) putOutput(w http.ResponseWriter, r *http.Request) {
 	}
 	setStreamID(c.dir, body.Stream)
 	log.Printf("control: output set to %s", describeURL(body.URL))
+	switch {
+	case newStream:
+		endEarlierStream(c.dir, c.events, "a new stream is being set up")
+	case oldURL != body.URL:
+		endEarlierStream(c.dir, c.events, "the output changed")
+	}
 	writeJSON(w, http.StatusOK, summarize(body.URL))
 }
 
