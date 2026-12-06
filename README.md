@@ -75,7 +75,7 @@ connection. For bonding and staying live through dropouts, set up a BRB server.
   only mods, VIPs and subs). It reads only while headphones are connected, so it never goes out on stream.
 - **Help from your mods.** Chat commands (`!brb`, `!live`, `!privacy`, `!starting`, `!ending`, `!scene <name>`,
   `!restartcam`, `!skip` for viewer TTS, `!raid name` and `!unraid`, and `!end` with a confirmation word) and a web
-  remote they can open in a browser.
+  remote they can open in a browser, with End stream for when your phone can't (you choose whether mods may end it).
 - **Overlays.** Chat, a line of text, an image such as a logo, and a StreamElements or Streamlabs overlay URL.
 - **Also stream to.** Your BRB server can send the same stream to Kick, YouTube, AltStream or any RTMP server, up to
   three at once. Your phone still uploads it only once. Test streams never go anywhere but Twitch's test. AltStream's
