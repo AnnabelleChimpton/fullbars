@@ -370,6 +370,13 @@ class SetupController internal constructor(private val ctx: Context, private val
     var brbOk by mutableStateOf(false); private set
     /** The paired server's last status (its output, test flag, slate), or null when unknown or unreachable. */
     var brbServerStatus by mutableStateOf<BrbStatus?>(null); private set
+    /**
+     * Not streaming here, but the server is still on air with its slate (an end it never heard, or Android stopped the
+     * app): what Home says, with End it now. Null when it isn't.
+     */
+    var serverOnAir by mutableStateOf<String?>(null); private set
+    /** End it now is on its way. */
+    var endingOnServer by mutableStateOf(false); private set
     /** The control API answers over TCP but SRTLA gets no answer on UDP: a firewall rule is missing. */
     var brbUdpBlocked by mutableStateOf(false); private set
     private var brbLatencyMs by mutableStateOf<Long?>(null)
@@ -431,6 +438,8 @@ class SetupController internal constructor(private val ctx: Context, private val
     /** The recap whose count-up and announcement already ran (by end time), so they play once, not on every return. */
     private var recapIntroFor = 0L
     private var engineRunning = false
+    /** A stream is running on this phone (preview included). */
+    val streaming: Boolean get() = engineRunning
     private var peakLinks = 0
 
     init {
@@ -553,6 +562,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     /** This sign-in can't make or refund the viewer TTS reward (it predates that permission). */
     var ttsNeedsSignIn by mutableStateOf(false); private set
     /** The 0.10 permissions (raids, followed channels, hype trains, bits, ads), which older sign-ins lack. */
+    private val AUTO_END_EVERY_MS = 30_000L
     private val SUPPORT_SCOPES = listOf(
         TwitchConfig.SCOPE_MANAGE_RAIDS, TwitchConfig.SCOPE_READ_FOLLOWS, TwitchConfig.SCOPE_READ_HYPE_TRAIN,
         TwitchConfig.SCOPE_READ_BITS, TwitchConfig.SCOPE_READ_ADS, TwitchConfig.SCOPE_MANAGE_SHOUTOUTS,
@@ -611,6 +621,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     /** Back to "unknown" when the pairing or Combine changes, so nothing stale about the old server shows. */
     internal fun resetBrbStatus() {
         brbStatus = null; brbOk = false; brbServerStatus = null; brbUdpBlocked = false; brbLatencyMs = null; brbChecked = false
+        serverOnAir = null
     }
 
     /**
@@ -618,7 +629,7 @@ class SetupController internal constructor(private val ctx: Context, private val
      * 30 s while the app is open and not streaming. "Checking…" shows only before the first answer, so the Home row
      * doesn't flicker on every refresh.
      */
-    internal suspend fun refreshBrbStatus() {
+    internal suspend fun refreshBrbStatus(autoEnd: Boolean = true) {
         val p = pairing ?: return
         if (!combine) return
         if (brbStatus == null) brbStatus = "Checking your server…"
@@ -629,6 +640,7 @@ class SetupController internal constructor(private val ctx: Context, private val
             val udp = withContext(Dispatchers.IO) { srtlaReachable(p.host, p.port) }
             if (pairing != p) return
             brbOk = true; brbServerStatus = st; brbLatencyMs = ms; brbUdpBlocked = !udp
+            checkServerOnAir(st, autoEnd)
             brbStatus = if (!udp) "Answers, but UDP ${p.port} looks blocked"
             else "Ready · sends to ${st.outputLabel}" + if (st.phoneSlate) " · has your Signal lost card" else ""
         } catch (e: java.io.IOException) {
@@ -663,6 +675,59 @@ class SetupController internal constructor(private val ctx: Context, private val
         }
     }
 
+    /**
+     * The server's answer while this phone isn't streaming. On its slate or Weak signal screen means it's still showing
+     * it on Twitch and every Also stream to output. If this phone ended a stream the server never heard about, that's
+     * finished here at once (the streamer already chose to end it); otherwise Home offers End it now. Back to waiting
+     * means whatever was pending is over.
+     */
+    private fun checkServerOnAir(st: BrbStatus, autoEnd: Boolean) {
+        val pending = app.irlsupreme.service.ServerEnd.unconfirmed.value
+        val held = !engineRunning && (st.state == "slate" || st.state == "weak")
+        if (!held) {
+            serverOnAir = null
+            if (pending != null && !engineRunning && st.state == "waiting") app.irlsupreme.service.ServerEnd.confirmed(ctx)
+            return
+        }
+        val screen = if (st.state == "weak") "Weak signal screen" else "Signal lost card"
+        serverOnAir = "Your server is still showing your $screen on ${st.outputLabel}" +
+            (if (st.extras.isNotEmpty()) " and ${st.extras.joinToString { it.name }}" else "") + "."
+        // By itself at most every 30 s, however the end goes: never a loop against a server that answers but won't end.
+        val now = System.currentTimeMillis()
+        if (autoEnd && pending != null && !endingOnServer && now - lastAutoEndAt > AUTO_END_EVERY_MS) {
+            lastAutoEndAt = now
+            endOnServer(auto = true)
+        }
+    }
+
+    private var lastAutoEndAt = 0L
+
+    /**
+     * Tells the server the stream is over: its slate comes off Twitch and every Also stream to output at once. From
+     * Home's End it now, and by itself for an end this phone made that the server never heard.
+     */
+    fun endOnServer(auto: Boolean = false) {
+        val p = pairing ?: return
+        if (endingOnServer) return
+        endingOnServer = true
+        scope.launch {
+            // The pending end's own name; only with none pending, the last stream's (a name read during a Go live
+            // could already be the new stream's, but there's no Go live while Home shows this).
+            val pending = app.irlsupreme.service.ServerEnd.unconfirmed.value
+            val stream = if (pending != null) pending.stream else app.irlsupreme.service.BrbStream.current(ctx)
+            val ok = withContext(Dispatchers.IO) { runCatching { BrbClient(p).end(timeoutMs = 10_000, stream = stream) }.getOrNull() == true }
+            endingOnServer = false
+            if (ok) {
+                app.irlsupreme.service.ServerEnd.confirmed(ctx)
+                serverOnAir = null
+                snackbar = if (auto) "Your server hadn't heard the stream end. It has now." else "Your server ended the stream."
+            } else if (!auto) {
+                snackbar = "Couldn't end it on your server. Try again in a moment."
+            }
+            refreshBrbStatus(autoEnd = false)
+        }
+    }
+
     fun openInspector() = openUrl(ctx, TWITCH_INSPECTOR_URL)
 
     /**
@@ -670,6 +735,7 @@ class SetupController internal constructor(private val ctx: Context, private val
      * session just watched the stream end, so a clean test hands on to Live (at a cold start Test stays the default).
      */
     internal fun refreshSession(afterStream: Boolean = false) {
+        app.irlsupreme.service.ServerEnd.load(ctx)
         session.consumeUnexpectedEnd()?.let { unexpectedEnd = it }
         // A preview closed before going live (nothing sent, nothing wrong) has nothing to recap.
         val r = session.unseenSummary()?.takeUnless { cancelledPreview(it) }
@@ -1251,6 +1317,9 @@ class SetupController internal constructor(private val ctx: Context, private val
     private fun rememberStart(test: Boolean, bonded: Boolean) =
         prefs.edit().putBoolean("live_test", test).putBoolean("live_bonded", bonded).apply()
 
+    /** The last stream went to the streamer's own OBS ("My OBS"), which does the broadcasting to Twitch. */
+    val lastStartWasObs: Boolean get() = prefs.getBoolean("live_obs", false)
+
     private fun keyUrl(k: String) = effectiveIngest.trimEnd('/') + "/" + k + if (testMode) "?bandwidthtest=true" else ""
 
     /**
@@ -1302,10 +1371,14 @@ class SetupController internal constructor(private val ctx: Context, private val
         error = null
         flushWrites()
         val route = goLiveRoute(combine, pairing != null, sendToObs, signIn is SignIn.SignedIn, useKey, key.isNotBlank())
+        prefs.edit().putBoolean("live_obs", route == GoLiveRoute.BONDED_OBS).apply()
         if (combine) {
             // "Combine connections": tell the paired BRB server where to send the stream (the same Twitch ingest URL
             // this phone would use directly; it never leaves the phone otherwise), then bond to it.
             val p = pairing ?: run { error = "Pair your server first."; return }
+            // From here the server is set up for the new stream: retries for an earlier end stop before it is.
+            app.irlsupreme.service.EndRetry.streamStarted()
+            app.irlsupreme.service.ServerEnd.clear(ctx)
             busy = true
             scope.launch {
                 try {
@@ -1351,7 +1424,10 @@ class SetupController internal constructor(private val ctx: Context, private val
                     // "Also stream to": the server sends this same stream to Kick, YouTube and the like. Sent every time
                     // (an empty list clears the server's), and never with a Test stream: that must reach nobody.
                     val extras = if (test) emptyList() else AlsoStreamTo.toSend(ctx)
-                    val extrasSent = withContext(Dispatchers.IO) { client.setExtraOutputs(extras) }
+                    // Every bonded stream gets a name, the server-keeps-its-own-output route too (it's sent here, the one
+                    // call that route makes), so a late end for the stream before can never end this one.
+                    val name = app.irlsupreme.service.BrbStream.current(ctx) ?: streamName()
+                    val extrasSent = withContext(Dispatchers.IO) { client.setExtraOutputs(extras, name) }
                     if (!extrasSent && extras.isNotEmpty()) {
                         error = "Your server needs an update for Also stream to. Update it, or turn off Also stream to in Settings."
                         return@launch

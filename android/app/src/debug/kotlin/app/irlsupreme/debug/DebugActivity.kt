@@ -59,6 +59,8 @@ import app.irlsupreme.ui.StreamOrientation
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_browser test   (or crash, off)
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_alert raid
  *     (follow|sub|resub|upgrade|gift|biggift|raid|cheer|bigcheer|tip|powerup|charity|reward|hype)
+ *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_altstream tip
+ *     (tip|bigtip|supporter|shop|raid|reward: pretend AltStream support, as if its chat feed sent it)
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --es debug_hype begin   (or level, end: a pretend hype train)
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --ei debug_ad 90   (a pretend ad break, in seconds)
  *   adb shell am start -n app.irlsupreme/.debug.DebugActivity --ei debug_raid_sim 34
@@ -184,6 +186,37 @@ class DebugActivity : ComponentActivity() {
                 "hype" -> TwitchAlert.HypeTrain(id, "KitIRL", 2, app.irlsupreme.twitch.HypePhase.LEVEL, 2_400)
                 else -> null
             }?.let { AlertQueue.post(it) }
+        }
+        if (intent.getBooleanExtra("debug_server_end", false)) { // tell the paired BRB server the stream ended, now
+            val appCtx = applicationContext
+            Thread {
+                val out = StringBuilder()
+                runCatching {
+                    val pairing = app.irlsupreme.service.BrbPairingStore(SecretStore(appCtx)).load() ?: error("no paired BRB server")
+                    val client = app.irlsupreme.service.BrbClient(pairing)
+                    fun line(tag: String, st: app.irlsupreme.service.BrbStatus) =
+                        out.append("$tag: state=${st.state} output=${st.outputKind} extras=${st.extras.joinToString { it.name + (it.error?.let { e -> " (error)" } ?: "") }}\n")
+                    line("before", client.status(10_000))
+                    client.end(timeoutMs = 15_000)
+                    out.append("end: sent\n")
+                    Thread.sleep(3_000)
+                    line("after", client.status(10_000))
+                }.onFailure { out.append("failed: ${it.javaClass.simpleName}: ${it.message}\n") }
+                java.io.File(appCtx.filesDir, "debug-server.txt").writeText(out.toString())
+            }.start()
+        }
+        intent.getStringExtra("debug_altstream")?.let { kind ->
+            val id = "debug-${System.nanoTime()}"
+            val e = when (kind) {
+                "tip" -> app.irlsupreme.service.AltStreamEvent.Support(id, "AltFan", "tipped $5.00", "love the stream", amount = "$5.00")
+                "bigtip" -> app.irlsupreme.service.AltStreamEvent.Support(id, "AltFan", "tipped $25.00", null, amount = "$25.00")
+                "supporter" -> app.irlsupreme.service.AltStreamEvent.Support(id, "AltFan", "became a supporter (Gold)", null, kind = app.irlsupreme.service.AltSupportKind.SUPPORTER, tier = "Gold")
+                "shop" -> app.irlsupreme.service.AltStreamEvent.Support(id, "AltFan", "bought from your shop", null, kind = app.irlsupreme.service.AltSupportKind.SHOP)
+                "raid" -> app.irlsupreme.service.AltStreamEvent.Support(id, "AltRaider", "raided with 40 viewers", null, kind = app.irlsupreme.service.AltSupportKind.RAID, viewers = 40)
+                "reward" -> app.irlsupreme.service.AltStreamEvent.Support(id, "AltFan", "redeemed Hydrate", null, kind = app.irlsupreme.service.AltSupportKind.REWARD, reward = "Hydrate")
+                else -> null
+            }
+            e?.let { app.irlsupreme.service.AltStreamDebug.events.trySend(it) }
         }
         intent.getStringExtra("debug_hype")?.let { phase -> // a pretend hype train, without Twitch
             val now = System.currentTimeMillis()

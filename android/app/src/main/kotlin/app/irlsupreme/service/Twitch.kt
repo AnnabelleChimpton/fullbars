@@ -93,7 +93,9 @@ object ChatFeed {
 
     /** [e] as a highlighted line: the name, what they did, and their message if any. */
     fun addSupport(e: SupportEntry) {
-        _lines.update { (it + ChatLine("support-${e.id}", e.name, null, e.message.orEmpty(), isCommand = false, notice = e.did, support = true)).takeLast(KEEP) }
+        // In chat the platform's mark already says where it came from, so the words don't say it again.
+        val did = e.platform.mark?.let { e.did.removeSuffix(" on $it") } ?: e.did
+        _lines.update { (it + ChatLine("support-${e.id}", e.name, null, e.message.orEmpty(), isCommand = false, notice = did, support = true, platform = e.platform)).takeLast(KEEP) }
     }
 
     /** A line from another platform's chat (AltStream), unless one with its id is already here. */

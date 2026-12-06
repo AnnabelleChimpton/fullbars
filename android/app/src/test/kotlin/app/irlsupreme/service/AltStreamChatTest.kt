@@ -381,4 +381,37 @@ class AltStreamChatClientTest {
         assertEquals(4_000L, AltStreamChatClient.backoffMs(1))
         assertEquals(60_000L, AltStreamChatClient.backoffMs(9))
     }
+
+    @Test fun `AltStream support becomes the alert of its kind, marked as AltStream`() {
+        fun parsed(json: String) = AltStreamChatParser.parse(json).single() as AltStreamEvent.Support
+        val tip = parsed("""{"type":"tip","id":"t1","data":{"from":"Kit","amount":"5.00","currency":"USD","message":"for coffee"}}""")
+        assertEquals(AltSupportKind.TIP, tip.kind)
+        assertEquals("$5.00", tip.amount)
+        assertEquals(app.irlsupreme.twitch.TwitchAlert.Tip("altstream-t1", "Kit", "$5.00"), AltStreamAlerts.of(tip))
+
+        val sub = parsed("""{"type":"subscription","id":"s","data":{"username":"Moe","tier":"Silver"}}""")
+        assertEquals(AlertKind.SUB, AltStreamAlerts.of(sub)?.let { AlertKind.of(it) })
+        assertEquals("became a supporter on AltStream", AltStreamAlerts.entry(sub, big = false, atMs = 0).did)
+        val raid = parsed("""{"type":"raid","id":"x","data":{"raider":"Moe","viewerCount":15}}""")
+        assertEquals(app.irlsupreme.twitch.TwitchAlert.Raid("altstream-x", "Moe", 15), AltStreamAlerts.of(raid))
+        val reward = parsed("""{"type":"redemption","id":"r","author":"Sam","data":{"from":"Sam","rewardName":"Hydrate","userInput":"now please"}}""")
+        assertEquals(app.irlsupreme.twitch.TwitchAlert.Reward("altstream-r", "Sam", "Hydrate", 0, "now please"), AltStreamAlerts.of(reward))
+        val shop = parsed("""{"type":"shop","id":"p","data":{"from":"Ivy"}}""")
+        assertNull(AltStreamAlerts.of(shop))
+
+        // Listed with where it came from, and never offered Thank: the app can't post in AltStream chat.
+        val e = AltStreamAlerts.entry(tip, big = false, atMs = 0)
+        assertEquals(ChatPlatform.ALTSTREAM, e.platform)
+        assertEquals("tipped $5.00 on AltStream", e.did)
+        assertFalse(e.canThank)
+        assertNull(ThankText.of(e, ThankText.DEFAULT))
+        // A raider on AltStream has no Twitch channel to shout out.
+        assertFalse(AltStreamAlerts.entry(raid, big = true, atMs = 0).canShoutOut)
+        val s = AltStreamAlerts.entry(shop, big = false, atMs = 0)
+        assertEquals("Ivy bought from your shop on AltStream", "${s.name} ${s.did}")
+        // A big tip is still big, by the Tips setting.
+        assertTrue(AlertFilter.isBig(AltStreamAlerts.of(parsed("""{"type":"tip","id":"b","data":{"from":"K","amount":"25.00","currency":"USD"}}"""))!!, AlertOptions().of(AlertKind.TIP)))
+        // And counts in the recap.
+        assertEquals(1, SupportSummary.of(listOf(e)).tips)
+    }
 }

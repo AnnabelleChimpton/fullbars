@@ -70,6 +70,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -205,6 +206,7 @@ fun HomeScreen(c: SetupController, nav: Navigator) {
             if (countUp) announce(view, recapAnnouncement(recap, c.lastStartWasTest, c.lastStartWasBonded))
         }
         Column(m.verticalScroll(scroll).padding(bottom = 24.dp)) {
+            ServerStillOnAir(c)
             c.unexpectedEnd?.let { UnexpectedEndCard(it, onFix = c::openAppSettings, onDismiss = c::dismissUnexpectedEnd) }
             if (c.unexpectedEnd == null) RecapSlot(c, countUp, reduced, onDone = {
                 FbHaptics.play(view, HapticPattern.KEY)
@@ -450,7 +452,7 @@ private fun RecapSlot(c: SetupController, countUp: Boolean, reduced: Boolean, on
                 v.summary, wasTest = c.lastStartWasTest, bonded = c.lastStartWasBonded, links = c.recapLinks,
                 countUp = countUp, onOpenInspector = c::openInspector, onDone = onDone,
                 hear = if (c.lastStartWasTest && v.summary.liveDurationMs > 0) ({ HearTestStream(v.summary.endedAtMs) }) else null,
-                support = c.recapSupport, raid = c.recapRaid,
+                support = c.recapSupport, raid = c.recapRaid, viaObs = c.lastStartWasObs,
             )
         }
     }
@@ -1094,4 +1096,17 @@ private fun FollowAlertsOff(follows: Boolean, onSignIn: () -> Unit) {
         Spacer(Modifier.width(8.dp))
         FbButton("Sign in again", onSignIn, kind = FbButtonKind.Text)
     }
+}
+
+/**
+ * Above everything on Home: the server is still on air after this phone stopped (its slate on Twitch and every Also
+ * stream to output), or an end this phone made hasn't been confirmed yet. End it now tells the server.
+ */
+@Composable
+private fun ServerStillOnAir(c: SetupController) {
+    val pending by app.irlsupreme.service.ServerEnd.unconfirmed.collectAsState()
+    val text = c.serverOnAir ?: if (pending != null && !c.streaming && c.combine && c.pairing != null) {
+        "Your server hasn't confirmed the stream ended. Fullbars keeps trying; End it now tries again."
+    } else return
+    InlineError(text, actionLabel = if (c.endingOnServer) "Ending…" else "End it now", onAction = { c.endOnServer() }, modifier = Modifier.padding(top = 8.dp))
 }

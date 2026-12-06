@@ -411,7 +411,8 @@ class StreamEngine(private val context: Context) {
         monitor = null
         val out = output
         val comp = compositor
-        if (out != null && comp != null) {
+        // The summary is for the recap only: nothing in it may stop the output from stopping below.
+        if (out != null && comp != null) runCatching {
             countRungTime(System.currentTimeMillis(), comp.thermalRung)
             _lastSession.value = SessionSummary(
                 startedAtMs = startedAtMs,
@@ -429,20 +430,26 @@ class StreamEngine(private val context: Context) {
                 batterySpanMs = if (batteryStartPct >= 0) batteryLastMs - batteryStartMs else 0,
             )
         }
-        ingest?.stop(); ingest = null
-        ingestListener = null
-        cameraAudio?.close(); cameraAudio = null
-        cameraStatus = null
-        cameraPublishedAtMs = 0
-        output?.stop(); output = null
-        abr = null
-        rtmpAbr = null
-        stopCaptions()
-        audio?.stop(); audio = null
-        music?.stop(); music = null
-        _micLevel.value = app.irlsupreme.engine.audio.MicLevel.SILENT
-        compositor?.stop(); compositor = null
-        _state.value = EngineState(running = false)
+        // Each step on its own: one that throws must never leave the output sending, or the state saying it's running
+        // (the app would then take END for already done). The output stops first of all.
+        try {
+            runCatching { output?.stop() }.onFailure { android.util.Log.w(TAG, "output stop: ${it.javaClass.simpleName}") }
+            output = null
+            runCatching { ingest?.stop() }; ingest = null
+            ingestListener = null
+            runCatching { cameraAudio?.close() }; cameraAudio = null
+            cameraStatus = null
+            cameraPublishedAtMs = 0
+            abr = null
+            rtmpAbr = null
+            runCatching { stopCaptions() }
+            runCatching { audio?.stop() }; audio = null
+            runCatching { music?.stop() }; music = null
+            _micLevel.value = app.irlsupreme.engine.audio.MicLevel.SILENT
+            runCatching { compositor?.stop() }; compositor = null
+        } finally {
+            _state.value = EngineState(running = false)
+        }
     }
 
     /**

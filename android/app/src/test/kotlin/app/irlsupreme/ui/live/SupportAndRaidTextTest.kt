@@ -44,6 +44,7 @@ class SupportAndRaidTextTest {
     @Test fun `support in the notice line and how long ago`() {
         assertEquals("Sam gifted 5 subs · tap, then Thank", supportNoticeText(SupportWords.entry(TwitchAlert.GiftSubs("1", "Sam", 5, "1000"), true, 0)))
         assertEquals("Sam followed", supportNoticeText(SupportWords.entry(TwitchAlert.Follow("1", "Sam"), false, 0)))
+        assertEquals("Kit tipped $25.00 on AltStream", supportNoticeText(SupportWords.entry(TwitchAlert.Tip("altstream-1", "Kit", "$25.00"), true, 0)))
         assertEquals("Sam raided with 30 viewers · tap, then Shout out", supportNoticeText(SupportWords.entry(TwitchAlert.Raid("1", "Sam", 30, "9", "sam"), true, 0)))
         assertEquals("just now", supportAgo(0, 59_000))
         assertEquals("4 min ago", supportAgo(0, 4 * 60_000))

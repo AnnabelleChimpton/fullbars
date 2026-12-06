@@ -55,6 +55,22 @@ class SessionStore(private val context: Context) {
         )
     }
 
+    /** An end the BRB server hasn't confirmed ([ServerEnd]); null clears it. */
+    fun setEndUnconfirmed(u: ServerEnd.Unconfirmed?) {
+        prefs.edit().apply {
+            if (u == null) { remove(END_START); remove(END_STREAM); remove(END_AT) } else {
+                putLong(END_START, u.startMs)
+                putLong(END_AT, u.endedAtMs)
+                if (u.stream == null) remove(END_STREAM) else putString(END_STREAM, u.stream)
+            }
+        }.apply()
+    }
+
+    fun endUnconfirmed(): ServerEnd.Unconfirmed? =
+        if (!prefs.contains(END_START)) null else prefs.getLong(END_START, 0).let { start ->
+            ServerEnd.Unconfirmed(start, prefs.getString(END_STREAM, null), prefs.getLong(END_AT, start))
+        }
+
     /** This stream's support and how it ended (a raid), for the recap; null or empty clears it. */
     fun saveSupport(summary: SupportSummary?, raid: String?) {
         prefs.edit().apply {
@@ -137,5 +153,8 @@ class SessionStore(private val context: Context) {
         const val STARTED = "started_at"
         const val SUPPORT = "s_support"
         const val RAID = "s_raid"
+        const val END_START = "end_unconfirmed_start"
+        const val END_STREAM = "end_unconfirmed_stream"
+        const val END_AT = "end_unconfirmed_at"
     }
 }

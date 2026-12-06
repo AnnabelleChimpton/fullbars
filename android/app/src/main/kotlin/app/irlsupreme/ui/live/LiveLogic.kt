@@ -431,7 +431,7 @@ internal const val BIG_NOTICE_MS = 60_000L
 internal fun supportNoticeText(e: app.irlsupreme.service.SupportEntry): String =
     "${e.name} ${e.did}" + when {
         e.canShoutOut -> " · tap, then Shout out"
-        e.big && e.thanksFor != null -> " · tap, then Thank"
+        e.big && e.canThank -> " · tap, then Thank"
         else -> ""
     }
 

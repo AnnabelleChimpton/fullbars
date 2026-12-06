@@ -100,6 +100,8 @@ class StreamService : Service() {
     private var ending = false
     /** Bumped on every start and stop, so work posted back for an older one is dropped. */
     private var generation = 0
+    /** When this stream started: names its session log, which a late end-request retry writes to. */
+    private var startedAtMs = 0L
     private var destroyed = false
 
     override fun onCreate() {
@@ -124,6 +126,9 @@ class StreamService : Service() {
                 if (bondHost == null && url == null) return stopAndForget(EndReason.USER) // not live: just goes
                 acquireLocks()
                 val startMs = SessionStore(this).markLive()
+                startedAtMs = startMs
+                // Only a stream through the BRB server stops an earlier end's retries (a direct stream can't confuse it).
+                if (bondHost != null) { EndRetry.streamStarted(); ServerEnd.clear(this) }
                 live = true
                 ending = false
                 val gen = ++generation
@@ -241,6 +246,8 @@ class StreamService : Service() {
         HypeTrainNow.clear()
         AdBreaks.clear()
         AlertQueue.onPosted = { a -> main.post { onAlertArrived(a) } }
+        altDebugJob?.cancel()
+        altDebugJob = scope.launch { for (e in AltStreamDebug.events) onAltStreamEvent(e) }
         startAlerts(config.width, config.height)
         startTts()
         startTips()
@@ -567,26 +574,33 @@ class StreamService : Service() {
         FAILED_START("the stream didn't start", false),
         SYSTEM("Android stopped the service while live", false),
         RAID("the stream ended after a raid", true),
+        REMOTE("a mod ended the stream from the mod remote", true),
     }
 
     /**
      * Engine thread, before the engine stops: tells the paired BRB server this end is on purpose, so it ends the Twitch
-     * output when the session closes instead of treating it as a drop. Bounded by [BrbClient.END_TIMEOUT_MS]; a failure
-     * is logged and the stop goes on (the server then falls back to its own rules).
+     * output (and every Also stream to output) when the session closes instead of holding the slate as for a dropout.
+     * Over the stream's own warm connection, so it's one round trip, not a fresh TLS handshake on a busy uplink. If it
+     * doesn't get through, the end is marked unconfirmed (Home and the end card say so) and [ServerEnd] keeps trying.
+     * [stream] and [epoch] are read when the end was decided, so a stream started since can't take their place.
      */
-    private fun tellServerEnded(log: SessionLog?) {
+    private fun tellServerEnded(log: SessionLog?, stream: String?, epoch: Int, startMs: Long) {
         if (startedTarget !is OutputTarget.Bonded || !engine.state.value.running) return
         val t0 = System.nanoTime()
         val result = runCatching {
             val pairing = BrbPairingStore(SecretStore(this)).load() ?: throw BrbException("no paired BRB server")
-            BrbClient(pairing).end(stream = BrbStream.current(this))
+            brbClient(pairing).end(timeoutMs = EndRetry.FIRST_TRY_MS, stream = stream)
         }
         val ms = (System.nanoTime() - t0) / 1_000_000
         result.onSuccess {
+            ServerEnd.confirmed(this)
             log?.line("told the BRB server this end is deliberate ($ms ms)")
         }.onFailure { e ->
             Log.w(TAG, "BRB server end not confirmed: ${e.javaClass.simpleName}: ${e.message}")
-            log?.line("couldn't tell the BRB server this end is deliberate ($ms ms): ${e.javaClass.simpleName}: ${e.message}")
+            log?.line("couldn't tell the BRB server this end is deliberate ($ms ms): ${e.javaClass.simpleName}: ${e.message}; trying again until it does")
+            val u = ServerEnd.Unconfirmed(startMs, stream, endedAtMs = System.currentTimeMillis())
+            ServerEnd.failed(this, u)
+            ServerEnd.retry(this, u, epoch)
         }
     }
 
@@ -726,6 +740,7 @@ class StreamService : Service() {
     }
 
     private var altStreamJob: Job? = null
+    private var altDebugJob: Job? = null
     private val altStreamChat by lazy { AltStreamChatClient() }
 
     /**
@@ -762,13 +777,27 @@ class StreamService : Service() {
                     ChatSpeechText.utterance(e.name, e.text, null, blockedWords())?.let { chatSpeaker().say(it) }
                 }
             }
+            // Support goes the way Twitch's does (alert on stream, Support list, notice, buzz, recap), through
+            // AlertQueue, which tells onAlertArrived. A shop purchase has no alert kind: listed and buzzed here instead.
+            // What was missed while reconnecting is listed for the recap, quietly, and never drawn late on stream.
             is AltStreamEvent.Support -> {
                 val s = AltStreamLines.safe(e, blockedWords())
-                ChatFeed.addLine(AltStreamLines.of(s, now))
-                sessionLog?.line(if (s.missed) "AltStream support (missed while reconnecting)" else "AltStream support")
-                if (!s.missed) {
-                    app.irlsupreme.ui.theme.FbHaptics.play(this, app.irlsupreme.ui.theme.HapticPattern.ALERT)
-                    if (readAloudMode() != ReadAloud.OFF) chatSpeaker().say("${s.name} ${s.did}")
+                val alert = AltStreamAlerts.of(s)
+                when {
+                    s.missed -> {
+                        ChatFeed.addLine(AltStreamLines.of(s, now))
+                        SupportLog.add(AltStreamAlerts.entry(s, big = false, atMs = now))
+                        sessionLog?.line("AltStream support (missed while reconnecting)")
+                    }
+                    alert != null -> AlertQueue.post(alert)
+                    else -> {
+                        val entry = AltStreamAlerts.entry(s, big = false, atMs = now)
+                        SupportLog.add(entry)
+                        ChatFeed.addSupport(entry)
+                        sessionLog?.line("support: shop on AltStream")
+                        app.irlsupreme.ui.theme.FbHaptics.play(this, app.irlsupreme.ui.theme.HapticPattern.ALERT)
+                        if (readAloudMode() != ReadAloud.OFF) chatSpeaker().say("${entry.name} ${entry.did}")
+                    }
                 }
             }
             is AltStreamEvent.Delete -> ChatFeed.remove(AltStreamLines.lineId(e.targetId))
@@ -794,8 +823,17 @@ class StreamService : Service() {
                 twitch.startRaid(target.id)
                 val now = System.currentTimeMillis()
                 val confirmable = twitch.chat.alertSubscriptions.value.raids is SubscriptionStatus.Active
-                RaidState.set(RaidPhase.Pending(target, now, now + RaidRules.COUNTDOWN_MS, confirmable))
+                val pending = RaidPhase.Pending(target, now, now + RaidRules.COUNTDOWN_MS, confirmable)
+                RaidState.set(pending)
                 sessionLog?.line("raid: started (90 s countdown${if (confirmable) "" else "; Twitch won't confirm it, so no automatic end"})")
+                // Twitch should have said by now: the streamer, who may have walked off, is told firmly so they can end.
+                launch {
+                    delay(pending.goesAtMs + RaidRules.OVERDUE_MS - System.currentTimeMillis() + 500)
+                    if (RaidState.phase.value == pending) {
+                        sessionLog?.line("raid: Twitch hasn't confirmed it went; offering to end")
+                        app.irlsupreme.ui.theme.FbHaptics.play(this@StreamService, app.irlsupreme.ui.theme.HapticPattern.ALERT_BIG)
+                    }
+                }
                 if (RaidSettings.endingCard(this@StreamService)) engine.setScene(Scene.ENDING)
                 RaidRules.chatMessage(RaidSettings.message(this@StreamService), target)?.let { chat(it) }
                 if (fromChat) chat("Raiding ${target.name} in 90 seconds. !unraid to cancel.")
@@ -816,6 +854,8 @@ class StreamService : Service() {
                 val endAt = if (startedHere) RaidRules.endAt(now, RaidSettings.autoEnd(this@StreamService)) else null
                 RaidState.set(RaidPhase.Sent(t, viewers, endAt))
                 sessionLog?.line("raid: sent ($viewers viewers)" + if (endAt != null) "; ending in ${RaidRules.END_AFTER_MS / 1000} s" else "")
+                // The 10 s to Keep streaming start now: felt, whatever is on screen.
+                if (endAt != null) app.irlsupreme.ui.theme.FbHaptics.play(this@StreamService, app.irlsupreme.ui.theme.HapticPattern.ALERT_BIG)
                 if (endAt != null) launch {
                     delay(endAt - now)
                     val p = RaidState.phase.value
@@ -846,7 +886,8 @@ class StreamService : Service() {
                 RaidState.set(it.copy(endAtMs = null))
                 sessionLog?.line("raid: kept streaming")
             }
-            RaidRequest.EndNow -> main.post { stopAndForget(EndReason.RAID) }
+            // The streamer's own button: their end, not one made for them.
+            RaidRequest.EndNow -> main.post { stopAndForget(EndReason.USER) }
             is RaidRequest.SimulateSent -> if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) went(r.target, r.viewers)
             RaidRequest.Dismiss -> RaidState.phase.value.let { if (it is RaidPhase.Failed || (it is RaidPhase.Sent && it.endAtMs == null)) RaidState.set(RaidPhase.Idle) }
         }
@@ -972,13 +1013,19 @@ class StreamService : Service() {
                 // Your own scenes go up with their names, so the remote shows a button for each.
                 val own = SceneNames.created.map { (scene, name) -> scene.name to name }
                 val raid = raidLineForRemote(RaidState.phase.value, System.currentTimeMillis())
-                runCatching { client.pollRemote(st.running, st.scene.name, !st.micMuted, own, raid) }.getOrNull()?.forEach { cmd ->
+                runCatching { client.pollRemote(st.running, st.scene.name, !st.micMuted, own, raid, ModSettings.canEnd(this@StreamService)) }.getOrNull()?.forEach { cmd ->
                     when (cmd) {
                         is RemoteCommand.Raid -> if (ModSettings.canRaid(this@StreamService)) {
                             Log.i(TAG, "mod remote: raid")
                             RaidState.request(RaidRequest.StartByLogin(cmd.login))
                         } else {
                             Log.i(TAG, "mod remote: raid ignored (mods can't raid, in Settings)")
+                        }
+                        RemoteCommand.End -> {
+                            // The server has ended its outputs already (it checked the streamer allows it); the phone
+                            // stops too, or it would reconnect and start the stream again.
+                            Log.i(TAG, "mod remote: end the stream")
+                            main.post { stopAndForget(EndReason.REMOTE) }
                         }
                         RemoteCommand.Unraid -> {
                             Log.i(TAG, "mod remote: cancel the raid")
@@ -1043,7 +1090,8 @@ class StreamService : Service() {
                 app.irlsupreme.twitch.HypePhase.LEVEL -> "reached level ${hype.level}"
                 app.irlsupreme.twitch.HypePhase.END -> "ended at level ${hype.level}"
             }
-            else "support: ${kind.name.lowercase()}" + (if (big) " (big)" else "") + (if (shows) "" else " (not shown on stream)"),
+            else "support: ${kind.name.lowercase()}" + (if (entry.platform == ChatPlatform.ALTSTREAM) " on AltStream" else "") +
+                (if (big) " (big)" else "") + (if (shows) "" else " (not shown on stream)"),
         )
         if (shows || big || kind == AlertKind.REWARD || hype != null) {
             val pattern = when {
@@ -1054,7 +1102,7 @@ class StreamService : Service() {
             app.irlsupreme.ui.theme.FbHaptics.play(this, pattern)
             if (readAloudMode() != ReadAloud.OFF) chatSpeaker().say("${entry.name} ${entry.did}")
         }
-        if (entry.thanksFor != null && !SampleAlert.isSample(a) && ThankSettings.auto(this)) SupportLog.thank(entry.id)
+        if (entry.canThank && !SampleAlert.isSample(a) && ThankSettings.auto(this)) SupportLog.thank(entry.id)
         // A raider is someone to raid back one day.
         if (a is app.irlsupreme.twitch.TwitchAlert.Raid && !SampleAlert.isSample(a) && a.userId != null && a.login != null) {
             RaidFriends.remember(this, RaidTarget(a.userId!!, a.login!!, a.user))
@@ -1559,6 +1607,7 @@ class StreamService : Service() {
         AlertQueue.clear()
         twitchJob?.cancel(); twitchJob = null
         altStreamJob?.cancel(); altStreamJob = null
+        altDebugJob?.cancel(); altDebugJob = null
         ChatFeed.clear()
         logJob?.cancel(); logJob = null
         eventsJob?.cancel(); eventsJob = null
@@ -1571,13 +1620,29 @@ class StreamService : Service() {
      * all come here on the main thread; only the first one counts.
      */
     private fun stopAndForget(reason: EndReason, markEnded: Boolean = true): Int {
+        if (destroyed) return START_NOT_STICKY // a late request after onDestroy: everything is already stopped
         if (!live) {
-            // Nothing streaming (a second End, or a start without a target): just make sure the service goes.
-            if (!ending) { releaseLocks(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+            // Nothing streaming (a second End, or a start without a target): just make sure the service goes, and if
+            // an earlier stop failed partway with the engine still running, stop it again.
+            if (!ending) {
+                engineExec.execute { if (engine.state.value.running) stopEngine(markEnded = true) }
+                releaseLocks(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+            }
             return START_NOT_STICKY
         }
         live = false
         ending = true
+        // On a deliberate end, viewers see the Ending card and hear nothing from here on: the last second or two while
+        // the server is told and the output stops must not be the camera and mic the streamer thinks are off.
+        if (reason.deliberate && engine.state.value.running) runCatching {
+            engine.setMicMuted(true)
+            engine.setScene(Scene.ENDING)
+        }
+        // Read now, before anything else can start: the stream this end is for.
+        val endStream = BrbStream.current(this)
+        val endEpoch = EndRetry.epoch
+        val endStartMs = startedAtMs
+        if (reason == EndReason.MOD || reason == EndReason.RAID || reason == EndReason.REMOTE) tellEndedForYou(reason)
         val gen = ++generation
         val log = sessionLog
         sessionLog = null
@@ -1589,8 +1654,14 @@ class StreamService : Service() {
         SessionStore(this).saveSupport(SupportSummary.of(SupportLog.entries.value), RaidState.recapLine())
         stopSideFeatures()
         engineExec.execute {
-            if (reason.deliberate) tellServerEnded(log)
-            stopEngine(markEnded, log, reason.words, screenOffMs, pocketMs)
+            // The engine stops whatever happens while telling the server.
+            try {
+                if (reason.deliberate) tellServerEnded(log, endStream, endEpoch, endStartMs)
+            } catch (t: Throwable) {
+                Log.w(TAG, "telling the server about the end: ${t.javaClass.simpleName}")
+            } finally {
+                stopEngine(markEnded, log, reason.words, screenOffMs, pocketMs)
+            }
             main.post {
                 if (gen != generation || destroyed) return@post // a new stream started meanwhile: it owns the service
                 ending = false
@@ -1667,6 +1738,34 @@ class StreamService : Service() {
         )
     }
 
+    /**
+     * An end the streamer didn't make themselves (a mod's !end, the end after a raid): a firm buzz and a notification
+     * that says who ended it, since they may be looking at the camera, another app, or nothing at all.
+     */
+    private fun tellEndedForYou(reason: EndReason) {
+        app.irlsupreme.ui.theme.FbHaptics.play(this, app.irlsupreme.ui.theme.HapticPattern.HOLD_DONE)
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.createNotificationChannel(NotificationChannel(ENDED_CHANNEL, "Stream ended", NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(
+            this, 1, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = when (reason) {
+            EndReason.MOD -> "A mod ended your stream (!end)."
+            EndReason.REMOTE -> "A mod ended your stream from the mod remote."
+            EndReason.RAID -> RaidState.recapLine()?.let { "$it. Your stream ended after the raid." } ?: "Your stream ended after the raid."
+            else -> return
+        }
+        val n = Notification.Builder(this, ENDED_CHANNEL)
+            .setSmallIcon(app.irlsupreme.R.drawable.ic_stat_fullbars)
+            .setContentTitle("Your stream ended")
+            .setContentText(text)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        runCatching { nm.notify(ENDED_NOTIFICATION_ID, n) }
+    }
+
     private fun acquireLocks() {
         if (wakeLock == null) {
             wakeLock = getSystemService(PowerManager::class.java)
@@ -1687,6 +1786,8 @@ class StreamService : Service() {
         private const val TAG = "Engine"
         private const val CHANNEL = "live"
         private const val NOTIFICATION_ID = 1
+        private const val ENDED_CHANNEL = "ended"
+        private const val ENDED_NOTIFICATION_ID = 2
         private const val MIN_REDRAW_MS = 300L
         private const val REDRAW_EVERY_MS = 5_000L
         /** Draw a timer just after its second turns, never just before (which would show the old figure again). */

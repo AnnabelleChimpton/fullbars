@@ -605,6 +605,19 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
     val showChat = !overlays.chat || programHidesChat(state.scene, state.weakSignal, overlays.onCards || cardShowsChat)
     // The ticker opens the full chat, even when the stream draws it: the overlay is just as short.
     val onChat: (() -> Unit)? = if (ending) null else ({ chatOpen = !chatOpen; scenesOpen = false; micOpen = false; raidOpen = false; sheetKind = SheetKind.CHAT })
+    // When a raid is about to end the stream (it went, with 10 s to Keep streaming) or Twitch hasn't confirmed it, the
+    // raid panel must be seen: Details and the Pocket screen give way to it, and an open sheet closes.
+    LaunchedEffect(raid) {
+        val r = raid
+        val urgent: suspend () -> Unit = { details = false; pocketScreen = false; scenesOpen = false; micOpen = false; chatOpen = false; raidOpen = false }
+        when {
+            r is app.irlsupreme.service.RaidPhase.Sent && r.endAtMs != null -> urgent()
+            r is app.irlsupreme.service.RaidPhase.Pending -> {
+                delay((r.goesAtMs + app.irlsupreme.service.RaidRules.OVERDUE_MS - System.currentTimeMillis()).coerceAtLeast(0) + 500)
+                if (raid == r) urgent()
+            }
+        }
+    }
     // Tapping the notice while it names support opens the Support list on it.
     val openSupport: () -> Unit = {
         chatTab = app.irlsupreme.ui.live.ChatTab.SUPPORT

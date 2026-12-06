@@ -458,6 +458,8 @@ fun RecapCard(
     support: app.irlsupreme.service.SupportSummary? = null,
     /** How it ended, if with a raid. */
     raid: String? = null,
+    /** It went through the streamer's own OBS, which keeps broadcasting to Twitch until they stop it there. */
+    viaObs: Boolean = false,
 ) {
     val c = LocalFbColors.current
     val reduced = FbMotion.rememberReduced()
@@ -498,6 +500,7 @@ fun RecapCard(
             encoderLine(s.encoderRecoveries)?.let { HelpText(it) }
             Readout(recapCells(s, links, p), Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
             raid?.let { HelpText(it, Modifier.padding(top = 8.dp)) }
+            if (viaObs) InlineError("Fullbars stopped sending to your OBS. OBS is still streaming to Twitch until you stop it there.")
             support?.let { RecapThanks(it) }
         }
         FlowRow(

@@ -66,13 +66,22 @@ sealed interface AltStreamEvent {
         val missed: Boolean = false,
     ) : AltStreamEvent
 
-    /** Support: a tip, a membership, a raid, a reward redeemed. [did] follows the name ("tipped $5.00"). */
+    /**
+     * Support: a tip, a membership, a shop purchase, a raid, a reward redeemed. [did] follows the name ("tipped
+     * $5.00"). [amount]: a tip's money, ready to show; [tier]: a membership's tier name; [viewers]: a raid's;
+     * [reward]: the reward's name.
+     */
     data class Support(
         val id: String?,
         val name: String,
         val did: String,
         val message: String?,
         val missed: Boolean = false,
+        val kind: AltSupportKind = AltSupportKind.TIP,
+        val amount: String? = null,
+        val tier: String? = null,
+        val viewers: Long? = null,
+        val reward: String? = null,
     ) : AltStreamEvent
 
     /** A mod deleted a message. */
@@ -114,22 +123,28 @@ object AltStreamChatParser {
             "redemption" -> {
                 val reward = (o.str("rewardName") ?: data?.str("rewardName") ?: o.obj("reward")?.str("name") ?: data?.obj("reward")?.str("name"))?.let { clean(it, MAX_LABEL) }
                 support(o, data, id, if (reward != null) "redeemed $reward" else "redeemed a reward", data?.str("userInput") ?: o.str("userInput"))
+                    .copy(kind = AltSupportKind.REWARD, reward = reward)
             }
             "tip" -> {
                 val amount = money(data?.get("amount") ?: o["amount"], data?.str("currency") ?: o.str("currency"))
                 support(o, data, id, if (amount != null) "tipped $amount" else "tipped", data?.str("message") ?: o.str("message"))
+                    .copy(kind = AltSupportKind.TIP, amount = amount)
             }
             "subscription" -> {
                 val tier = (data?.str("tier") ?: o.str("tier"))?.let { clean(it, MAX_LABEL) }
                 support(o, data, id, if (tier != null) "became a supporter ($tier)" else "became a supporter", data?.str("message"))
+                    .copy(kind = AltSupportKind.SUPPORTER, tier = tier)
             }
-            "shop" -> support(o, data, id, "bought from your shop", data?.str("message"))
+            "shop" -> support(o, data, id, "bought from your shop", data?.str("message")).copy(kind = AltSupportKind.SHOP)
             "raid", "raid_received" -> {
                 val raider = data?.get("raider") ?: o["raider"]
                 val name = (raider as? JsonObject)?.let { it.str("displayName") ?: it.str("name") ?: it.str("username") } ?: (raider as? JsonPrimitive)?.contentOrNull()
                 val viewers = (data?.get("viewerCount") ?: o["viewerCount"] ?: data?.get("viewers"))?.let { (it as? JsonPrimitive)?.longOrNull }
                 val did = if (viewers != null) "raided with $viewers viewer${if (viewers == 1L) "" else "s"}" else "raided"
-                AltStreamEvent.Support(id, name?.let { clean(it, MAX_NAME) }?.ifEmpty { null } ?: authorName(o, data) ?: SOMEONE, did, null)
+                AltStreamEvent.Support(
+                    id, name?.let { clean(it, MAX_NAME) }?.ifEmpty { null } ?: authorName(o, data) ?: SOMEONE, did, null,
+                    kind = AltSupportKind.RAID, viewers = viewers,
+                )
             }
             "delete" -> (o.str("targetId") ?: data?.str("targetId"))?.let { AltStreamEvent.Delete(it) }
             "clear" -> AltStreamEvent.Clear
@@ -436,6 +451,42 @@ class AltStreamChatClient(
             OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
         }
     }
+}
+
+/** Pretend AltStream events from the debug hooks, handled as if the feed sent them. Nothing else writes here. */
+object AltStreamDebug {
+    val events = kotlinx.coroutines.channels.Channel<AltStreamEvent>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+}
+
+/** What kind of support an AltStream event is. */
+enum class AltSupportKind { TIP, SUPPORTER, SHOP, RAID, REWARD }
+
+/**
+ * AltStream support as the alerts Twitch's become, so it goes through the same path: the on-stream alert with the
+ * streamer's settings for its kind, the Support list, the notice line, the buzz and the recap. Its id starts with
+ * "altstream-" ([AltStreamLines.lineId]), which is how the Support list knows where it came from. A shop purchase has no
+ * alert kind of its own: null, and it's listed without one. Pure, for tests.
+ */
+object AltStreamAlerts {
+    const val ID_PREFIX = "altstream-"
+
+    fun of(e: AltStreamEvent.Support): app.irlsupreme.twitch.TwitchAlert? {
+        val id = AltStreamLines.lineId(e.id)
+        return when (e.kind) {
+            AltSupportKind.TIP -> app.irlsupreme.twitch.TwitchAlert.Tip(id, e.name, e.amount.orEmpty())
+            AltSupportKind.SUPPORTER -> app.irlsupreme.twitch.TwitchAlert.Sub(id, e.name, "1000", prime = false, months = null, message = e.message)
+            AltSupportKind.RAID -> app.irlsupreme.twitch.TwitchAlert.Raid(id, e.name, e.viewers?.coerceIn(0, Int.MAX_VALUE.toLong())?.toInt() ?: 0)
+            AltSupportKind.REWARD -> app.irlsupreme.twitch.TwitchAlert.Reward(id, e.name, e.reward ?: "a reward", 0, e.message)
+            AltSupportKind.SHOP -> null
+        }
+    }
+
+    /** [e] as a Support list entry: through its alert when it has one, as itself (a shop purchase) when not. */
+    fun entry(e: AltStreamEvent.Support, big: Boolean, atMs: Long): SupportEntry =
+        of(e)?.let { SupportWords.entry(it, big, atMs) }
+            ?: SupportEntry(AltStreamLines.lineId(e.id), atMs, null, e.name, e.did + " on AltStream", thanksFor = null, message = e.message, platform = ChatPlatform.ALTSTREAM)
+
+    fun isAltStream(id: String): Boolean = id.startsWith(ID_PREFIX)
 }
 
 /**

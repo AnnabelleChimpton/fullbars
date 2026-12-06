@@ -648,7 +648,7 @@ private fun RaidSection(signedOut: Boolean) {
     )
     SwitchRow(
         "End the stream after the raid",
-        supporting = "10 seconds after Twitch sends your viewers, with a button to keep streaming.",
+        supporting = "10 seconds after Twitch sends your viewers, with a button to keep streaming. With My OBS, this stops sending to OBS; stop streaming in OBS too.",
         checked = autoEnd,
         onCheckedChange = { autoEnd = it; app.irlsupreme.service.RaidSettings.setAutoEnd(ctx, it) },
     )

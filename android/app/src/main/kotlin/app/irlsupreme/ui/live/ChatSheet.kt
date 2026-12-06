@@ -225,7 +225,7 @@ private fun SupportRow(e: SupportEntry, now: Long, canThank: Boolean) {
             e.shoutoutNote?.let { Text(it, style = FbType.help, color = c.text2) }
         }
         if (canThank) Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (e.thanksFor != null) {
+            if (e.canThank) {
                 if (e.thanked) Text("Thanked", style = FbType.help, color = c.text2, modifier = Modifier.padding(horizontal = 8.dp))
                 else app.irlsupreme.ui.FbButton("Thank", { SupportLog.thank(e.id) }, kind = app.irlsupreme.ui.FbButtonKind.Secondary)
             }

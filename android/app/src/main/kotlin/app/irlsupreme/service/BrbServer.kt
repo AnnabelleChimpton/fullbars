@@ -182,10 +182,12 @@ class BrbClient(private val pairing: BrbPairing) {
      * go-live on; an empty list clears them. False when the server is older than this feature (it has no such route),
      * so the caller can say so; it only matters when there's something to send. Blocking.
      */
-    fun setExtraOutputs(outputs: List<Pair<String, String>>): Boolean {
+    fun setExtraOutputs(outputs: List<Pair<String, String>>, stream: String? = null): Boolean {
         val arr = org.json.JSONArray()
         outputs.forEach { (name, url) -> arr.put(JSONObject().put("name", name).put("url", url)) }
-        val body = JSONObject().put("outputs", arr).toString().toRequestBody("application/json".toMediaType())
+        // The stream's name ([BrbStream]) rides along: the one call every bonded Go live makes. Older servers ignore it.
+        val body = JSONObject().put("outputs", arr).apply { stream?.let { put("stream", it) } }
+            .toString().toRequestBody("application/json".toMediaType())
         return try {
             call(Request.Builder().url("$base/v1/extra-outputs").put(body))
             true
@@ -211,9 +213,14 @@ class BrbClient(private val pairing: BrbPairing) {
      * Tells the server what viewers see and collects the mods' picks since the last poll (scene names). [own] are the
      * streamer's own scenes, (enum name, name as shown), so the remote can offer them. Blocking.
      */
-    fun pollRemote(live: Boolean, scene: String, micOn: Boolean, own: List<Pair<String, String>> = emptyList(), raid: String = ""): List<RemoteCommand> {
+    fun pollRemote(
+        live: Boolean, scene: String, micOn: Boolean, own: List<Pair<String, String>> = emptyList(), raid: String = "",
+        modsCanEnd: Boolean = true,
+    ): List<RemoteCommand> {
         val scenes = org.json.JSONArray().apply { own.forEach { (id, name) -> put(JSONObject().put("id", id).put("name", name)) } }
+        // modsCanEnd: the server offers mods End stream on the remote only when the streamer allows it.
         val body = JSONObject().put("live", live).put("scene", scene).put("mic", micOn).put("scenes", scenes).put("raid", raid)
+            .put("modsCanEnd", modsCanEnd)
             .toString().toRequestBody("application/json".toMediaType())
         val cmds = call(Request.Builder().url("$base/v1/remote/poll").post(body)).optJSONArray("commands") ?: return emptyList()
         return (0 until cmds.length()).mapNotNull { cmds.optJSONObject(it)?.let(RemoteCommand::of) }
@@ -229,7 +236,8 @@ class BrbClient(private val pairing: BrbPairing) {
      * runs on its own thread and is abandoned when time is up): ending a stream must not wait on a dead link. Throws an
      * IOException ([BrbException] for a refusal or no answer in time) when the server didn't confirm.
      */
-    fun end(timeoutMs: Long = END_TIMEOUT_MS, stream: String? = null) {
+    /** Returns false when the server said the request was for an earlier stream ("stale") and did nothing. */
+    fun end(timeoutMs: Long = END_TIMEOUT_MS, stream: String? = null): Boolean {
         val quick = http.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
         // The stream's name ([BrbStream]): if this request lands late, after the streamer is live again, the server
         // can tell it was for the stream before and leave the new one alone.
@@ -237,7 +245,7 @@ class BrbClient(private val pairing: BrbPairing) {
         val task = FutureTask { call(Request.Builder().url("$base/v1/end").post(body), quick) }
         Thread(task, "brb-end").apply { isDaemon = true }.start()
         try {
-            task.get(timeoutMs, TimeUnit.MILLISECONDS)
+            return !task.get(timeoutMs, TimeUnit.MILLISECONDS).optBoolean("stale")
         } catch (e: TimeoutException) {
             task.cancel(true)
             throw BrbException("The BRB server didn't answer within $timeoutMs ms")
@@ -432,6 +440,8 @@ sealed interface RemoteCommand {
     data object SkipTts : RemoteCommand
     data class Raid(val login: String) : RemoteCommand
     data object Unraid : RemoteCommand
+    /** A mod pressed End stream on the remote (the server already checked the streamer allows it). */
+    data object End : RemoteCommand
 
     companion object {
         /** One command from the server's poll answer; null for one this app doesn't know (a newer server's). */
@@ -439,12 +449,45 @@ sealed interface RemoteCommand {
             o.optString("action") == "skip" -> SkipTts
             o.optString("action") == "raid" -> o.optString("channel").lowercase().takeIf { LOGIN.matches(it) }?.let { Raid(it) }
             o.optString("action") == "unraid" -> Unraid
+            o.optString("action") == "end" -> End
             o.optString("scene").isNotEmpty() -> Scene(o.optString("scene"))
             else -> null
         }
 
         private val LOGIN = Regex("[a-z0-9_]{1,25}")
     }
+}
+
+/**
+ * Retrying "this end is deliberate" when the first try didn't get through. Pure parts, for tests: when to try, when to
+ * stop, and whether the stream it was for is still the newest (a bonded stream starting on this phone bumps [epoch]).
+ */
+object EndRetry {
+    /** The wait before retry [attempt] (0 is the first retry): quick at first, then every 30 s. */
+    fun delayMs(attempt: Int): Long = when (attempt) {
+        0 -> 2_000
+        1 -> 4_000
+        2 -> 8_000
+        3 -> 15_000
+        else -> 30_000
+    }
+
+    /** The server holds a dropped stream's slate for up to 10 minutes (HOLD); past that and a minute, nothing's left to end. */
+    const val GIVE_UP_AFTER_MS = 11 * 60_000L
+
+    /** Each retry may wait this long for the server: nothing is waiting on it now. */
+    const val TIMEOUT_MS = 5_000L
+
+    /** The first try, while the stream is still stopping: the warm connection usually answers in well under a second. */
+    const val FIRST_TRY_MS = 2_000L
+
+    @Volatile var epoch = 0
+        private set
+
+    /** A bonded stream started on this phone: retries for an earlier one stop (an older server would end the new one). */
+    fun streamStarted() { epoch++ }
+
+    fun sameStream(epochThen: Int, epochNow: Int = epoch): Boolean = epochNow == epochThen
 }
 
 /**
@@ -458,8 +501,7 @@ object BrbStream {
 
     /** A new name, remembered as this phone's current stream. */
     fun begin(context: android.content.Context): String {
-        val rnd = java.security.SecureRandom()
-        val id = String(CharArray(22) { ALPHABET[rnd.nextInt(ALPHABET.length)] })
+        val id = name(System.currentTimeMillis())
         prefs(context).edit().putString(KEY, id).apply()
         return id
     }
@@ -468,6 +510,13 @@ object BrbStream {
     fun clear(context: android.content.Context) = prefs(context).edit().remove(KEY).apply()
 
     fun current(context: android.content.Context): String? = prefs(context).getString(KEY, null)
+
+    /**
+     * A new name: the time in base 36, a dash, then 16 random letters. The time part lets the server tell a late
+     * request from an abandoned Go live (an older name) from the current one, and refuse it. Pure, for tests.
+     */
+    fun name(nowMs: Long, rnd: java.util.Random = java.security.SecureRandom()): String =
+        nowMs.toString(36) + "-" + String(CharArray(16) { ALPHABET[rnd.nextInt(ALPHABET.length)] })
 
     private fun prefs(context: android.content.Context) = context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
 }

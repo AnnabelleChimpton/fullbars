@@ -31,7 +31,12 @@ data class SupportEntry(
     val shoutedOut: Boolean = false,
     /** What happened to the last shoutout, when it wasn't simply sent ("Twitch's card needs you live"). */
     val shoutoutNote: String? = null,
+    /** Where it came from. Only Twitch's can be thanked from the app (it can't post in AltStream chat). */
+    val platform: ChatPlatform = ChatPlatform.TWITCH,
 ) {
+    /** Whether Thank can answer it: something to thank for, in a chat the app can post in. */
+    val canThank: Boolean get() = thanksFor != null && platform == ChatPlatform.TWITCH
+
     /** Whether this one can be shouted out: a raider whose channel Twitch named. */
     val canShoutOut: Boolean get() = userId != null && login != null
 }
@@ -39,19 +44,24 @@ data class SupportEntry(
 /** Plain words for each kind of support. Pure, for tests. */
 object SupportWords {
     /** [a] as a Support list entry at [atMs]. */
-    fun entry(a: TwitchAlert, big: Boolean, atMs: Long): SupportEntry = SupportEntry(
-        id = a.id,
-        atMs = atMs,
-        kind = AlertKind.of(a),
-        name = if (a is TwitchAlert.HypeTrain) "Hype train" else a.user.trim().ifEmpty { "Someone" },
-        did = did(a),
-        thanksFor = thanksFor(a),
-        message = message(a),
-        big = big,
-        amount = amount(a),
-        userId = (a as? TwitchAlert.Raid)?.userId,
-        login = (a as? TwitchAlert.Raid)?.login,
-    )
+    fun entry(a: TwitchAlert, big: Boolean, atMs: Long): SupportEntry {
+        val alt = AltStreamAlerts.isAltStream(a.id)
+        return SupportEntry(
+            id = a.id,
+            atMs = atMs,
+            kind = AlertKind.of(a),
+            name = if (a is TwitchAlert.HypeTrain) "Hype train" else a.user.trim().ifEmpty { "Someone" },
+            // AltStream's word for a sub is a supporter; where it came from goes on the end, for the list and recap.
+            did = if (alt) (if (a is TwitchAlert.Sub) "became a supporter" else did(a)) + " on AltStream" else did(a),
+            thanksFor = thanksFor(a),
+            message = message(a),
+            big = big,
+            amount = amount(a),
+            userId = (a as? TwitchAlert.Raid)?.userId,
+            login = (a as? TwitchAlert.Raid)?.login,
+            platform = if (alt) ChatPlatform.ALTSTREAM else ChatPlatform.TWITCH,
+        )
+    }
 
     /** What [a]'s viewer did, in words that follow their name. */
     fun did(a: TwitchAlert): String = when (a) {
@@ -137,6 +147,7 @@ object ThankText {
     private const val MAX = 500
 
     fun of(e: SupportEntry, template: String): String? {
+        if (!e.canThank) return null
         val what = e.thanksFor ?: return null
         val name = if (e.name.equals("anonymous", ignoreCase = true) || e.name == TipName.SOMEONE) "" else "@${e.name.removePrefix("@")}"
         val t = template.trim().ifEmpty { DEFAULT }
