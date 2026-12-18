@@ -290,7 +290,7 @@ object AlertQueue {
     /** Drops what's waiting (a new stream starts fresh). */
     fun clear() {
         waiting.clear()
-        while (posted.tryReceive().isSuccess) Unit
+        while (posted.tryReceive().isSuccess) {}
         _current.value = null
     }
 

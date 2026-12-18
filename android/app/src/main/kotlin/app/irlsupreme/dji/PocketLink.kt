@@ -12,8 +12,12 @@ import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
+import app.irlsupreme.connectLe
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Where the Pocket 3 is in starting its stream. [label] is the live screen's line: while starting, it carries the step
@@ -71,9 +75,10 @@ class PocketLink(
     private var gatt: BluetoothGatt? = null
     private val reassembler = DumlReassembler()
     private val cccdQueue = ArrayDeque<BluetoothGattCharacteristic>()
-    private val writeLock = Object()
+    private val writeLock = Any()
 
-    private val lock = Object()
+    private val lock = ReentrantLock()
+    private val replyChanged = lock.newCondition()
     private var reply: DjiMessage? = null
     @Volatile private var pairApproved = false
     @Volatile private var ready = false
@@ -100,7 +105,7 @@ class PocketLink(
             return fail(NO_PERMISSION)
         }
         gatt = try {
-            device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            device.connectLe(context, callback)
         } catch (e: SecurityException) {
             return fail(NO_PERMISSION)
         }
@@ -123,7 +128,7 @@ class PocketLink(
     private fun close() {
         closed = true
         handler.removeCallbacksAndMessages(null)
-        synchronized(lock) { lock.notifyAll() }
+        lock.withLock { replyChanged.signalAll() }
         runCatching { gatt?.disconnect() }
         runCatching { gatt?.close() }
         gatt = null
@@ -247,7 +252,7 @@ class PocketLink(
                 write(f.reply(payload).encode())
                 if (f.cmdSet == 0x07 && f.cmdId == 0x46) {
                     pairApproved = true
-                    synchronized(lock) { lock.notifyAll() }
+                    lock.withLock { replyChanged.signalAll() }
                 }
                 continue
             }
@@ -260,7 +265,7 @@ class PocketLink(
                 }
                 continue
             }
-            synchronized(lock) { reply = f; lock.notifyAll() }
+            lock.withLock { reply = f; replyChanged.signalAll() }
         }
     }
 
@@ -268,14 +273,14 @@ class PocketLink(
 
     private fun await(set: Int, id: Int, timeoutMs: Long): DjiMessage? {
         val end = System.currentTimeMillis() + timeoutMs
-        synchronized(lock) {
+        lock.withLock {
             while (!closed) {
                 val r = reply
                 // Matched on cmdSet/cmdId, not message id: several replies share 0x02/0x8E.
                 if (r != null && r.isResponse && r.cmdSet == set && r.cmdId == id) { reply = null; return r }
                 val left = end - System.currentTimeMillis()
                 if (left <= 0) return null
-                lock.wait(left)
+                replyChanged.await(left, TimeUnit.MILLISECONDS)
             }
         }
         return null
@@ -284,7 +289,7 @@ class PocketLink(
     /** Write-without-response frames can be lost: each step is retried, draining any stale reply first. */
     private fun request(frame: ByteArray, set: Int, id: Int, attempts: Int = 2, timeoutMs: Long = STEP_TIMEOUT_MS): DjiMessage? {
         repeat(attempts) {
-            synchronized(lock) { reply = null }
+            lock.withLock { reply = null }
             write(frame)
             await(set, id, timeoutMs)?.let { return it }
             if (pairApproved && set == 0x07 && id == 0x45) return null

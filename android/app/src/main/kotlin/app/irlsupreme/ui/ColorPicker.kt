@@ -88,14 +88,14 @@ fun ColorChoice(
                 .selectable(custom, role = Role.RadioButton) { picking = true }
                 .semantics {
                     contentDescription = "Custom colour"
-                    if (custom && selected != null) stateDescription = "${ColorMath.name(selected)}, ${ColorMath.toHex(selected)}"
+                    if (custom) stateDescription = "${ColorMath.name(selected)}, ${ColorMath.toHex(selected)}"
                 },
             contentAlignment = Alignment.Center,
         ) {
-            val fill = if (custom && selected != null) Modifier.background(Color(selected), FbShape.small).border(1.dp, c.ruleStrong, FbShape.small)
+            val fill = if (custom) Modifier.background(Color(selected), FbShape.small).border(1.dp, c.ruleStrong, FbShape.small)
             else Modifier.background(Brush.sweepGradient(HUES.map { Color(it) }), FbShape.small)
             Box(Modifier.size(34.dp).then(fill), contentAlignment = Alignment.Center) {
-                if (custom && selected != null) Box(Modifier.size(10.dp).background(Color(ColorMath.readableOn(selected, WHITE, BLACK))))
+                if (custom) Box(Modifier.size(10.dp).background(Color(ColorMath.readableOn(selected, WHITE, BLACK))))
                 else Text("+", style = FbType.row, color = Color(BLACK))
             }
         }

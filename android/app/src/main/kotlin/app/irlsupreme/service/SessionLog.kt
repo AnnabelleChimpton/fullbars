@@ -453,7 +453,7 @@ internal object SessionLogText {
             .sortedBy { it.name }
             .mapNotNull { f ->
                 f.isAccessible = true
-                when (val v = f.get(obj)) {
+                when (val v = f.get(obj) ?: return@mapNotNull null) {
                     is Float -> f.name to String.format(Locale.ROOT, "%.1f", v)
                     // Doubles carry ratios (overhead, resend rate) where the third decimal matters.
                     is Double -> f.name to String.format(Locale.ROOT, "%.3f", v)

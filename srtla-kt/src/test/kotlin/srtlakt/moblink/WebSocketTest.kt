@@ -46,7 +46,7 @@ class WebSocketTest {
                 s.getOutputStream().write("GET / HTTP/1.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".toByteArray())
                 s.getOutputStream().write(frame)
                 s.getOutputStream().flush()
-                runCatching { while (s.getInputStream().read() >= 0) Unit }
+                runCatching { while (s.getInputStream().read() >= 0) {} }
             }
         }
         WebSocket.accept(server.accept()).use { ws ->

@@ -24,7 +24,7 @@ import java.nio.ByteOrder
 class CameraAudio(private val clock: IngestClock, private val outRate: Int, private val outChannels: Int) {
     private val playout = CameraPlayout(outRate, outChannels)
     private val queue = AacFrameQueue()
-    private val lock = Object()
+    private val lock = Any()
     @Volatile private var codec: MediaCodec? = null
     private var drain: Thread? = null
     private var feeder: Thread? = null

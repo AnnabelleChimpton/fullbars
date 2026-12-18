@@ -61,7 +61,7 @@ object RaidState {
 
     fun reset() {
         _phase.value = RaidPhase.Idle
-        while (requests.tryReceive().isSuccess) Unit
+        while (requests.tryReceive().isSuccess) {}
     }
 }
 

@@ -213,7 +213,7 @@ class LoopbackIntegrationTest {
             // Someone else on the phone sends to the port while the caller is streaming.
             repeat(5) { intruder.send(DatagramPacket(data(900_000 + it), 64, to)) }
             assert(!anyReply(intruder)) { "the intruder gets none of the receiver's replies" }
-            while (anyReply(caller)) Unit // what was already on its way
+            while (anyReply(caller)) {} // what was already on its way
             repeat(40) { caller.send(DatagramPacket(data(seq), 64, to)); seq++ }
             assert(anyReply(caller)) { "the caller still gets them" }
         } finally {

@@ -174,7 +174,7 @@ private fun PairingDialog(c: SetupController) {
         title = { Text(if (replaces) "Replace your server?" else "Pair with this server?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (replaces && current != null) {
+                if (replaces) {
                     Text("Now: ${hostPort(current)}")
                     Text("New: ${hostPort(p)}" + calledLine(p))
                 } else {

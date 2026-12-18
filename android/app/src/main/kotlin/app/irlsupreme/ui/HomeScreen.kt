@@ -572,7 +572,7 @@ private fun DestinationRow(c: SetupController, nav: Navigator, ticked: Boolean) 
         c.serverHasOwnOutput -> StateMark.VERIFIED
         else -> StateMark.UNCHECKED
     }
-    val value = if (signedIn && !c.useKey && !toObs) (s as SignIn.SignedIn).login else c.destinationSummary
+    val value = if (signedIn && !c.useKey && !toObs) s.login else c.destinationSummary
     ValueRow(
         label = if (toObs) "My OBS" else "Twitch", value = value, valueIsFigure = false, state = mark,
         onClick = { nav.open(Screen.TWITCH) },

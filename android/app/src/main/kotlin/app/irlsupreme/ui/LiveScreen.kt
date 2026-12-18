@@ -1081,7 +1081,7 @@ private fun ChatTicker(showChat: Boolean, onOpen: (() -> Unit)?, modifier: Modif
             if (openable) {
                 Modifier
                     .heightIn(min = FbSpace.target)
-                    .clickable(onClickLabel = "Open chat", role = Role.Button) { onOpen?.invoke() }
+                    .clickable(onClickLabel = "Open chat", role = Role.Button, onClick = onOpen)
             } else Modifier,
         ),
         verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.Bottom),

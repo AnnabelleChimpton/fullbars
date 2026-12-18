@@ -1,5 +1,9 @@
 package app.irlsupreme.engine.audio
 
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
 /** What [feedDecoder] needs from a decoder's input side: a MediaCodec in the app, a fake in tests. */
 internal interface DecoderInput {
     /** A free input buffer's index, or negative when none came free within [timeoutUs]. */
@@ -18,7 +22,8 @@ internal class AacFrameQueue(private val capacity: Int = CAPACITY) {
     private val pts = LongArray(capacity)
     private var head = 0
     private var size = 0
-    private val lock = Object()
+    private val lock = ReentrantLock()
+    private val frameReady = lock.newCondition()
 
     @Volatile var drops = 0
         private set
@@ -26,10 +31,10 @@ internal class AacFrameQueue(private val capacity: Int = CAPACITY) {
     var polledPtsMs = 0L
         private set
 
-    val queued: Int get() = synchronized(lock) { size }
+    val queued: Int get() = lock.withLock { size }
 
     /** Never waits on the decoder: at worst a brief lock against the feeder's poll. */
-    fun offer(aac: ByteArray, ptsMs: Long): Unit = synchronized(lock) {
+    fun offer(aac: ByteArray, ptsMs: Long): Unit = lock.withLock {
         if (size == capacity) { // a second behind: lose the oldest, not the newest
             frames[head] = null
             head = (head + 1) % capacity
@@ -40,12 +45,12 @@ internal class AacFrameQueue(private val capacity: Int = CAPACITY) {
         frames[at] = aac
         pts[at] = ptsMs
         size++
-        lock.notifyAll()
+        frameReady.signalAll()
     }
 
     /** The oldest frame, waiting up to [timeoutMs] for one; null if none came. Its timestamp is in [polledPtsMs]. */
-    fun poll(timeoutMs: Long): ByteArray? = synchronized(lock) {
-        if (size == 0 && timeoutMs > 0) lock.wait(timeoutMs) // wait(0) would wait forever
+    fun poll(timeoutMs: Long): ByteArray? = lock.withLock {
+        if (size == 0 && timeoutMs > 0) frameReady.await(timeoutMs, TimeUnit.MILLISECONDS)
         if (size == 0) return null
         val f = frames[head]
         polledPtsMs = pts[head]
@@ -55,7 +60,7 @@ internal class AacFrameQueue(private val capacity: Int = CAPACITY) {
         f
     }
 
-    fun clear(): Unit = synchronized(lock) {
+    fun clear(): Unit = lock.withLock {
         for (i in 0 until capacity) frames[i] = null
         head = 0
         size = 0

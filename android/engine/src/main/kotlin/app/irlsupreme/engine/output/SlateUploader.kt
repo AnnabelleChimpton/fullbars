@@ -132,7 +132,7 @@ class SlateUploader(
                     vi++
                     v.data.size
                 } else {
-                    client.sendAudio(a!!.buffer(), a.info().apply { presentationTimeUs += TS_OFFSET_US })
+                    client.sendAudio(a.buffer(), a.info().apply { presentationTimeUs += TS_OFFSET_US })
                     ai++
                     a.data.size
                 }

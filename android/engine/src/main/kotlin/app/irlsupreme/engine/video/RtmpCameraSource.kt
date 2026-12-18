@@ -12,8 +12,11 @@ import android.view.Surface
 import app.irlsupreme.engine.gl.GlUtil
 import app.irlsupreme.engine.ingest.IngestClock
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * A camera that streams to the phone over RTMP (DJI Pocket 3, or anything else): H.264 from [app.irlsupreme.engine.ingest.RtmpIngestServer]
@@ -61,7 +64,7 @@ class RtmpCameraSource(val clock: IngestClock) {
     @Volatile var anchoredAtNs = 0L
         private set
 
-    private val lock = Object()
+    private val lock = Any()
     @Volatile private var codec: MediaCodec? = null
     private var drain: Thread? = null
     private var session = 0
@@ -111,6 +114,8 @@ class RtmpCameraSource(val clock: IngestClock) {
     /** A compressed frame waiting for its turn at the decoder: [feedNs] is when it goes in (see [RtmpFeedScheduler]). */
     private class Pending(val annexB: ByteArray, val ptsMs: Long, val key: Boolean, val feedNs: Long)
 
+    private val pendingLock = ReentrantLock()
+    private val frameReady = pendingLock.newCondition()
     private val pending = java.util.ArrayDeque<Pending>()
     private var feeder: Thread? = null
 
@@ -138,7 +143,7 @@ class RtmpCameraSource(val clock: IngestClock) {
             Log.i(TAG, "camera sends B-frames (composition offset ${ptsMs - dtsMs} ms); decoding by DTS")
         }
         val feedNs = RtmpFeedScheduler.feedDueNs(due, ptsMs, dtsMs, DECODE_LEAD_NS)
-        synchronized(pending) {
+        pendingLock.withLock {
             // Seconds behind in camera time (or a memory guard): drop the backlog, resume at the next keyframe. A
             // bound in time, not frames, so a 60 fps camera's catch-up burst isn't thrown away mid-warm-up.
             val head = pending.peekFirst()
@@ -152,7 +157,7 @@ class RtmpCameraSource(val clock: IngestClock) {
             waitingForKey = false
             pending.addLast(Pending(annexB, ptsMs, keyframe, feedNs))
             queuedFrames = pending.size
-            (pending as Object).notifyAll()
+            frameReady.signalAll()
         }
     }
 
@@ -163,9 +168,9 @@ class RtmpCameraSource(val clock: IngestClock) {
     private fun feedLoop(c: MediaCodec) {
         try {
             while (codec === c) {
-                val next = synchronized(pending) {
+                val next = pendingLock.withLock {
                     var head = pending.peekFirst()
-                    while (head == null && codec === c) { (pending as Object).wait(50); head = pending.peekFirst() }
+                    while (head == null && codec === c) { frameReady.await(50, TimeUnit.MILLISECONDS); head = pending.peekFirst() }
                     head
                 } ?: continue
                 val wait = next.feedNs - System.nanoTime()
@@ -174,11 +179,11 @@ class RtmpCameraSource(val clock: IngestClock) {
                 if (idx < 0) continue
                 val buf: ByteBuffer = c.getInputBuffer(idx) ?: continue
                 buf.clear()
-                synchronized(pending) { pending.pollFirst(); queuedFrames = pending.size }
+                pendingLock.withLock { pending.pollFirst(); queuedFrames = pending.size }
                 if (next.annexB.size > buf.capacity()) {
                     // Frames after it reference it: skip to the next keyframe rather than decode garbage.
                     c.queueInputBuffer(idx, 0, 0, 0, 0)
-                    synchronized(pending) { waitingForKey = true; pending.clear(); queuedFrames = 0 }
+                    pendingLock.withLock { waitingForKey = true; pending.clear(); queuedFrames = 0 }
                     if (!oversizeLogged) {
                         oversizeLogged = true
                         Log.w(TAG, "camera frame of ${next.annexB.size} bytes is over the decoder's ${buf.capacity()}; waiting for a keyframe")
@@ -217,7 +222,7 @@ class RtmpCameraSource(val clock: IngestClock) {
         }
         codec = c
         waitingForKey = true
-        synchronized(pending) { pending.clear(); queuedFrames = 0 }
+        pendingLock.withLock { pending.clear(); queuedFrames = 0 }
         drain = Thread({ drainLoop(c) }, "ingest-video-decode").apply { start() }
         feeder = Thread({ feedLoop(c) }, "ingest-video-feed").apply { start() }
         Log.i(TAG, "camera decoder ${c.name} started")
@@ -284,7 +289,7 @@ class RtmpCameraSource(val clock: IngestClock) {
     private fun stopCodec() {
         val c = codec ?: return
         codec = null
-        synchronized(pending) { (pending as Object).notifyAll() }
+        pendingLock.withLock { frameReady.signalAll() }
         feeder?.join(500)
         feeder = null
         drain?.join(500)
@@ -293,7 +298,7 @@ class RtmpCameraSource(val clock: IngestClock) {
         runCatching { c.release() }
         // What was queued was for the codec just stopped. Left counted, it would make the compositor hold the frozen
         // external frame (SceneRules.holdExternal) over a fresh phone camera until the next decoder starts.
-        synchronized(pending) { pending.clear(); queuedFrames = 0 }
+        pendingLock.withLock { pending.clear(); queuedFrames = 0 }
     }
 
     fun close(): Unit = synchronized(lock) {

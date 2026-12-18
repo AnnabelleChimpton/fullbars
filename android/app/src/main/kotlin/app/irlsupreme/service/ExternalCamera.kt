@@ -72,6 +72,9 @@ object ExternalCamera {
      */
     fun phoneAddressFor(ctx: Context, net: CameraNet): String? = runCatching {
         val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        // This one-off snapshot must include non-default Wi-Fi even when mobile data is the default.
+        // Network callbacks cannot supply a synchronous initial list for the camera setup step.
+        @Suppress("DEPRECATION")
         val staIfaces = cm.allNetworks.mapNotNull { n ->
             val caps = cm.getNetworkCapabilities(n)
             if (caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true) cm.getLinkProperties(n)?.interfaceName else null

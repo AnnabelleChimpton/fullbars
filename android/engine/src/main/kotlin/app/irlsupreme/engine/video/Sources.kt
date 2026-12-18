@@ -1426,7 +1426,7 @@ object Slates {
         if (layer == CardLayer.FULL) c.drawColor(field)
         background?.let { drawCover(c, it, width, height, bitmapPaint) }
         if (background != null) c.drawColor(StreamPalette.withAlpha(ink, dimOf(style)))
-        if (fullPicture) drawCover(c, picture!!, width, height, bitmapPaint)
+        if (fullPicture) drawCover(c, picture, width, height, bitmapPaint)
         BrandDraw.regTicks(c, width, height, u, tick)
 
         // Tag top left: a square bullet (hollow for Privacy: nothing is coming through), then the mono label.

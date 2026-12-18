@@ -29,6 +29,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -84,7 +86,7 @@ internal fun secondsLeft(elapsedMs: Long, totalMs: Long): Int = ((totalMs - elap
 @Composable
 fun MicPage(nav: Navigator) = PageScaffold("Microphone", nav::back) {
     val ctx = LocalContext.current
-    val view = LocalView.current
+    var soundStatus by remember { mutableStateOf("") }
     val prefs by MicSettings.state(ctx).collectAsState()
     var allowed by remember { mutableStateOf(micAllowed(ctx)) }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed = it }
@@ -120,7 +122,7 @@ fun MicPage(nav: Navigator) = PageScaffold("Microphone", nav::back) {
             when (e) {
                 Lifecycle.Event.ON_RESUME -> { allowed = micAllowed(ctx); if (allowed) check.start() }
                 // The mic closes in the background, so a recording in progress would be a gap: drop it.
-                Lifecycle.Event.ON_PAUSE -> { check.stop(); recordingSince = null }
+                Lifecycle.Event.ON_PAUSE -> { check.stop(); recordingSince = null; soundStatus = "" }
                 else -> Unit
             }
         }
@@ -142,7 +144,7 @@ fun MicPage(nav: Navigator) = PageScaffold("Microphone", nav::back) {
         take = clip
         noTake = clip == null
         recordingSince = null
-        view.announceForAccessibility(if (clip != null) "Recorded. Play it back to hear yourself." else "Nothing was recorded.")
+        soundStatus = if (clip != null) "Recorded. Play it back to hear yourself." else "Nothing was recorded."
     }
     val level by check.level.collectAsState()
     val availability by check.availability.collectAsState()
@@ -195,7 +197,11 @@ fun MicPage(nav: Navigator) = PageScaffold("Microphone", nav::back) {
     }
 
     if (allowed) {
-        SectionHeader("Sound check")
+        // Announce transitions once, without reading the changing countdown aloud.
+        SectionHeader("Sound check", modifier = Modifier.semantics(mergeDescendants = true) {
+            liveRegion = LiveRegionMode.Polite
+            if (soundStatus.isNotEmpty()) stateDescription = soundStatus
+        })
         HelpText(
             "Hold the phone where it'll be on stream, talk for $SOUND_CHECK_SECONDS seconds, then play it back. " +
                 "Listen on headphones if you can, or hold the phone at speaking distance.",
@@ -209,9 +215,9 @@ fun MicPage(nav: Navigator) = PageScaffold("Microphone", nav::back) {
                 noTake = false
                 left = SOUND_CHECK_SECONDS
                 recordingSince = SystemClock.elapsedRealtime()
-                view.announceForAccessibility("Recording for $SOUND_CHECK_SECONDS seconds. Talk now.")
+                soundStatus = "Recording for $SOUND_CHECK_SECONDS seconds. Talk now."
             },
-            onCancel = { recordingSince = null; view.announceForAccessibility("Recording cancelled.") },
+            onCancel = { recordingSince = null; soundStatus = "Recording cancelled." },
         )
     }
 

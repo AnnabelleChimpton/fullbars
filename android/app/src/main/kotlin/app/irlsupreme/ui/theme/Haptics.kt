@@ -23,8 +23,7 @@ enum class HapticPattern { KEY, TOGGLE, WENT_LIVE, WORSE, CAMERA_LOST, RECONNECT
  * Plays [HapticPattern]s with VibrationEffect.Composition primitives (crisper and more distinct than View constants)
  * when the motor supports every primitive in the pattern, and falls back to today's View constants when it doesn't.
  *
- * Touch usage, so the system's touch-feedback intensity applies, and nothing plays when the user turned touch feedback
- * off (HAPTIC_FEEDBACK_ENABLED = 0): a composition would otherwise bypass that switch, which View haptics respect.
+ * Android 13+ applies touch preferences to USAGE_TOUCH. On Android 12 we check the setting explicitly.
  * Health patterns are driven by the debounced `announced` state on the Live screen, never by raw snapshots.
  */
 object FbHaptics {
@@ -124,8 +123,12 @@ object FbHaptics {
         if (step % 2 == 0) view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
     }
 
-    private fun enabled(context: Context): Boolean =
-        Settings.System.getInt(context.contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) != 0
+    // On API 33+ USAGE_TOUCH and View feedback already follow the system haptic preference.
+    private fun enabled(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= 33) return true
+        @Suppress("DEPRECATION")
+        return Settings.System.getInt(context.contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) != 0
+    }
 
     private fun vibrator(context: Context): Vibrator? =
         context.getSystemService(VibratorManager::class.java)?.defaultVibrator

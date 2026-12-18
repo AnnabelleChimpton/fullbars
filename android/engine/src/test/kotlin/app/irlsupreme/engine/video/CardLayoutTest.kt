@@ -117,7 +117,7 @@ class CardLayoutTest {
                 val p = plan(w, h, card, CardLayout.CENTERED, 400 to 300)
                 for (l in p.head) assertEquals(cx, l.x + measureHead(l.text, p.headSize) / 2, 0.5f)
                 for (l in p.sub) assertEquals(cx, l.x + measureSub(l.text, p.subSize) / 2, 0.5f)
-                assertEquals(cx, (p.picture!!.left + p.picture!!.right) / 2, 0.5f)
+                assertEquals(cx, (p.picture!!.left + p.picture.right) / 2, 0.5f)
                 p.rule?.let { assertEquals(cx, (it.left + it.right) / 2, 0.5f) }
             }
             // Without a picture the words sit in the middle of the open area between the tag row and the ruler.
@@ -144,15 +144,15 @@ class CardLayoutTest {
         // An automatic card without a picture puts a big glyph there.
         val a = plan(w, h, Card.CAMERA_LOST, CardLayout.SIDE_BY_SIDE)
         assertEquals(36f * u, a.hero!!.width, 0.01f)
-        assertTrue(a.head.all { it.x == a.hero!!.right + 6f * u })
-        assertEquals(a.hero!!.right + 6f * u, a.rule!!.left, 0.01f)
+        assertTrue(a.head.all { it.x == a.hero.right + 6f * u })
+        assertEquals(a.hero.right + 6f * u, a.rule!!.left, 0.01f)
 
         val (pw, ph) = 1080 to 1920
         val pu = Slates.unit(pw, ph)
         val s = plan(pw, ph, Card.BRB, CardLayout.SIDE_BY_SIDE, 400 to 300)
         assertEquals(8f * pu, s.picture!!.left, 0.01f)
-        assertTrue("stacked: the picture over the words", s.picture!!.bottom + 6f * pu <= s.head.first().baseline - headCap * s.headSize + 0.5f)
-        assertTrue("and wider than the classic picture", s.picture!!.width > 64f * pu)
+        assertTrue("stacked: the picture over the words", s.picture.bottom + 6f * pu <= s.head.first().baseline - headCap * s.headSize + 0.5f)
+        assertTrue("and wider than the classic picture", s.picture.width > 64f * pu)
         assertTrue(s.head.all { it.x == 8f * pu })
         val sa = plan(pw, ph, Card.SIGNAL_LOST, CardLayout.SIDE_BY_SIDE)
         assertEquals(28f * pu, sa.hero!!.width, 0.01f)

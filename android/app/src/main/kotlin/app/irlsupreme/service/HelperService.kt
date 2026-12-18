@@ -347,7 +347,7 @@ class HelperService : Service() {
     private val tryGateway = Runnable {
         if (relay != null) return@Runnable
         val lp = wifi?.let { cm.getLinkProperties(it) } ?: return@Runnable
-        val gw = lp.dhcpServerAddress?.takeIf { it is Inet4Address }
+        val gw = lp.dhcpServerAddress
             ?: lp.routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway
         gw?.hostAddress?.let { Log.i(TAG, "helper: no mDNS answer yet, trying the gateway $it"); startRelay(it, fromMdns = false) }
     }

@@ -771,7 +771,7 @@ class Compositor(
         /** The camera, its held last frame, or the Camera lost card (returned true), at [alpha]. */
         fun drawCamera(alpha: Float): Boolean {
             when {
-                extFresh || extHeld -> { drawCameraFrame(g, ext!!.texture, ext.texMatrix, extFit(ext), alpha); activeSource = "camera" }
+                extFresh || extHeld -> { drawCameraFrame(g, ext.texture, ext.texMatrix, extFit(ext), alpha); activeSource = "camera" }
                 g.phoneOpen && cam.lastFrameNs != 0L && now - cam.lastFrameNs <= holdNs -> {
                     drawCameraFrame(g, cam.texture, cam.texMatrix, GlUtil.IDENTITY, alpha); activeSource = "phone"; phoneDrawn = true
                 }
@@ -792,7 +792,7 @@ class Compositor(
         // What the phase lock may follow, and whose repeats count: a camera on air on its own, LIVE and steady.
         g.steadySource = when {
             sceneCard != null || g.fading || cameraLostShown -> null
-            extFresh -> ext!!.cadence
+            extFresh -> ext.cadence
             phoneDrawn && cam.phase == CameraPhase.LIVE && cam.switchingSinceNs == 0L -> cam.cadence
             else -> null
         }

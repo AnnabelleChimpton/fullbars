@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package srtlakt.moblink
 
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -70,7 +74,8 @@ class MoblinkRelay(
     @Volatile private var ws: WebSocket? = null
     @Volatile private var tunnel: Tunnel? = null
     private var thread: Thread? = null
-    private val lock = Object()
+    private val lock = ReentrantLock()
+    private val stopped = lock.newCondition()
     /**
      * The streamer refused our password: keep retrying quietly (the streamer may be restarted with the right code) but
      * don't flip the helper's screen back to "Connecting" every few seconds. A new relay (a rescanned code) starts clean.
@@ -87,7 +92,7 @@ class MoblinkRelay(
         running = false
         ws?.close()
         tunnel?.close()
-        synchronized(lock) { lock.notifyAll() }
+        lock.withLock { stopped.signalAll() }
         thread?.join(2_000)
     }
 
@@ -109,7 +114,7 @@ class MoblinkRelay(
             if (!running) break
             log("moblink relay: $reason; retrying in ${reconnectDelayMs / 1000.0} s")
             if (!wrongPassword) onState(State.Waiting(reason))
-            synchronized(lock) { if (running) lock.wait(reconnectDelayMs) }
+            lock.withLock { if (running) stopped.await(reconnectDelayMs, TimeUnit.MILLISECONDS) }
         }
     }
 

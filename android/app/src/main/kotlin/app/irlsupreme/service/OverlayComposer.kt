@@ -70,7 +70,7 @@ object OverlayComposer {
         fun take(corner: Corner, h: Float) { used[corner] = (used[corner]?.let { it + gap } ?: 0f) + h }
 
         if (showImage) {
-            val img = image!!
+            val img = image
             val long = u * 100f * s.imageSize.fraction
             val scale = long / maxOf(img.width, img.height)
             val w = img.width * scale

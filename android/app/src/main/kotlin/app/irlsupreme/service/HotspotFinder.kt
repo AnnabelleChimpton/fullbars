@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
+import app.irlsupreme.connectLe
 
 /**
  * The helper phone's side of [HotspotShare]: scans for its streaming phone's Bluetooth advert (filtered by the tag,
@@ -100,7 +101,7 @@ class HotspotFinder(
         if (scanning == null || gatt != null || !wanted() || now - lastReadMs < RETRY_MS) return
         lastReadMs = now
         Log.i(TAG, "helper: found the streaming phone over Bluetooth; reading the hotspot details")
-        gatt = device.connectGatt(context, false, object : BluetoothGattCallback() {
+        gatt = device.connectLe(context, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                     // A bigger MTU makes it one round trip; the read works either way (long reads).
@@ -125,7 +126,7 @@ class HotspotFinder(
             override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
                 if (Build.VERSION.SDK_INT < 33) read(g, c.value ?: ByteArray(0), status)
             }
-        }, BluetoothDevice.TRANSPORT_LE)
+        })
         main.postDelayed(timeout, READ_TIMEOUT_MS)
     }
 

@@ -216,8 +216,8 @@ object SupportLog {
     fun clear() {
         _entries.value = emptyList()
         _unread.value = 0
-        while (thankRequests.tryReceive().isSuccess) Unit
-        while (shoutoutRequests.tryReceive().isSuccess) Unit
+        while (thankRequests.tryReceive().isSuccess) {}
+        while (shoutoutRequests.tryReceive().isSuccess) {}
     }
 }
 

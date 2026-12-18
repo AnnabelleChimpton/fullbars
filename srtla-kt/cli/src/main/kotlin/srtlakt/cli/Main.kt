@@ -87,7 +87,7 @@ fun main(args: Array<String>) {
     val controller = abr?.let { BitrateController(minBitrate, bitrate, preset = it) }
     val synth = synthTo?.let { SynthSource(it, controller?.targetBps ?: bitrate).start() }
     Runtime.getRuntime().addShutdownHook(Thread { synth?.stop(); sender.close(); out?.close() })
-    if (synth != null) println("${ts()} synth source -> ${synthTo!!.hostString}:${synthTo!!.port} at ${synth.bitrateBps / 1000} kbps" + (abr?.let { ", ABR $it" } ?: ""))
+    if (synth != null) println("${ts()} synth source -> ${synthTo.hostString}:${synthTo.port} at ${synth.bitrateBps / 1000} kbps" + (abr?.let { ", ABR $it" } ?: ""))
     var nextStatsMs = System.currentTimeMillis() + 1_000
     while (true) {
         Thread.sleep(250)

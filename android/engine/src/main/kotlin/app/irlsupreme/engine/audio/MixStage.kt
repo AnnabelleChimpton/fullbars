@@ -252,7 +252,7 @@ internal class MixStage(
         val musicOn = m != null && m.engaged
         val preMuteWas = preMute
         val preTarget = if (muted && (musicOn || preMute < 1f)) 0f else 1f
-        val duckTarget = if (musicOn && m?.micOff == true) 0f else 1f
+        val duckTarget = if (musicOn && m.micOff) 0f else 1f
         val muting = preMute != 1f || preTarget != 1f
         val ducking = micDuck != 1f || duckTarget != 1f
         // The meter reads the voice as it was before either, like the plain mute (after the limiter) always has.
@@ -264,7 +264,7 @@ internal class MixStage(
         if (ducking) micDuck = rampF(voice, null, frames, micDuck, duckTarget, DUCK_FRAMES)
         if (musicOn) {
             if (fx == null) { fxF.fill(0f, 0, n); fx = fxF }
-            m?.addInto(fxF, frames, channels)
+            m.addInto(fxF, frames, channels)
         }
 
         // One limiter over the sum; it meters the voice alone.
