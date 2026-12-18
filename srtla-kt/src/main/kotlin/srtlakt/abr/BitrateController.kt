@@ -250,6 +250,16 @@ class BitrateController(
             lastAction = "hold (resumed at ${targetBps / 1000} kbps)"
             return targetBps
         }
+        // Every link silent: overdue ACKs say nothing gets through, not that the bond is congested. Hold everything.
+        if (stats.provenLinks == 0 || allQuiet(stats, SILENT_MIN_MS, 3)) {
+            if (silentSinceMs == Long.MIN_VALUE) silentSinceMs = nowMs
+            lastAction = "hold (all links silent)"
+            return targetBps
+        }
+        if (silentSinceMs != Long.MIN_VALUE) {
+            silentSinceMs = Long.MIN_VALUE
+            silenceEndedMs = nowMs
+        }
         // A link that carried a real share left: take its share off at once.
         val lost = lostShare(stats)
         val joined = linkJoined(stats)
@@ -271,9 +281,12 @@ class BitrateController(
             return targetBps
         }
         if (awayCount > 0) {
+            // One clear path can hide a backlog elsewhere. Defer the jump while even
+            // the reduced target exceeds delivery and the traffic-weighted queue is high.
+            val backlog = deliveredMediaBps < targetBps && stats.queueDelayMs > preset.backOffQueueMs
             if (nowMs - awaySinceMs > LINK_RETURN_MS) {
                 awayCount = 0
-            } else if (allBack(stats) && queue <= preset.backOffQueueMs) {
+            } else if (!backlog && allBack(stats) && queue <= preset.backOffQueueMs) {
                 // Back before anything else went wrong: the cut was for a link that is carrying again. Return to where
                 // things were (no higher than the fast-ramp ceiling), as if it had never left.
                 val restored = min(awayTargetBps, (awayLimitBps * NEAR_LIMIT).roundToInt())
@@ -297,16 +310,6 @@ class BitrateController(
             repeatHits = 0
         }
         recordDelivered(nowMs, stats)
-        // Every link silent: overdue ACKs say nothing gets through, not that the bond is congested. Hold everything.
-        if (allQuiet(stats, SILENT_MIN_MS, 3)) {
-            if (silentSinceMs == Long.MIN_VALUE) silentSinceMs = nowMs
-            lastAction = "hold (all links silent)"
-            return targetBps
-        }
-        if (silentSinceMs != Long.MIN_VALUE) {
-            silentSinceMs = Long.MIN_VALUE
-            silenceEndedMs = nowMs
-        }
         if (mediaBps > 0 && stats.totalTxBitsPerSec > 0) {
             val r = stats.totalTxBitsPerSec.toDouble() / mediaBps
             overhead = overhead * 0.5 + r * 0.5
@@ -620,6 +623,19 @@ class BitrateController(
         return any
     }
 
+    // When only one link receives overflow, its counters understate the pressure on
+    // the other links. Check actual outstanding packets across the busy paths.
+    private fun deeplyQueued(stats: SenderStats): Boolean {
+        var busy = 0
+        for (i in stats.links.indices) {
+            val l = stats.links[i]
+            if (!usable(l) || l.txBitsPerSec < stats.totalTxBitsPerSec * SATURATION_MIN_SHARE) continue
+            if (l.capPackets <= 0 || l.ownInFlight < 2 * l.capPackets) return false
+            busy++
+        }
+        return busy >= 2
+    }
+
     /**
      * Every usable link carrying a real share of the stream is at its in-flight cap or queueing past the back-off
      * threshold (its ACKs overdue). The same links as [saturationQueue]: a helper with a sliver of the traffic and room
@@ -771,7 +787,9 @@ class BitrateController(
             }
         }
         // A keyframe briefly fills every path. Require continuing spillover on consecutive active ticks.
-        overflowTicks = if (dtMs in 1..DELIVERY_WINDOW_MS && spillingLinks >= 2 && dMain >= 10 && overflow * 2 >= dMain) {
+        val spill = spillingLinks >= 2 && overflow * 2 >= dMain
+        val uneven = spillingLinks == 1 && overflow * 3 >= dMain && deeplyQueued(stats)
+        overflowTicks = if (dtMs in 1..DELIVERY_WINDOW_MS && dMain >= 10 && (spill || uneven)) {
             min(2, overflowTicks + 1)
         } else 0
         nakDeltas[lossIdx] = dNaks

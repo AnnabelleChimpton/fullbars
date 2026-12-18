@@ -20,6 +20,7 @@ METRICS = [
     ("srt_retransmitted", True),
     ("retransmit_excess_ratio", True),
     ("time_to_divert_s", True),
+    ("send_failure_span_ms", True),
     ("utilisation", False),
     ("abr_target_mean_kbps", False),
     ("abr_queue_p95_ms", True),

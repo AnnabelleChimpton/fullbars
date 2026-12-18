@@ -273,7 +273,11 @@ class SrtlaSender(
                 // The OS says this network is gone: fail fast instead of waiting for the proof-of-delivery timeout,
                 // and open a new socket (a socket pinned to a stale source address never recovers by itself).
                 // Deferred to the end of the loop iteration; we're inside a core callback here.
-                if (repair.sendFailed(linkId)) failedLinks += linkId to "network error: ${e.message}"
+                val now = clock()
+                if (repair.sendFailed(linkId, now)) {
+                    failedLinks += linkId to "network error: ${e.message}"
+                    say("srtla: link ${linkIo[linkId]?.label} send failure confirmed in ${repair.failureSpanMs(linkId, now)} ms")
+                }
                 false
             }
         }
@@ -446,18 +450,20 @@ internal object ClientLock {
  */
 internal class LinkRepair(private val errorsToFail: Int, private val firstMs: Long = 500, private val maxMs: Long = 5_000) {
     private class Wait(var atMs: Long, var tries: Int)
-    private val errors = HashMap<Int, Int>()
+    private class Streak(val startMs: Long, var count: Int = 0)
+    private val errors = HashMap<Int, Streak>()
     private val waits = HashMap<Int, Wait>()
 
     /** Any link is waiting for a socket. */
     val waiting: Boolean get() = waits.isNotEmpty()
 
     /** A send on [id] failed. True when that makes [errorsToFail] in a row: fail the link and replace its socket now. */
-    fun sendFailed(id: Int): Boolean {
-        val n = (errors[id] ?: 0) + 1
-        errors[id] = n
-        return n == errorsToFail
+    fun sendFailed(id: Int, nowMs: Long): Boolean {
+        val streak = errors.getOrPut(id) { Streak(nowMs) }
+        return ++streak.count == errorsToFail
     }
+
+    fun failureSpanMs(id: Int, nowMs: Long): Long = nowMs - errors.getValue(id).startMs
 
     /** A send on [id] went out: its socket works, so it needs no other. Called per packet: no allocation. */
     fun sendWorked(id: Int) {

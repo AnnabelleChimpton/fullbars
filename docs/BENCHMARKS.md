@@ -51,7 +51,11 @@ Each run writes `result.json`. The headline numbers per scenario:
 - **Unrecoverable packets** (`srt_dropped_unrecoverable`) count delivery skips (`srt_lost`) on Stay-live
   and receiver drops on srt-live-transmit. Stay-live's `srt_discarded` includes duplicates. Aim for zero skips
   outside the tunnel. Packet counts alone cannot establish visible glitches.
-- **time to divert** (`time_to_divert_s`): from a link dying to it carrying almost nothing, from per-second counts.
+- **Time to divert** (`time_to_divert_s`) measures the first one-second sample with almost no traffic on a
+  failed path. The harness timestamps events in whole seconds. A one-second change can reflect sampling alone.
+- **Socket failure confirmation** (`send_failure_span_ms`) measures the interval from the first failed write
+  in a consecutive streak to the sender declaring a hard failure in `kill-one`. It uses the sender's monotonic
+  clock. It excludes time before the first failed write and cannot measure viewer interruption.
 - **utilisation**: the bitrate the controller settles on, over the shaped capacity. With `SOURCE=synth`, `run.sh`
   sets the controller's ceiling above each scenario's capacity, so the links, not the ceiling, limit it;
   `abr_seconds_at_ceiling` in `result.json` shows when that didn't hold.

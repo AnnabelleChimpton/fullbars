@@ -113,6 +113,50 @@ class SrtlaSchedulingTest {
     }
 
     @Test
+    fun `slightly different overdue times do not pin a burst to one overflowing path`() {
+        val sim = Sim(rtt = mapOf(0 to 30L, 1 to 40L))
+        sim.connect(0, 1)
+        sim.run(4_000)
+        sim.packetEveryMs = 0
+        sim.run(100)
+        // Hold data ACKs on both paths. Both are still answering keepalive probes.
+        sim.uplinkDead.addAll(listOf(0, 1))
+        repeat(120) { sim.send(10_000 + it) }
+        sim.run(160)
+        sim.feed(0, Packets.keepalive(now - 30))
+        sim.feed(1, Packets.keepalive(now - 40))
+        repeat(100) { sim.send(11_000 + it) }
+        assertTrue(sim.dataOn(0, now) in 20..80, "burst on first path: ${sim.dataOn(0, now)}")
+        assertEquals(100, sim.dataOn(0, now) + sim.dataOn(1, now))
+    }
+
+    @Test
+    fun `blackout stops media on unproven paths but probes resume the stream`() {
+        val sim = Sim()
+        sim.connect(0, 1)
+        sim.run(2_000)
+        sim.uplinkDead.addAll(listOf(0, 1))
+        sim.run(1_150)
+        val count = sim.data.size
+        sim.run(2_100)
+        assertEquals(count, sim.data.size, "no overflow onto silent links")
+        assertTrue(sim.stats().links.all { it.ownInFlight == 0 }, "expired packets no longer block recovery")
+        sim.uplinkDead.remove(1)
+        sim.run(500)
+        assertTrue(sim.dataOn(1, now - 200) > 50)
+        assertEquals(0, sim.dataOn(0, now - 200))
+    }
+
+    @Test
+    fun `a hard network failure needs three consecutive errors and a success clears the streak`() {
+        val repair = LinkRepair(SrtlaConfig().sendErrorsToFail)
+        assertEquals(false, repair.sendFailed(1, 0))
+        repair.sendWorked(1)
+        assertEquals(listOf(false, false, true), List(3) { repair.sendFailed(1, 100L + 10 * it) })
+        assertEquals(20L, repair.failureSpanMs(1, 120))
+    }
+
+    @Test
     fun `full paths carry the first repair but suppress a duplicate still in flight`() {
         val sim = Sim()
         sim.connect(0, 1)

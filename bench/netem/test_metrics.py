@@ -32,6 +32,16 @@ class ReceiverMetricsTest(unittest.TestCase):
         self.assertEqual(18, result["srt_retransmitted"])
         self.assertIsNone(result["retransmit_excess_ratio"])
 
+    def test_failure_span_uses_first_streak_on_disconnected_link(self):
+        result = self.verify_run({
+            "meta.json": '{"scenario":"kill-one"}',
+            "harness-events.jsonl": '{"t":23,"event":"down","link":"up2"}',
+            "sender.log": "srtla: link up1 send failure confirmed in 5 ms\n"
+                          "srtla: link up2 send failure confirmed in 23 ms\n"
+                          "srtla: link up2 send failure confirmed in 800 ms",
+        })
+        self.assertEqual(23, result["send_failure_span_ms"])
+
     def test_missing_keeper_counters_are_unknown(self):
         result = self.verify_run({"meta.json": '{"sink":"keeper"}'})
         self.assertIsNone(result["srt_dropped_unrecoverable"])

@@ -71,7 +71,7 @@ fun main(args: Array<String>) {
 
     val t0 = System.currentTimeMillis()
     fun ts() = "%7.1f".format((System.currentTimeMillis() - t0) / 1000.0)
-    val sender = SrtlaSender(listen, SrtlaConfig(connTimeoutMs = connTimeout, dedupWindowMs = dedupMs), onEvent = { e ->
+    val sender = SrtlaSender(listen, SrtlaConfig(connTimeoutMs = connTimeout, dedupWindowMs = dedupMs), log = ::println, onEvent = { e ->
         println("${ts()} EVENT ${describe(e)}")
     }).start()
     links.forEach { (label, local, remote) ->

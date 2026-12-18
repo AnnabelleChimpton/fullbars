@@ -44,7 +44,7 @@ data class SrtlaConfig(
     /** On group loss, send the local SRT caller a SHUTDOWN so it reconnects at once (see onRegNgp). */
     val resetClientOnGroupLoss: Boolean = true,
     /** Consecutive send failures (network gone) after which the I/O layer declares a link dead. */
-    val sendErrorsToFail: Int = 5,
+    val sendErrorsToFail: Int = 3,
     /** Send retransmissions on the fastest link with room instead of wherever the next new packet would go. */
     val steerResends: Boolean = true,
     /**
@@ -691,8 +691,8 @@ class SrtlaCore(
      * Every link is full (the stream exceeds what the bond carries right now): the least overdue link, then by estimated arrival
      * (relative room when rates are unknown), among those that still get a packet there in time. Never a link whose ACKs have
      * stopped, that has gone silent, or whose socket just refused a packet while another is still answering; higher
-     * classes first among equals. When no usable link can get it there in time, a connected one that has gone quiet
-     * for a moment (a Wi-Fi stall) takes it while its packets can still arrive in time: the stall releases them.
+     * classes first among equals. Once every path has lost proof, keep probing instead of feeding
+     * new media to a silent path. A keepalive echo makes it eligible again.
      */
     private fun leastLoadedLink(nowMs: Long, exclude: LinkState?): LinkState? {
         var best: LinkState? = null
@@ -701,7 +701,7 @@ class SrtlaCore(
             if (l === exclude || !l.isUsable(nowMs) || !inTime(l, nowMs)) continue
             if (best == null || lessLoaded(l, best, nowMs)) best = l
         }
-        if (best != null) return best
+        if (best != null || linkList.indices.none { linkList[it].isProven(nowMs) }) return best
         for (i in 0 until linkList.size) {
             val l = linkList[i]
             if (l === exclude || l.phase != LinkPhase.CONNECTED || (l.excludedReason != null && !l.fallback) || !inTime(l, nowMs)) continue
@@ -719,17 +719,23 @@ class SrtlaCore(
         if (asl != bsl) return !asl
         val ao = a.overdueMs(nowMs)
         val bo = b.overdueMs(nowMs)
-        if (ao != bo) return ao < bo
-        if (a.priority != b.priority) return a.priority < b.priority
-        // A long RTT inflates the cap even at the same bandwidth. Splitting overflow by cap then
-        // sends most of a keyframe down the slower path, amplifying reordering and resends.
         val fast = minOf(a.minRttMs, b.minRttMs)
         val slow = maxOf(a.minRttMs, b.minRttMs)
-        if (fast > 0 && slow > 2 * fast && a.capScale == 1.0 && b.capScale == 1.0) {
+        // Overdue time describes the oldest batch and stays fixed through a burst.
+        // For comparable paths that are full but still answering, let each new packet
+        // affect the choice. Preserve the overdue veto on stalled or very slow links.
+        val responsive = ao != bo && fast >= 0 && slow <= 2 * fast + LinkState.REORDER_SLACK_MS &&
+            a.ownInFlight >= a.capPackets() && b.ownInFlight >= b.capPackets() &&
+            nowMs - a.lastProofMs < config.silentProbeIntervalMs && nowMs - b.lastProofMs < config.silentProbeIntervalMs
+        // With equal overdue time, a long RTT inflates the cap even at equal bandwidth.
+        val skew = ao == bo && fast > 0 && slow > 2 * fast
+        if ((responsive || skew) && a.priority == b.priority && a.capScale == 1.0 && b.capScale == 1.0) {
             val arrivalA = a.expectedArrivalMs(nowMs)
             val arrivalB = b.expectedArrivalMs(nowMs)
             if (arrivalA >= 0 && arrivalB >= 0 && arrivalA != arrivalB) return arrivalA < arrivalB
         }
+        if (ao != bo) return ao < bo
+        if (a.priority != b.priority) return a.priority < b.priority
         return a.ownInFlight.toDouble() / a.capPackets() < b.ownInFlight.toDouble() / b.capPackets()
     }
 

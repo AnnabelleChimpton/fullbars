@@ -277,7 +277,7 @@ class LoopbackIntegrationTest {
     @Test
     fun `links owed a socket are tried again, less often each time, until one opens`() {
         val r = LinkRepair(errorsToFail = 3, firstMs = 500, maxMs = 5_000)
-        assertEquals(listOf(false, false, true, false, false), (1..5).map { r.sendFailed(7) }, "failed once, at the third error in a row")
+        assertEquals(listOf(false, false, true, false, false), (1..5).map { r.sendFailed(7, 0) }, "failed once, at the third error in a row")
         // The replacement couldn't be opened: it's owed one, and tried again later and later.
         assertEquals(1, r.openFailed(7, nowMs = 1_000))
         val due = ArrayList<Int>()
@@ -290,11 +290,11 @@ class LoopbackIntegrationTest {
         // It opened: nothing owed, and the count of errors starts over.
         r.opened(7)
         assertTrue(!r.waiting)
-        assertEquals(listOf(false, false, true), (1..3).map { r.sendFailed(7) })
+        assertEquals(listOf(false, false, true), (1..3).map { r.sendFailed(7, 0) })
         // The old socket sending again also settles it.
         r.openFailed(7, 10_000); r.sendWorked(7)
         assertTrue(!r.waiting)
-        assertEquals(false, r.sendFailed(7))
+        assertEquals(false, r.sendFailed(7, 0))
         // A removed link is forgotten.
         r.openFailed(8, 0); r.forget(8)
         assertTrue(!r.waiting)

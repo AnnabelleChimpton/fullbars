@@ -14,6 +14,7 @@ Every number is about what a viewer gets or what the bond wastes:
                              beyond the losses (resends of packets that were only reordered or already there)
   video_gaps                 holes over 0.5 s in the received video's timestamps
   time_to_divert_s           per link-down event: seconds until the dead link carries (almost) nothing
+  send_failure_span_ms       first failed socket write to confirmation of consecutive errors on the disconnected link
   time_to_recover_s          per link-up event: seconds until it carries a real share again
   utilisation                ABR target (or delivered rate) over the scenario's shaped capacity, after warm-up; read
                              it against synth_bps in meta.json (the controller's ceiling), which run.sh keeps above
@@ -234,7 +235,17 @@ def main(out):
     res["sender_events"] = []
     log = out / "sender.log"
     if log.exists():
-        res["sender_events"] = [l.split(" ", 1)[-1] for l in log.read_text(errors="replace").splitlines() if "EVENT" in l][:200]
+        lines = log.read_text(errors="replace").splitlines()
+        res["sender_events"] = [l.split(" ", 1)[-1] for l in lines if "EVENT" in l][:200]
+        # Keep the old per-second diversion metric comparable. The sender times its
+        # error streak on one monotonic clock, independently of harness timestamps.
+        if meta.get("scenario") == "kill-one":
+            failed = {e.get("link") for e in events if e.get("event") == "down"}
+            for line in lines:
+                match = re.search(r"srtla: link (\S+) send failure confirmed in (\d+) ms", line)
+                if match and match[1] in failed:
+                    res["send_failure_span_ms"] = int(match[2])
+                    break
 
     (out / "result.json").write_text(json.dumps(res, indent=1, sort_keys=True) + "\n")
     keys = ["receiver", "scenario", "seed", "commit", "srt_dropped_unrecoverable", "srt_discarded", "srt_lost", "srt_retransmitted",

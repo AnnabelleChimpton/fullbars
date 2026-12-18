@@ -518,7 +518,9 @@ internal class LinkState(val id: Int, val label: String, private val config: Srt
 
     /** Also called from tick so an idle link's delivery rate decays to 0 and lost packets age out. */
     fun updateDelivered(nowMs: Long) {
-        val maxAge = max(SENT_LOG_MAX_AGE_MS, config.latencyMs + 500L)
+        // During an outage, an unacknowledged packet past its playback deadline cannot
+        // be repaired. Retain the SRT history, but release its slot in the delivery estimator.
+        val maxAge = if (isSilent(nowMs)) config.latencyMs.toLong() else max(SENT_LOG_MAX_AGE_MS, config.latencyMs + 500L)
         while (sentLog.size > 0 && nowMs - ((sentLog.value(sentLog.first()) and NO_SAMPLE.inv()) ushr 12) > maxAge) {
             sentLog.removeFirst()
         }

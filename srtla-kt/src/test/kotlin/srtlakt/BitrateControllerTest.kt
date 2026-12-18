@@ -80,6 +80,43 @@ class BitrateControllerTest {
         assertTrue(recover(0) > recover(30))
     }
 
+    @Test
+    fun `an asymmetric spill cannot hide a collapse on saturated links`() {
+        val c = controller()
+        c.update(0, pressure(0, 0, 0))
+        val sample = pressure(40, 36, 150, 1_400_000)
+        val uneven = sample.copy(links = sample.links.map {
+            if (it.id == 0) it.copy(overCapSent = 0) else it
+        })
+        c.update(250, uneven)
+        assertEquals(1_500_000, c.targetBps)
+    }
+
+    @Test
+    fun `a returning link does not restore the old rate into a congested path`() {
+        val c = controller()
+        warm(c, 2.0)
+        bond(c, wifi = false)
+        val reduced = c.targetBps
+        now += 250
+        c.update(now, stats(L(0, 900_000, 700_000, 25), L(1, 900_000, 600_000, 750)))
+        assertTrue(c.targetBps <= reduced, c.lastAction)
+    }
+
+    @Test
+    fun `downlink control packets do not mask an uplink blackout`() {
+        val c = controller()
+        warm(c, 2.0)
+        val before = c.targetBps
+        val sample = stats(950, before.toLong())
+        val dark = sample.copy(links = sample.links.map {
+            it.copy(proven = false, usable = false, proofAgoMs = 1_200, lastReceivedAgoMs = 5)
+        })
+        c.update(now + 250, dark)
+        assertEquals(before, c.targetBps)
+        assertEquals("hold (all links silent)", c.lastAction)
+    }
+
     private fun controller() = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000)
 
     @Test
