@@ -50,7 +50,7 @@ android {
         // installs would neither update nor keep their settings.
         applicationId = "app.irlsupreme"
         minSdk = 31
-        targetSdk = 36
+        targetSdk = 37
         // Bumped in gradle.properties, one place for both.
         versionCode = providers.gradleProperty("appVersionCode").get().toInt()
         versionName = providers.gradleProperty("appVersionName").get()
@@ -97,7 +97,7 @@ tasks.configureEach {
 
 dependencies {
     implementation(project(":engine"))
-    implementation("srtlakt:srtla-kt") // Moblink, for helper mode
+    implementation(libs.srtla) // Moblink, for helper mode
     implementation(project(":twitch"))
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

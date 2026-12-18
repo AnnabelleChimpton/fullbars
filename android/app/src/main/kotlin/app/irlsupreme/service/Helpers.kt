@@ -1,5 +1,7 @@
 package app.irlsupreme.service
 
+import androidx.core.net.toUri
+import androidx.core.content.edit
 import android.content.Context
 import android.net.Uri
 import android.os.Build
@@ -25,11 +27,11 @@ object Helpers {
     // ---- This phone as the streaming phone ----
 
     fun hostingOn(ctx: Context) = prefs(ctx).getBoolean("helpers_on", false)
-    fun setHostingOn(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("helpers_on", on).apply()
+    fun setHostingOn(ctx: Context, on: Boolean) = prefs(ctx).edit { putBoolean("helpers_on", on) }
 
     /** Start the phone's private hotspot for helpers while live, and hand them its details over Bluetooth. */
     fun makeHotspot(ctx: Context) = prefs(ctx).getBoolean("helpers_hotspot", true)
-    fun setMakeHotspot(ctx: Context, on: Boolean) = prefs(ctx).edit().putBoolean("helpers_hotspot", on).apply()
+    fun setMakeHotspot(ctx: Context, on: Boolean) = prefs(ctx).edit { putBoolean("helpers_hotspot", on) }
 
     /** Short enough to type into Moblin by hand; random, so nobody else on a café Wi-Fi can join. */
     fun hostPassword(ctx: Context): String {
@@ -48,7 +50,7 @@ object Helpers {
         if (!hostingOn(ctx)) return null
         val p = prefs(ctx)
         val serviceId = p.getString("helper_service_id", null)
-            ?: UUID.randomUUID().toString().uppercase().also { p.edit().putString("helper_service_id", it).apply() }
+            ?: UUID.randomUUID().toString().uppercase().also { p.edit { putString("helper_service_id", it) } }
         return HelperHosting(hostPassword(ctx), deviceName(ctx), serviceId)
     }
 
@@ -61,7 +63,7 @@ object Helpers {
     data class Host(val name: String, val password: String, val manualAddress: String? = null)
 
     fun parseLink(link: String): Host? {
-        val u = runCatching { Uri.parse(link.trim()) }.getOrNull() ?: return null
+        val u = runCatching { link.trim().toUri() }.getOrNull() ?: return null
         if (u.scheme != "fullbars" || u.host != "helper") return null
         val p = u.getQueryParameter("p")?.takeIf { it.isNotEmpty() } ?: return null
         return Host(u.getQueryParameter("n").orEmpty(), p)
@@ -76,14 +78,14 @@ object Helpers {
 
     fun saveHost(ctx: Context, h: Host) {
         SecretStore(ctx).put("helping_password", h.password)
-        prefs(ctx).edit().putString("helping_name", h.name).putString("helping_address", h.manualAddress).apply()
+        prefs(ctx).edit { putString("helping_name", h.name).putString("helping_address", h.manualAddress) }
     }
 
     /** Stable, so a streaming phone recognises this helper when it reconnects. */
     fun relayId(ctx: Context): String {
         val p = prefs(ctx)
         return p.getString("relay_id", null)
-            ?: UUID.randomUUID().toString().uppercase().also { p.edit().putString("relay_id", it).apply() }
+            ?: UUID.randomUUID().toString().uppercase().also { p.edit { putString("relay_id", it) } }
     }
 
     private val rng = SecureRandom()

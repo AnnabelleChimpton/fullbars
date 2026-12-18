@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -91,7 +92,7 @@ object AlertStyles {
     fun setText(ctx: Context, k: AlertKind, label: String, message: String) {
         val l = label.take(MAX_LABEL)
         val m = message.take(MAX_MESSAGE)
-        prefs(ctx).edit().putString(key(k, "label"), l).putString(key(k, "message"), m).apply()
+        prefs(ctx).edit { putString(key(k, "label"), l).putString(key(k, "message"), m) }
         update(ctx, k) { it.copy(label = l, message = m) }
     }
 
@@ -115,7 +116,7 @@ object AlertStyles {
     }
 
     fun reset(ctx: Context, k: AlertKind) {
-        prefs(ctx).edit().remove(key(k, "label")).remove(key(k, "message")).apply()
+        prefs(ctx).edit { remove(key(k, "label")).remove(key(k, "message")) }
         pictureFile(ctx, k).delete()
         update(ctx, k) { AlertStyleText() }
         apply(ctx)

@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -45,13 +46,13 @@ class SecretStore(context: Context) {
 
     fun put(name: String, value: String?) {
         if (value.isNullOrEmpty()) {
-            prefs.edit().remove(name).apply()
+            prefs.edit { remove(name) }
             values[name] = ABSENT
             return
         }
         val c = Cipher.getInstance(TRANSFORM).apply { init(Cipher.ENCRYPT_MODE, key()) }
         val ct = c.doFinal(value.toByteArray(Charsets.UTF_8))
-        prefs.edit().putString(name, b64(c.iv) + ":" + b64(ct)).apply()
+        prefs.edit { putString(name, b64(c.iv) + ":" + b64(ct)) }
         values[name] = value
     }
 

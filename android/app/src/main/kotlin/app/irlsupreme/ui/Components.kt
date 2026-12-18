@@ -1,5 +1,7 @@
 package app.irlsupreme.ui
 
+import kotlin.math.roundToInt
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.Lifecycle
 import android.content.ClipData
@@ -294,8 +296,9 @@ val WIDE_CONTENT = 640.dp
  */
 @Composable
 fun isWideLayout(): Boolean {
-    val cfg = androidx.compose.ui.platform.LocalConfiguration.current
-    return wideLayout(cfg.screenWidthDp, cfg.screenHeightDp)
+    val size = LocalWindowInfo.current.containerSize
+    val density = LocalDensity.current.density
+    return wideLayout((size.width / density).roundToInt(), (size.height / density).roundToInt())
 }
 
 /** Pure, for tests: landscape and at least 600dp wide. */

@@ -2,6 +2,7 @@ package app.irlsupreme.twitch
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -140,9 +141,9 @@ class TipsClient(
     }
 
     private fun open(url: String, client: OkHttpClient = wsHttp): Conn {
-        val events = Channel<WsEvent>(Channel.UNLIMITED)
+        val events = socketInbox()
         val socket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, text: String) { events.trySend(WsEvent.Text(text)) }
+            override fun onMessage(webSocket: WebSocket, text: String) { events.trySendBlocking(WsEvent.Text(text)) }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 events.trySend(WsEvent.Closed(code, reason))
                 webSocket.close(1000, null)

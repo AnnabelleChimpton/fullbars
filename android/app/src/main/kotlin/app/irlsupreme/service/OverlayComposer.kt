@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.graphics.drawable.toDrawable
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -346,7 +347,7 @@ object OverlayComposer {
             if (bmp == null || bmp.height <= 0) { sb.append(f.text); continue }
             val h = textSize * EMOTE_HEIGHT
             val w = h * bmp.width / bmp.height
-            val d = android.graphics.drawable.BitmapDrawable(null, bmp).apply { setBounds(0, 0, w.toInt(), h.toInt()) }
+            val d = bmp.toDrawable(android.content.res.Resources.getSystem()).apply { setBounds(0, 0, w.toInt(), h.toInt()) }
             val start = sb.length
             sb.append(f.text.ifEmpty { "\uFFFC" })
             sb.setSpan(android.text.style.ImageSpan(d, android.text.style.DynamicDrawableSpan.ALIGN_CENTER), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -617,10 +618,12 @@ object OverlayComposer {
         if (p.height <= 0 || height <= 0f) return
         val w = minOf(height * p.width / p.height, height * 1.6f)
         val r = RectF(x, y, x + w, y + height)
-        val save = c.save()
-        c.clipPath(android.graphics.Path().apply { addRoundRect(r, 0.5f * u, 0.5f * u, android.graphics.Path.Direction.CW) })
-        c.drawBitmap(p, null, r, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-        c.restoreToCount(save)
+        val clip = android.graphics.Path().apply {
+            addRoundRect(r, 0.5f * u, 0.5f * u, android.graphics.Path.Direction.CW)
+        }
+        c.withClip(clip) {
+            drawBitmap(p, null, r, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        }
     }
 
     /**

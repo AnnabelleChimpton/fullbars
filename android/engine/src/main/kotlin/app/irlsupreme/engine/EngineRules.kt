@@ -141,3 +141,19 @@ internal class RateLimit(private val intervalMs: Long) {
         return true
     }
 }
+
+// Privacy holds through other cards. Only an explicit mic action can undo a manual mute.
+internal class SceneMute {
+    private var manual = false
+    private var privacy = false
+    fun manual(value: Boolean): Boolean {
+        manual = value
+        if (!value) privacy = false // explicit talk-over on a card
+        return manual || privacy
+    }
+    fun enter(scene: Scene): Boolean {
+        if (scene == Scene.PRIVACY) privacy = true
+        if (scene == Scene.LIVE) privacy = false
+        return manual || privacy
+    }
+}

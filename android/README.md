@@ -12,7 +12,7 @@ The Fullbars app (package `app.irlsupreme`, the working name). GPL-3.0-or-later,
 
 `srtla-kt` (Apache-2.0) is a separate Gradle build, pulled in as a composite build (`includeBuild("../srtla-kt")`).
 
-Versions: AGP 9.5.1 (built-in Kotlin, KGP 2.4.21), Gradle 9.8.2, JDK 21 (Android Studio's), compileSdk/targetSdk 36,
+Versions: AGP 9.5.1 (built-in Kotlin, KGP 2.4.21), Gradle 9.8.2, JDK 21 (Android Studio's), compileSdk/targetSdk 37,
 minSdk 31 (Android 12).
 
 ## One-time setup

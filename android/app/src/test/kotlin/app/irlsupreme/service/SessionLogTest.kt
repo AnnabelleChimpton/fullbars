@@ -28,6 +28,18 @@ import java.time.ZoneOffset
 class SessionLogTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun saturatedDiagnosticsStillWriteTheEnd() {
+        val log = SessionLog(tmp.newFolder(), t0, utc, diagnosticsCapacity = 0)
+        log.line("ordinary snapshot")
+        log.essential("ended normally")
+        log.close()
+        log.awaitWritten()
+        val text = log.file!!.readText()
+        assertFalse(text.contains("ordinary snapshot"))
+        assertTrue(text.contains("skipped 1 diagnostics"))
+        assertTrue(text.contains("ended normally"))
+    }
+
     private val utc: ZoneId = ZoneOffset.UTC
     /** 2026-11-19 16:25:03.250 UTC. */
     private val t0 = 1_795_105_503_250L

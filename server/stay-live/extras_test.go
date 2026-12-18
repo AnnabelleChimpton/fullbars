@@ -59,7 +59,7 @@ func TestExtraOutputsAPI(t *testing.T) {
 	if code, _, _ := call("PUT", "/v1/extra-outputs", p.Token, good); code != 200 {
 		t.Fatalf("put: %d", code)
 	}
-	if fi, err := os.Stat(filepath.Join(dir, extrasFile)); err != nil || fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(filepath.Join(dir, routeFile)); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("extras file: %v", err)
 	}
 	code, st, raw := call("GET", "/v1/status", p.Token, "")
@@ -254,7 +254,7 @@ func TestSinkNoticesANewStream(t *testing.T) {
 	write(extrasFile, string(kick))
 	setStreamID(dir, "streamAAAAAAAA")
 
-	s := &sink{dir: dir, events: func(string) {}}
+	s := &sink{dir: dir, expected: "streamAAAAAAAA", events: func(string) {}}
 	if s.changed() {
 		t.Fatal("not open yet: nothing to compare")
 	}

@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -68,14 +69,14 @@ object OverlayStore {
     }
 
     fun save(ctx: Context, s: OverlaySettings) {
-        prefs(ctx).edit()
-            .putBoolean("chat", s.chat).putString("chat_corner", s.chatCorner.name)
-            .putBoolean("text_on", s.textOn).putString("text", s.text).putString("text_corner", s.textCorner.name)
-            .putBoolean("image_on", s.imageOn).putString("image_corner", s.imageCorner.name).putString("image_size", s.imageSize.name)
-            .putBoolean("on_cards", s.onCards)
-            .putBoolean("browser_on", s.browserOn)
-            .putBoolean("alerts_on", s.alertsOn).putBoolean("alert_sound", s.alertSound)
-            .apply()
+        prefs(ctx).edit {
+            putBoolean("chat", s.chat).putString("chat_corner", s.chatCorner.name)
+            putBoolean("text_on", s.textOn).putString("text", s.text).putString("text_corner", s.textCorner.name)
+            putBoolean("image_on", s.imageOn).putString("image_corner", s.imageCorner.name).putString("image_size", s.imageSize.name)
+            putBoolean("on_cards", s.onCards)
+            putBoolean("browser_on", s.browserOn)
+            putBoolean("alerts_on", s.alertsOn).putBoolean("alert_sound", s.alertSound)
+        }
         _changes.value++
     }
 
@@ -177,4 +178,9 @@ object OverlayLayout {
 
     const val CHAT_MAX_AGE_MS = 60_000L
     const val CHAT_MAX_LINES = 6
+}
+
+internal object OverlayRefresh {
+    fun chatVisible(chat: Boolean, cardOnly: Boolean, cardChat: Boolean) = cardChat || (chat && !cardOnly)
+    fun interval(rung: Int, normal: Long) = if (rung >= 2) LiveElements.tickPeriodMs(rung) else normal
 }

@@ -717,7 +717,7 @@ private fun Dock(
         if (!side) Hairline()
         val bus = c.audienceApplies
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
-            if (bus) BusTabs(test = c.testMode, onSelect = { c.testMode = it })
+            if (bus) BusTabs(test = c.testMode, onSelect = { if (!c.busy) c.testMode = it })
             GoLiveCta(
                 label = c.mainLabel,
                 kind = when {
@@ -1105,8 +1105,8 @@ private fun FollowAlertsOff(follows: Boolean, onSignIn: () -> Unit) {
 @Composable
 private fun ServerStillOnAir(c: SetupController) {
     val pending by app.irlsupreme.service.ServerEnd.unconfirmed.collectAsState()
-    val text = c.serverOnAir ?: if (pending != null && !c.streaming && c.combine && c.pairing != null) {
-        "Your server hasn't confirmed the stream ended. Fullbars keeps trying; End it now tries again."
+    val text = c.serverOnAir ?: if (pending != null && !c.streaming && c.combine && c.pairing != null && pending?.pin == c.pairing?.pin) {
+        "Your server hasn't confirmed the stream ended. Check the output or try End it now."
     } else return
     InlineError(text, actionLabel = if (c.endingOnServer) "Ending…" else "End it now", onAction = { c.endOnServer() }, modifier = Modifier.padding(top = 8.dp))
 }

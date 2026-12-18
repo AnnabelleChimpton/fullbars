@@ -1,5 +1,7 @@
 package app.irlsupreme.ui
 
+import androidx.core.net.toUri
+import androidx.core.content.edit
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -445,7 +447,10 @@ class SetupController internal constructor(private val ctx: Context, private val
     init {
         // A TTS reward left open by a stream Android killed is paused now, if no stream is running.
         scope.launch(Dispatchers.IO) {
-            if (!StreamService.alive) runCatching { app.irlsupreme.service.TtsRewardUp.pauseLeftover(ctx) }
+            if (!StreamService.sessionActive) {
+                runCatching { app.irlsupreme.service.TtsRewardUp.pauseLeftover(ctx) }
+                app.irlsupreme.service.TtsPending.resume(ctx)
+            }
         }
         scope.launch {
             val s = withContext(Dispatchers.IO) {
@@ -542,7 +547,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     /** Where the pre-flight check probes (Twitch's ingest; the BRB server is probed by this controller, see [brbCheck]). */
     val checkHost: String
         get() = if (combine) pairing?.host ?: TWITCH_INGEST_HOST
-        else Uri.parse(effectiveIngest.replace("rtmps://", "https://")).host ?: TWITCH_INGEST_HOST
+        else effectiveIngest.replace("rtmps://", "https://").toUri().host ?: TWITCH_INGEST_HOST
     val checkPort: Int get() = if (combine) pairing?.port ?: 443 else 443
     val checkingBrbServer: Boolean get() = combine && pairing != null
 
@@ -683,18 +688,24 @@ class SetupController internal constructor(private val ctx: Context, private val
      */
     private fun checkServerOnAir(st: BrbStatus, autoEnd: Boolean) {
         val pending = app.irlsupreme.service.ServerEnd.unconfirmed.value
-        val held = !engineRunning && (st.state == "slate" || st.state == "weak")
+        val same = pending?.matches(pairing?.pin, st.stream) == true
+        val held = !engineRunning && !busy && st.state in setOf("slate", "weak", "live", "error")
         if (!held) {
             serverOnAir = null
-            if (pending != null && !engineRunning && st.state == "waiting") app.irlsupreme.service.ServerEnd.confirmed(ctx)
+            if (pending != null && same && !engineRunning && st.state == "waiting") app.irlsupreme.service.ServerEnd.confirmed(ctx, pending)
             return
         }
-        val screen = if (st.state == "weak") "Weak signal screen" else "Signal lost card"
-        serverOnAir = "Your server is still showing your $screen on ${st.outputLabel}" +
+        val screen = when (st.state) {
+            "weak" -> "Weak signal screen"
+            "slate" -> "Signal lost card"
+            "error" -> "output error"
+            else -> "live video"
+        }
+        serverOnAir = "Your server reports $screen on ${st.outputLabel}" +
             (if (st.extras.isNotEmpty()) " and ${st.extras.joinToString { it.name }}" else "") + "."
         // By itself at most every 30 s, however the end goes: never a loop against a server that answers but won't end.
         val now = System.currentTimeMillis()
-        if (autoEnd && pending != null && !endingOnServer && now - lastAutoEndAt > AUTO_END_EVERY_MS) {
+        if (autoEnd && same && !endingOnServer && now - lastAutoEndAt > AUTO_END_EVERY_MS) {
             lastAutoEndAt = now
             endOnServer(auto = true)
         }
@@ -708,17 +719,22 @@ class SetupController internal constructor(private val ctx: Context, private val
      */
     fun endOnServer(auto: Boolean = false) {
         val p = pairing ?: return
-        if (endingOnServer) return
+        if (endingOnServer || busy || engineRunning) return
         endingOnServer = true
         scope.launch {
             // The pending end's own name; only with none pending, the last stream's (a name read during a Go live
             // could already be the new stream's, but there's no Go live while Home shows this).
             val pending = app.irlsupreme.service.ServerEnd.unconfirmed.value
-            val stream = if (pending != null) pending.stream else app.irlsupreme.service.BrbStream.current(ctx)
+            val stream = brbServerStatus?.stream ?: pending?.takeIf { it.pin == p.pin }?.stream
+            if (auto && pending?.matches(p.pin, stream) != true || stream == null) {
+                endingOnServer = false
+                snackbar = "Check your server before ending this stream."
+                return@launch
+            }
             val ok = withContext(Dispatchers.IO) { runCatching { BrbClient(p).end(timeoutMs = 10_000, stream = stream) }.getOrNull() == true }
             endingOnServer = false
             if (ok) {
-                app.irlsupreme.service.ServerEnd.confirmed(ctx)
+                if (pending != null && pending.matches(p.pin, stream)) app.irlsupreme.service.ServerEnd.confirmed(ctx, pending)
                 serverOnAir = null
                 snackbar = if (auto) "Your server hadn't heard the stream end. It has now." else "Your server ended the stream."
             } else if (!auto) {
@@ -873,7 +889,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     fun chooseUseKey(on: Boolean) {
         if (!on && !signInAvailable) { signInError = TwitchException.MissingClientId().userMessage(); return }
         useKey = on; error = null; signInError = null
-        prefs.edit().putBoolean("use_key", on).apply()
+        prefs.edit { putBoolean("use_key", on) }
     }
 
     /**
@@ -966,11 +982,11 @@ class SetupController internal constructor(private val ctx: Context, private val
         if (goLive && blocker == null) startGoLive()
     }
 
-    fun updateIngest(v: String) { ingest = v; prefs.edit().putString("ingest", v).apply() }
+    fun updateIngest(v: String) { ingest = v; prefs.edit { putString("ingest", v) } }
     fun resetIngest() = updateIngest(DEFAULT_INGEST)
     val ingestIsDefault: Boolean get() = effectiveIngest == DEFAULT_INGEST
 
-    fun chooseQuality(q: Quality) { quality = q; prefs.edit().putString("quality", q.name).apply() }
+    fun chooseQuality(q: Quality) { quality = q; prefs.edit { putString("quality", q.name) } }
     fun chooseFps(f: Int) { fps = f; StreamSettings.setFps(ctx, f) }
     fun chooseDelay(d: StreamDelay) { delay = d; StreamSettings.setDelay(ctx, d) }
 
@@ -988,7 +1004,7 @@ class SetupController internal constructor(private val ctx: Context, private val
         }
     }
 
-    fun chooseOrientation(o: StreamOrientation) { orientation = o; prefs.edit().putString("orientation", o.name).apply() }
+    fun chooseOrientation(o: StreamOrientation) { orientation = o; prefs.edit { putString("orientation", o.name) } }
 
     fun chooseCamera(k: ExternalCamera.Kind) { cameraKind = k; ExternalCamera.setKind(ctx, k) }
     fun chooseStartFacing(f: Facing) { startFacing = f; CameraPrefs.setStartFacing(ctx, f) }
@@ -1035,6 +1051,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     private val djiPermissions = buildList {
         add(Manifest.permission.BLUETOOTH_SCAN); add(Manifest.permission.BLUETOOTH_CONNECT)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
     }
 
     /** "Find my Pocket 3" / "Find another": asks for Nearby devices (Bluetooth), then scans. */
@@ -1060,7 +1077,7 @@ class SetupController internal constructor(private val ctx: Context, private val
         djiScanner.stop(); scanning = false; found = emptyList()
     }
 
-    fun changeCombine(on: Boolean) { combine = on; error = null; errorNeedsServer = false; prefs.edit().putBoolean("combine", on).apply() }
+    fun changeCombine(on: Boolean) { combine = on; error = null; errorNeedsServer = false; prefs.edit { putBoolean("combine", on) } }
 
     var weakSignalScreen by mutableStateOf(prefs.getBoolean("weak_signal_screen", true)); private set
 
@@ -1083,7 +1100,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     var readAloud by mutableStateOf(
         app.irlsupreme.service.ReadAloud.entries.firstOrNull { it.name == prefs.getString("read_aloud", null) } ?: app.irlsupreme.service.ReadAloud.OFF,
     ); private set
-    fun changeReadAloud(r: app.irlsupreme.service.ReadAloud) { readAloud = r; prefs.edit().putString("read_aloud", r.name).apply() }
+    fun changeReadAloud(r: app.irlsupreme.service.ReadAloud) { readAloud = r; prefs.edit { putString("read_aloud", r.name) } }
 
     // Overlays
     var overlays by mutableStateOf(app.irlsupreme.service.OverlayStore.load(ctx)); private set
@@ -1113,9 +1130,9 @@ class SetupController internal constructor(private val ctx: Context, private val
         overlayImageStamp = 0L
         updateOverlays(overlays.copy(imageOn = false))
     }
-    fun changeWeakSignalScreen(on: Boolean) { weakSignalScreen = on; prefs.edit().putBoolean("weak_signal_screen", on).apply() }
+    fun changeWeakSignalScreen(on: Boolean) { weakSignalScreen = on; prefs.edit { putBoolean("weak_signal_screen", on) } }
 
-    fun changeSendToObs(on: Boolean) { sendToObs = on; prefs.edit().putBoolean("send_to_obs", on).apply() }
+    fun changeSendToObs(on: Boolean) { sendToObs = on; prefs.edit { putBoolean("send_to_obs", on) } }
 
     fun scanPairingCode() { pairingError = null; scanningForHelper = false; launchQrScan() }
 
@@ -1161,10 +1178,15 @@ class SetupController internal constructor(private val ctx: Context, private val
     private val hostPermissions = buildList {
         add(Manifest.permission.BLUETOOTH_ADVERTISE); add(Manifest.permission.BLUETOOTH_CONNECT)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
     }
 
     /** Helper phone: finding the streaming phone's hotspot over Bluetooth (optional: it still works by hand). */
-    private val helperPermissions = listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+    private val helperPermissions = buildList {
+        add(Manifest.permission.BLUETOOTH_SCAN)
+        add(Manifest.permission.BLUETOOTH_CONNECT)
+        if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+    }
 
     internal var launchHelperPermissions: (Array<String>) -> Unit = {}
     private var afterHelperPermissions: (() -> Unit)? = null
@@ -1202,7 +1224,11 @@ class SetupController internal constructor(private val ctx: Context, private val
 
     fun startHelping() {
         if (Helpers.host(ctx) == null) return
-        withHelperPermissions(helperPermissions) { HelperService.start(ctx) }
+        withHelperPermissions(helperPermissions) {
+            if (Build.VERSION.SDK_INT >= 37 && !hasPermission(ctx, Manifest.permission.ACCESS_LOCAL_NETWORK)) {
+                snackbar = "Allow Nearby devices to connect to the streaming phone."
+            } else HelperService.start(ctx)
+        }
     }
     fun stopHelping() = HelperService.stop(ctx)
 
@@ -1214,6 +1240,13 @@ class SetupController internal constructor(private val ctx: Context, private val
     /** Pair button in the pairing dialog: proves the token and the pinned key work, then saves and turns Combine on. */
     fun confirmPairing(link: String) {
         val p = BrbPairing.parse(link) ?: run { pairingError = "That isn't a Fullbars pairing code."; return }
+        if (Build.VERSION.SDK_INT >= 37 && localEndpoint(p.host) && !hasPermission(ctx, Manifest.permission.ACCESS_LOCAL_NETWORK)) {
+            withHelperPermissions(listOf(Manifest.permission.ACCESS_LOCAL_NETWORK)) {
+                if (hasPermission(ctx, Manifest.permission.ACCESS_LOCAL_NETWORK)) confirmPairing(link)
+                else pairingError = "Allow Nearby devices to pair with a local BRB server."
+            }
+            return
+        }
         pairingBusy = true
         pairingError = null
         scope.launch {
@@ -1255,7 +1288,11 @@ class SetupController internal constructor(private val ctx: Context, private val
 
     // ---- going live ----
 
+    private fun needsLocalNetwork() = cameraKind != ExternalCamera.Kind.PHONE ||
+        (combine && helpersOn) || localEndpoint(checkHost)
+
     private fun neededPermissions() = buildList {
+        if (Build.VERSION.SDK_INT >= 37 && needsLocalNetwork()) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
         add(Manifest.permission.CAMERA)
         add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
@@ -1287,7 +1324,7 @@ class SetupController internal constructor(private val ctx: Context, private val
 
     fun confirmPermissionExplainer() {
         showPermissionExplainer = false
-        prefs.edit().putBoolean("perm_explained", true).apply()
+        prefs.edit { putBoolean("perm_explained", true) }
         launchPermissions(neededPermissions().filterNot { hasPermission(ctx, it) }.toTypedArray())
     }
 
@@ -1298,6 +1335,9 @@ class SetupController internal constructor(private val ctx: Context, private val
         when {
             !granted(Manifest.permission.CAMERA) || !granted(Manifest.permission.RECORD_AUDIO) -> {
                 error = "Camera and microphone access are needed to go live."; permissionDenied = true
+            }
+            Build.VERSION.SDK_INT >= 37 && needsLocalNetwork() && !granted(Manifest.permission.ACCESS_LOCAL_NETWORK) -> {
+                error = "Allow Nearby devices to connect to your local network."; permissionDenied = true
             }
             // Without these the Pocket can't be found or started, and the stream would fail after it went on air.
             cameraKind == ExternalCamera.Kind.POCKET && djiPermissions.any { !granted(it) } -> {
@@ -1314,18 +1354,10 @@ class SetupController internal constructor(private val ctx: Context, private val
         )
     }
 
-    private fun rememberStart(test: Boolean, bonded: Boolean) =
-        prefs.edit().putBoolean("live_test", test).putBoolean("live_bonded", bonded).apply()
-
     /** The last stream went to the streamer's own OBS ("My OBS"), which does the broadcasting to Twitch. */
     val lastStartWasObs: Boolean get() = prefs.getBoolean("live_obs", false)
 
-    private fun keyUrl(k: String) = effectiveIngest.trimEnd('/') + "/" + k + if (testMode) "?bandwidthtest=true" else ""
-
-    /**
-     * Key mode and OBS mode with a Twitch sign-in: chat, alerts and mod commands follow the signed-in account. Best
-     * effort: without it the stream still starts, just without chat.
-     */
+    /** Keep chat available when using a key or OBS with a signed-in account. */
     private suspend fun signedInUserId(): String? = if (signIn !is SignIn.SignedIn) null
     else withContext(Dispatchers.IO) { runCatching { twitch.session.current().userId }.getOrNull() }
 
@@ -1333,9 +1365,8 @@ class SetupController internal constructor(private val ctx: Context, private val
      * Starts the stream service, or says why not. Android 12+ throws when a foreground service is started while the
      * app is in the background, which can happen after a slow server call if the user switched apps meanwhile.
      */
-    private fun startService(test: Boolean, bonded: Boolean, start: () -> Unit) {
+    private fun startService(start: () -> Unit) {
         if (!isStarted()) { error = BACKGROUND_START; return }
-        rememberStart(test, bonded)
         try {
             start()
         } catch (e: IllegalStateException) {
@@ -1368,45 +1399,50 @@ class SetupController internal constructor(private val ctx: Context, private val
     }
 
     private fun goLive() {
+        if (busy || StreamService.sessionActive || endingOnServer) return
         error = null
         flushWrites()
         val route = goLiveRoute(combine, pairing != null, sendToObs, signIn is SignIn.SignedIn, useKey, key.isNotBlank())
-        prefs.edit().putBoolean("live_obs", route == GoLiveRoute.BONDED_OBS).apply()
+        val audience = StartAudience(route.isTest(testMode))
+        if (audience.test && route in setOf(GoLiveRoute.BONDED_KEY, GoLiveRoute.DIRECT_KEY) &&
+            !StartAudience.twitchIngest(effectiveIngest)) {
+            error = "Private tests need a Twitch ingest server. Reset the ingest in Settings."
+            return
+        }
+        val k = key.trim()
+        val ingestBase = effectiveIngest
+        val width = outW
+        val height = outH
+        val bitrate = quality.bitrate
+        val frameRate = streamFps
+        val extras = if (combine && !audience.test) AlsoStreamTo.toSend(ctx) else emptyList()
         if (combine) {
             // "Combine connections": tell the paired BRB server where to send the stream (the same Twitch ingest URL
             // this phone would use directly; it never leaves the phone otherwise), then bond to it.
             val p = pairing ?: run { error = "Pair your server first."; return }
-            // From here the server is set up for the new stream: retries for an earlier end stop before it is.
-            app.irlsupreme.service.EndRetry.streamStarted()
-            app.irlsupreme.service.ServerEnd.clear(ctx)
             busy = true
             scope.launch {
                 try {
                     val client = BrbClient(p)
                     var userId: String? = null
-                    var test = false
-                    // This stream's name, told to the server with its output, so a late "it ended" from the stream
-                    // before can't end this one. Cleared first: the branch that tells the server nothing leaves none.
-                    app.irlsupreme.service.BrbStream.clear(ctx)
-                    fun streamName() = app.irlsupreme.service.BrbStream.begin(ctx)
+                    val name = app.irlsupreme.service.BrbStream.name(System.currentTimeMillis())
+                    var url: String? = null
+                    var test = audience.test
                     when (route) {
                         GoLiveRoute.BONDED_OBS -> {
-                            withContext(Dispatchers.IO) { client.setOutputObs(streamName()) }
                             // Chat and mod commands still work through Twitch when signed in.
                             userId = signedInUserId()
                         }
                         GoLiveRoute.BONDED_SIGNED_IN -> {
-                            val setup = withContext(Dispatchers.IO) { twitch.prepareBroadcast(bandwidthTest = testMode) }
+                            val setup = withContext(Dispatchers.IO) { twitch.prepareBroadcast(bandwidthTest = audience.test) }
                             channel = setup.channel
-                            withContext(Dispatchers.IO) { client.setOutput(setup.publishUrl.url, streamName()) }
+                            url = audience.checked(setup.publishUrl.url)
                             userId = setup.user.id
-                            test = route.isTest(testMode)
                         }
                         GoLiveRoute.BONDED_KEY -> {
-                            val k = key.trim()
-                            withContext(Dispatchers.IO) { secrets.put("stream_key", k); client.setOutput(keyUrl(k), streamName()) }
+                            withContext(Dispatchers.IO) { secrets.put("stream_key", k) }
+                            url = audience.keyUrl(ingestBase, k)
                             userId = signedInUserId()
-                            test = route.isTest(testMode)
                         }
                         else -> {
                             // The server keeps its own output. Check it first: its default only records.
@@ -1421,19 +1457,13 @@ class SetupController internal constructor(private val ctx: Context, private val
                             test = st.outputKind == "twitch" && st.outputTest
                         }
                     }
-                    // "Also stream to": the server sends this same stream to Kick, YouTube and the like. Sent every time
-                    // (an empty list clears the server's), and never with a Test stream: that must reach nobody.
-                    val extras = if (test) emptyList() else AlsoStreamTo.toSend(ctx)
-                    // Every bonded stream gets a name, the server-keeps-its-own-output route too (it's sent here, the one
-                    // call that route makes), so a late end for the stream before can never end this one.
-                    val name = app.irlsupreme.service.BrbStream.current(ctx) ?: streamName()
-                    val extrasSent = withContext(Dispatchers.IO) { client.setExtraOutputs(extras, name) }
-                    if (!extrasSent && extras.isNotEmpty()) {
-                        error = "Your server needs an update for Also stream to. Update it, or turn off Also stream to in Settings."
-                        return@launch
+                    withContext(Dispatchers.IO) {
+                        client.configure(name, url, route == GoLiveRoute.BONDED_OBS, test, if (test) emptyList() else extras)
+                        app.irlsupreme.service.ServerEnd.started(ctx, name, p.pin)
                     }
-                    startService(test, bonded = true) {
-                        StreamService.startBonded(ctx, p.host, p.port, "live/${p.publishId}", p.srtPassphrase, outW, outH, quality.bitrate, userId, streamFps, preview = true)
+                    startService {
+                        StreamService.startBonded(ctx, p.host, p.port, "live/${p.publishId}-$name", p.srtPassphrase,
+                            width, height, bitrate, userId, frameRate, preview = true, test = test, obs = route == GoLiveRoute.BONDED_OBS)
                     }
                 } catch (e: TwitchException) {
                     onTwitchFailure(e)
@@ -1452,11 +1482,10 @@ class SetupController internal constructor(private val ctx: Context, private val
             busy = true
             scope.launch {
                 try {
-                    val setup = withContext(Dispatchers.IO) { twitch.prepareBroadcast(bandwidthTest = testMode) }
+                    val setup = withContext(Dispatchers.IO) { twitch.prepareBroadcast(bandwidthTest = audience.test) }
                     channel = setup.channel
-                    startService(testMode, bonded = false) {
-                        StreamService.start(ctx, setup.publishUrl.url, outW, outH, quality.bitrate, setup.user.id, streamFps, preview = true)
-                    }
+                    val url = audience.checked(setup.publishUrl.url)
+                    startService { StreamService.start(ctx, url, width, height, bitrate, setup.user.id, frameRate, preview = true, test = audience.test) }
                 } catch (e: TwitchException) {
                     onTwitchFailure(e)
                 } catch (e: java.io.IOException) {
@@ -1469,14 +1498,14 @@ class SetupController internal constructor(private val ctx: Context, private val
                 }
             }
         } else {
-            val k = key.trim()
             if (k.isEmpty()) { error = "Paste your Twitch stream key first."; return }
             busy = true
             scope.launch {
                 try {
                     withContext(Dispatchers.IO) { secrets.put("stream_key", k) }
                     val userId = signedInUserId()
-                    startService(testMode, bonded = false) { StreamService.start(ctx, keyUrl(k), outW, outH, quality.bitrate, userId, streamFps, preview = true) }
+                    val url = audience.keyUrl(ingestBase, k)
+                    startService { StreamService.start(ctx, url, width, height, bitrate, userId, frameRate, preview = true, test = audience.test) }
                 } catch (e: Exception) {
                     goLiveFailed(e)
                 } finally {
@@ -1576,7 +1605,7 @@ private fun scanOptions() = ScanOptions()
     .setOrientationLocked(false)
 
 fun openUrl(ctx: Context, url: String) {
-    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }
 
 /**
@@ -1588,7 +1617,7 @@ fun openInBrowser(ctx: Context, url: String) {
     val browser = browserPackage(ctx)
     if (browser != null) {
         val ok = runCatching {
-            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(browser).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).setPackage(browser).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }.isSuccess
         if (ok) return
     }
@@ -1598,10 +1627,41 @@ fun openInBrowser(ctx: Context, url: String) {
 /** The default web browser's package, or any installed browser's if there's no default; never Twitch's own app. */
 private fun browserPackage(ctx: Context): String? {
     val pm = ctx.packageManager
-    val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
+    val probe = Intent(Intent.ACTION_VIEW, "https://www.example.com".toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
     val default = pm.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName
     if (default != null && default != "android" && !default.startsWith("tv.twitch")) return default
     return pm.queryIntentActivities(probe, 0).map { it.activityInfo.packageName }.firstOrNull { !it.startsWith("tv.twitch") }
 }
 
 private fun hasPermission(ctx: Context, p: String) = ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+// Capture once before any network call. A custom key may not inject its own query or fragment.
+internal class StartAudience(val test: Boolean) {
+    companion object {
+        fun twitchIngest(base: String): Boolean {
+            val uri = runCatching { java.net.URI(base) }.getOrNull() ?: return false
+            val host = uri.host?.lowercase() ?: return false
+            return uri.rawUserInfo == null && (host.endsWith(".live-video.net") || host.endsWith(".twitch.tv"))
+        }
+    }
+
+    fun keyUrl(base: String, key: String) = checked(base.trimEnd('/') + "/" + key + if (test) "?bandwidthtest=true" else "")
+    fun checked(url: String): String {
+        val destination = java.net.URI(url)
+        require(destination.scheme in setOf("rtmp", "rtmps") && destination.host != null)
+        require(destination.rawFragment == null && destination.rawQuery == (if (test) "bandwidthtest=true" else null))
+        return url
+    }
+}
+
+/** Recognize LAN addresses without resolving user-provided host names on the UI thread. */
+internal fun localEndpoint(host: String): Boolean {
+    val name = host.removeSurrounding("[", "]").trimEnd('.').lowercase()
+    if (name.isEmpty()) return false
+    if (':' !in name && name.any { it != '.' && !it.isDigit() }) {
+        return '.' !in name || name.endsWith(".local") || name.endsWith(".lan") || name.endsWith(".home.arpa")
+    }
+    val address = runCatching { java.net.InetAddress.getByName(name.substringBefore('%')) }.getOrNull() ?: return false
+    return address.isSiteLocalAddress || address.isLinkLocalAddress ||
+        (address is java.net.Inet6Address && (address.address[0].toInt() and 0xfe) == 0xfc)
+}

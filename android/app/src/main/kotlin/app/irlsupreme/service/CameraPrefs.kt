@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import app.irlsupreme.engine.Facing
 
@@ -14,5 +15,5 @@ object CameraPrefs {
     fun startFacing(ctx: Context): Facing =
         Facing.entries.firstOrNull { it.name == prefs(ctx).getString(KEY, null) } ?: Facing.BACK
 
-    fun setStartFacing(ctx: Context, f: Facing) = prefs(ctx).edit().putString(KEY, f.name).apply()
+    fun setStartFacing(ctx: Context, f: Facing) = prefs(ctx).edit { putString(KEY, f.name) }
 }

@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import app.irlsupreme.engine.CameraInput
 import java.net.Inet4Address
@@ -24,14 +25,14 @@ object ExternalCamera {
      */
     fun labsDji(ctx: Context): Boolean = prefs(ctx).getBoolean("labs_dji", prefs(ctx).getString("camera_kind", null) == Kind.POCKET.name)
     fun setLabsDji(ctx: Context, on: Boolean) {
-        prefs(ctx).edit().putBoolean("labs_dji", on).apply()
+        prefs(ctx).edit { putBoolean("labs_dji", on) }
         if (!on && kind(ctx) == Kind.POCKET) setKind(ctx, Kind.PHONE)
     }
 
     fun kind(ctx: Context): Kind = runCatching { Kind.valueOf(prefs(ctx).getString("camera_kind", null) ?: "") }.getOrElse {
         if (prefs(ctx).getBoolean("camera_external", false)) Kind.RTMP else Kind.PHONE
     }
-    fun setKind(ctx: Context, k: Kind) = prefs(ctx).edit().putString("camera_kind", k.name).apply()
+    fun setKind(ctx: Context, k: Kind) = prefs(ctx).edit { putString("camera_kind", k.name) }
     fun enabled(ctx: Context): Boolean = kind(ctx) != Kind.PHONE
     fun setEnabled(ctx: Context, on: Boolean) = setKind(ctx, if (on) Kind.RTMP else Kind.PHONE)
 
@@ -39,7 +40,7 @@ object ExternalCamera {
     fun pocket(ctx: Context): Pair<String, String>? =
         prefs(ctx).getString("pocket_address", null)?.let { it to (prefs(ctx).getString("pocket_name", null) ?: "DJI camera") }
     fun setPocket(ctx: Context, address: String, name: String) =
-        prefs(ctx).edit().putString("pocket_address", address).putString("pocket_name", name).apply()
+        prefs(ctx).edit { putString("pocket_address", address).putString("pocket_name", name) }
 
     /**
      * How the Pocket reaches the phone. [PRIVATE] is Fullbars' own hotspot ([app.irlsupreme.dji.CameraHotspot]): no
@@ -52,7 +53,7 @@ object ExternalCamera {
 
     fun cameraNet(ctx: Context): CameraNet =
         runCatching { CameraNet.valueOf(prefs(ctx).getString("camera_net", null) ?: "") }.getOrDefault(CameraNet.PHONE_HOTSPOT)
-    fun setCameraNet(ctx: Context, n: CameraNet) = prefs(ctx).edit().putString("camera_net", n.name).apply()
+    fun setCameraNet(ctx: Context, n: CameraNet) = prefs(ctx).edit { putString("camera_net", n.name) }
 
     /** The network the camera joins for [CameraNet.PHONE_HOTSPOT] / [CameraNet.WIFI]: name and password (encrypted). */
     fun cameraWifi(ctx: Context): Pair<String, String>? {
@@ -90,12 +91,12 @@ object ExternalCamera {
      */
     fun pocketKbps(ctx: Context): Int = prefs(ctx).getInt("pocket_kbps", DEFAULT_POCKET_KBPS)
     const val DEFAULT_POCKET_KBPS = 3500
-    fun setPocketKbps(ctx: Context, kbps: Int) = prefs(ctx).edit().putInt("pocket_kbps", kbps).apply()
+    fun setPocketKbps(ctx: Context, kbps: Int) = prefs(ctx).edit { putInt("pocket_kbps", kbps) }
 
     /** The app identity a DJI camera remembers its pairing approval by: one per install, never rotated. */
     fun djiIdentity(ctx: Context): String = prefs(ctx).getString("dji_identity", null) ?: run {
         val id = java.util.UUID.randomUUID().toString().take(32)
-        prefs(ctx).edit().putString("dji_identity", id).apply()
+        prefs(ctx).edit { putString("dji_identity", id) }
         id
     }
 
@@ -104,7 +105,7 @@ object ExternalCamera {
         val alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
         val r = SecureRandom()
         val p = "live/" + (1..10).map { alphabet[r.nextInt(alphabet.length)] }.joinToString("")
-        prefs(ctx).edit().putString("camera_path", p).apply()
+        prefs(ctx).edit { putString("camera_path", p) }
         p
     }
 

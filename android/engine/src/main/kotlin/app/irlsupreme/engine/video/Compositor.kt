@@ -56,6 +56,14 @@ class Compositor(
     private val onRestartExternal: () -> Unit = {},
 ) {
     @Volatile var scene = Scene.LIVE
+    private val firstCard = AtomicReference<CardBarrier?>(null)
+
+    /** Only the encoder swap of a fully opaque card can release preview. */
+    fun awaitCard(scene: Scene): Boolean {
+        val request = CardBarrier(Slates.Card.of(scene) ?: return false)
+        firstCard.set(request)
+        return try { request.await(2_000) } finally { firstCard.compareAndSet(request, null) }
+    }
     /** Stand in for [Scene.LIVE] with the Weak signal card (set by the engine's bitrate tick). */
     @Volatile var weakSignal = false
     /** Also draw the overlay on the BRB, Starting soon and Ending cards (never on Privacy or Weak signal). */
@@ -750,6 +758,8 @@ class Compositor(
             g.fadeStartNs = now
             g.program = sceneCard
         }
+        val barrier = firstCard.get()
+        if (barrier != null && barrier.card == sceneCard) g.fading = false
         var fadeIn = 1f
         if (g.fading) {
             fadeIn = ((now - g.fadeStartNs).toFloat() / (SceneRules.CROSSFADE_MS * 1_000_000f)).coerceIn(0f, 1f)
@@ -858,6 +868,7 @@ class Compositor(
                 g.program2d.draw(g.main.texture)
                 g.egl.setPresentationTime(g.encSurface, now)
                 ok = g.egl.swap(g.encSurface)
+                barrier?.rendered(sceneCard, g.fading, ok)
                 if (!ok) e.fail("eglSwapBuffers failed ${g.egl.lastError()}")
             }
             if (!ok) {
@@ -1594,4 +1605,12 @@ internal object SceneRules {
         Slates.Card.CUSTOM_1, Slates.Card.CUSTOM_2, Slates.Card.CUSTOM_3, Slates.Card.CUSTOM_4 -> true
         Slates.Card.PRIVACY, Slates.Card.WEAK_SIGNAL, Slates.Card.CAMERA_LOST, Slates.Card.SIGNAL_LOST -> false
     }
+}
+
+internal class CardBarrier(val card: Slates.Card) {
+    private val ready = java.util.concurrent.CountDownLatch(1)
+    fun rendered(shown: Slates.Card?, fading: Boolean, swapped: Boolean) {
+        if (swapped && !fading && shown == card) ready.countDown()
+    }
+    fun await(timeoutMs: Long) = ready.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
 }

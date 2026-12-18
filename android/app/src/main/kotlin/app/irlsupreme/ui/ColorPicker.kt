@@ -56,9 +56,9 @@ fun ColorChoice(
     selected: Int?,
     presets: List<Int>,
     onPick: (Int?) -> Unit,
+    modifier: Modifier = Modifier,
     defaultLabel: String? = "Default",
     presetName: (Int) -> String = ColorMath::name,
-    modifier: Modifier = Modifier,
 ) {
     val c = LocalFbColors.current
     var picking by remember { mutableStateOf(false) }

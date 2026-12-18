@@ -26,7 +26,7 @@ dependencies {
     implementation(libs.rootencoder.rtmp)
     implementation(libs.rootencoder.srt)
     // Bonding (Apache-2.0, composite build from ../srtla-kt)
-    implementation("srtlakt:srtla-kt")
+    implementation(libs.srtla)
     implementation(libs.coroutines.android)
     testImplementation(libs.junit)
 }

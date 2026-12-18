@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -81,7 +82,7 @@ internal object TtsRewardUp {
     private const val KEY = "tts_reward_up"
 
     fun mark(context: Context, rewardId: String?) {
-        prefs(context).edit().apply { if (rewardId == null) remove(KEY) else putString(KEY, rewardId) }.apply()
+        prefs(context).edit { if (rewardId == null) remove(KEY) else putString(KEY, rewardId) }
     }
 
     fun marked(context: Context): String? = prefs(context).getString(KEY, null)
@@ -100,7 +101,7 @@ internal object TtsRewardUp {
     /** A reward left open by a stream that ended without saying goodbye. Call only while no stream is running. */
     suspend fun pauseLeftover(context: Context) {
         val id = marked(context) ?: return
-        pause(context, id) { !StreamService.alive }
+        pause(context, id) { !StreamService.sessionActive }
     }
 
     private fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)

@@ -692,18 +692,14 @@ func TestNewStreamSetUpEndsTheEarlierOne(t *testing.T) {
 	}
 }
 
-// Who asked for an end goes next to the request, which stays one line holding its time; the event log says who.
+// Time and requester must travel together. Legacy timestamp-only requests still work.
 func TestEndRequestSaysWhoAsked(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	if err := writeEndRequest(dir, now, endByMod); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, endRequestFile))
-	if _, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b))); err != nil {
-		t.Fatalf("the request must stay one line holding its time: %q", b)
-	}
-	if e, ok := takeEndRequest(dir); !ok || e.by != endByMod {
+	if e, ok := takeEndRequest(dir); !ok || e.by != endByMod || !e.at.Equal(now) {
 		t.Fatalf("got %+v %v", e, ok)
 	}
 	if _, err := os.Stat(filepath.Join(dir, endByFile)); err == nil {
@@ -841,7 +837,7 @@ func TestExtrasThatCantBeStoredChangeNothing(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, stateFile), []byte(`{"state":"slate"}`), 0o644)
 	setStreamID(dir, "streamAAAAAAAA")
 	// A directory where the file goes: neither writing nor removing it works.
-	_ = os.MkdirAll(filepath.Join(dir, extrasFile, "x"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, routeFile, "x"), 0o755)
 	for _, body := range []string{
 		`{"outputs":[{"name":"Kick","url":"rtmps://kick.example/app/K"}],"stream":"streamBBBBBBBB"}`,
 		`{"outputs":[],"stream":"streamBBBBBBBB"}`,
@@ -853,7 +849,7 @@ func TestExtrasThatCantBeStoredChangeNothing(t *testing.T) {
 		if w.Code != 500 {
 			t.Fatalf("%s: %d", body, w.Code)
 		}
-		if readStreamID(dir) != "streamAAAAAAAA" {
+		if legacyStreamID(dir) != "streamAAAAAAAA" {
 			t.Fatal("the name must not change when the extras weren't stored")
 		}
 		if _, ok := takeEndRequest(dir); ok {

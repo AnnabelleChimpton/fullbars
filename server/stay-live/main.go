@@ -223,6 +223,7 @@ func main() {
 		k.ends = ends
 		k.appEnds = appCallsEnd(*dataDir)
 		k.outputChanged = out.changed
+		k.selectRoute = func(id string) { out.expected = id }
 		k.endPending = func() (string, bool) {
 			e, ok := takeEndRequest(*dataDir)
 			return e.by, ok && !e.at.Before(t0)
@@ -309,7 +310,15 @@ func acceptLoop(ctx context.Context, ln srt.Listener, live chan<- liveEvent, sla
 				continue
 			}
 		}
-		kind, ok := classifyStream(req.StreamId(), token)
+		var route routeSnapshot
+		if token != "" {
+			route, err = readRoute(dataDir)
+			if err != nil {
+				req.Reject(srt.REJ_PEER)
+				continue
+			}
+		}
+		kind, ok := classifySession(req.StreamId(), token, route)
 		if !ok {
 			reject(req, srt.REJ_PEER, fmt.Sprintf("rejected a stream from %s: not from the paired app", req.RemoteAddr()))
 			continue
@@ -345,7 +354,7 @@ func acceptLoop(ctx context.Context, ln srt.Listener, live chan<- liveEvent, sla
 		session++
 		s := session
 		newest.Store(int64(s))
-		events(fmt.Sprintf("SRT session %d connected from %s (stream id %q)", s, conn.RemoteAddr(), conn.StreamId()))
+		events(fmt.Sprintf("SRT session %d connected from %s (session %q)", s, conn.RemoteAddr(), route.Stream))
 		go func() {
 			defer conn.Close()
 			stop := make(chan struct{})
@@ -360,7 +369,7 @@ func acceptLoop(ctx context.Context, ln srt.Listener, live chan<- liveEvent, sla
 			// phone reconnect, and viewers saw the slate, for one broken audio packet.
 			skipped, lastSaid := 0, time.Time{}
 			err := demuxLive(ctx, bufio.NewReaderSize(conn, 256*1024), func(a *au) {
-				live <- liveEvent{a: a, session: s}
+				live <- liveEvent{a: a, session: s, route: route.Stream}
 			}, func(err error) {
 				skipped++
 				if now := time.Now(); now.Sub(lastSaid) >= 10*time.Second {
@@ -373,6 +382,19 @@ func acceptLoop(ctx context.Context, ln srt.Listener, live chan<- liveEvent, sla
 			live <- liveEvent{session: s, ended: true, err: err}
 		}()
 	}
+}
+
+// A preview prepared before another setup may never send to the newer route.
+func classifySession(id, token string, r routeSnapshot) (string, bool) {
+	if !r.Bound {
+		return classifyStream(id, token)
+	}
+	path, _, _ := strings.Cut(id, "?")
+	base, ok := strings.CutSuffix(path, "-"+r.Stream)
+	if !ok || token == "" || !validStreamID(r.Stream) {
+		return "", false
+	}
+	return classifyStream(base, token)
 }
 
 // classifyStream decides what an incoming SRT stream is from its stream id: "live", "slate" (the phone's BRB slate

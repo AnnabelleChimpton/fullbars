@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -83,7 +84,7 @@ class StreamService : Service() {
     lateinit var engine: StreamEngine
         private set
     private val binder = LocalBinder()
-    private var wakeLock: PowerManager.WakeLock? = null
+    private val wakeLock by lazy { SessionWakeLock(this, "irlsupreme:stream") { live } }
     private var wifiLocks: WifiLocks? = null
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e -> Log.e(TAG, "a side feature failed; the stream goes on", e) },
@@ -106,7 +107,6 @@ class StreamService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        alive = true
         // Alerts, chat and the scene cards are drawn in the bundled faces; load them before anything draws.
         BrandType.load(applicationContext)
         EmoteCache.init(applicationContext)
@@ -124,12 +124,19 @@ class StreamService : Service() {
                 val bondHost = intent.getStringExtra(EXTRA_BOND_HOST)
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (bondHost == null && url == null) return stopAndForget(EndReason.USER) // not live: just goes
+                // Only the accepted intent owns the live label. A duplicate start cannot relabel this preview.
+                if (intent.hasExtra(EXTRA_TEST)) {
+                    getSharedPreferences("settings", MODE_PRIVATE).edit {
+                        putBoolean("live_test", intent.getBooleanExtra(EXTRA_TEST, false))
+                        putBoolean("live_obs", intent.getBooleanExtra(EXTRA_OBS, false))
+                        putBoolean("live_bonded", bondHost != null)
+                    }
+                }
                 acquireLocks()
                 val startMs = SessionStore(this).markLive()
                 startedAtMs = startMs
-                // Only a stream through the BRB server stops an earlier end's retries (a direct stream can't confuse it).
-                if (bondHost != null) { EndRetry.streamStarted(); ServerEnd.clear(this) }
                 live = true
+                sessionActive = true
                 ending = false
                 val gen = ++generation
                 alertsShown.set(0)
@@ -173,6 +180,7 @@ class StreamService : Service() {
                     val config = StreamRules.config(target, choices, fps)
                         .copy(startInPreview = preview, captions = CaptionSettings.current(this).options())
                     SessionLogText.startLines(sessionStart(config, choices.fps)).forEach(log::essential)
+                    if (target is OutputTarget.Bonded) BrbStream.current(this)?.let { log.essential("server session $it") }
                     // The battery as the stream starts, for the recap's battery per hour and the heat ladder's floor.
                     readBattery()
                     // Open the side the streamer starts on, so the engine's own 60 fps check reads that camera (and
@@ -587,19 +595,24 @@ class StreamService : Service() {
     private fun tellServerEnded(log: SessionLog?, stream: String?, epoch: Int, startMs: Long) {
         if (startedTarget !is OutputTarget.Bonded || !engine.state.value.running) return
         val t0 = System.nanoTime()
+        val u = ServerEnd.Unconfirmed(startMs, stream, System.currentTimeMillis(), BrbStream.pin(this))
+        ServerEnd.pending(this, u, epoch)
         val result = runCatching {
             val pairing = BrbPairingStore(SecretStore(this)).load() ?: throw BrbException("no paired BRB server")
+            if (!u.matches(pairing.pin, stream)) throw BrbException("pairing changed")
             brbClient(pairing).end(timeoutMs = EndRetry.FIRST_TRY_MS, stream = stream)
         }
         val ms = (System.nanoTime() - t0) / 1_000_000
-        result.onSuccess {
-            ServerEnd.confirmed(this)
+        result.onSuccess { accepted ->
+            if (!accepted) {
+                log?.line("End rejected as stale. Check the current output.")
+                return@onSuccess
+            }
+            ServerEnd.confirmed(this, u)
             log?.line("told the BRB server this end is deliberate ($ms ms)")
         }.onFailure { e ->
             Log.w(TAG, "BRB server end not confirmed: ${e.javaClass.simpleName}: ${e.message}")
             log?.line("couldn't tell the BRB server this end is deliberate ($ms ms): ${e.javaClass.simpleName}: ${e.message}; trying again until it does")
-            val u = ServerEnd.Unconfirmed(startMs, stream, endedAtMs = System.currentTimeMillis())
-            ServerEnd.failed(this, u)
             ServerEnd.retry(this, u, epoch)
         }
     }
@@ -897,13 +910,10 @@ class StreamService : Service() {
     private fun apply(command: ChatCommand): String? = when (command) {
         ChatCommand.Brb -> { engine.setScene(Scene.BRB); "BRB card on" }
         ChatCommand.Live -> {
-            // Only leaving Privacy turns the mic back on: a streamer who muted it themselves stays muted.
-            val wasPrivacy = engine.state.value.scene == Scene.PRIVACY
             engine.setScene(Scene.LIVE)
-            if (wasPrivacy) engine.setMicMuted(false)
-            ModReplies.backLive(micStillOff = !wasPrivacy && engine.state.value.micMuted)
+            ModReplies.backLive(micStillOff = engine.state.value.micMuted)
         }
-        ChatCommand.Privacy -> { engine.setScene(Scene.PRIVACY); engine.setMicMuted(true); "Privacy on: Privacy card, mic off" }
+        ChatCommand.Privacy -> { engine.setScene(Scene.PRIVACY); "Privacy on: Privacy card, mic off" }
         ChatCommand.StartingSoon -> { engine.setScene(Scene.STARTING_SOON); "Starting soon card on" }
         ChatCommand.Ending -> { engine.setScene(Scene.ENDING); "Ending card on" }
         // The raid's own replies come once Twitch answers (runRaids).
@@ -1116,11 +1126,8 @@ class StreamService : Service() {
     private var ttsEarbuds: SoundPlayer? = null
     /** The channel's Twitch blocked terms, fetched as the stream starts (empty without the scope). */
     @Volatile private var ttsTwitchTerms: List<String> = emptyList()
-    /**
-     * Settles a channel points request on Twitch: FULFILLED once spoken, CANCELED (the points go back) when dropped or
-     * skipped. Set once Twitch is up for the stream; a no-op until then and for bits.
-     */
-    @Volatile private var ttsSettle: suspend (TtsRequest, Boolean) -> Unit = { _, _ -> }
+    /** Includes points waiting in the player after they leave the queue. */
+    private val redemptions = RedemptionLedger()
 
     /**
      * An alert the streamer wants said out loud ([AlertSay], per kind), handed to viewer TTS as its card comes in: a
@@ -1149,11 +1156,14 @@ class StreamService : Service() {
 
     private fun settleTts(r: TtsRequest, spoken: Boolean) {
         if (r.source != TtsSource.POINTS) return
-        val settle = ttsSettle
-        // Not the service's scope: refunds as the stream ends must still go out after the service has gone.
-        ttsAfterScope.launch {
-            retrying(last = { Log.w(TAG, "tts: settling a redemption failed: ${it.javaClass.simpleName}") }) { settle(r, spoken) }
-        }
+        val id = r.redemptionId ?: return
+        redemptions.finish(id, spoken)?.let { sendDecision(it) }
+    }
+
+    private fun sendDecision(decision: RewardDecision) {
+        val app = applicationContext
+        TtsPending.save(app, decision)
+        ttsAfterScope.launch { TtsPending.send(app, decision) }
     }
 
     /** The reward this stream unpaused, paused again when the stream ends. */
@@ -1168,18 +1178,23 @@ class StreamService : Service() {
     private suspend fun runTtsTwitch(twitch: app.irlsupreme.twitch.TwitchClient) = kotlinx.coroutines.coroutineScope {
         launch {
             twitch.chat.redemptions.collect { r ->
+                if (!redemptions.accept(r.id, r.rewardId) { TtsPending.save(applicationContext, it) }) return@collect
                 TtsQueue.post(TtsRequest("points-${r.id}", TtsSource.POINTS, r.user, r.text, redemptionId = r.id, rewardId = r.rewardId))
             }
         }
         var termsTried = false
-        TtsSettings.state(this@StreamService).map { TtsReward.wanted(it) }.distinctUntilChanged().collect { w ->
+        val test = getSharedPreferences("settings", MODE_PRIVATE).getBoolean("live_test", false)
+        val public = engine.state.map { rewardAllowed(it.preview, test, it.liveSinceMs) }.distinctUntilChanged()
+        combine(TtsSettings.state(this@StreamService), public) { settings, allowed ->
+            TtsReward.wanted(settings) to allowed
+        }.distinctUntilChanged().collect { (w, allowed) ->
             if (w.on && w.twitchTerms && !termsTried) {
                 termsTried = true
                 runCatching { twitch.blockedTerms() }
                     .onSuccess { ttsTwitchTerms = it; sessionLog?.line("tts: ${it.size} Twitch blocked terms") }
                     .onFailure { sessionLog?.line("tts: Twitch blocked terms unavailable (${it.javaClass.simpleName})") }
             }
-            if (!w.on || !w.pointsOn) {
+            if (!allowed || !w.on || !w.pointsOn) {
                 twitch.chat.setRedemptionReward(null)
                 pauseTtsReward(leftover = true)
                 return@collect
@@ -1190,12 +1205,9 @@ class StreamService : Service() {
             TtsSettings.update(this@StreamService) { it.copy(rewardId = reward) }
             ttsRewardUp = reward
             TtsRewardUp.mark(this@StreamService, reward)
-            ttsSettle = { r, spoken ->
-                val rid = r.redemptionId
-                if (rid != null) twitch.updateRedemptionStatus(
-                    r.rewardId ?: reward, rid,
-                    if (spoken) app.irlsupreme.twitch.RedemptionStatus.FULFILLED else app.irlsupreme.twitch.RedemptionStatus.CANCELED,
-                )
+            if (!isActive || !sessionActive) {
+                pauseTtsReward()
+                return@collect
             }
             twitch.chat.setRedemptionReward(reward)
             sessionLog?.line("tts: channel points reward up")
@@ -1238,7 +1250,7 @@ class StreamService : Service() {
         TtsQueue.clear().forEach { settleTts(it, spoken = false) }
         TtsQueue.show(null)
         TtsQueue.onDropped { }
-        ttsSettle = { _, _ -> }
+        redemptions.close().forEach(::sendDecision)
         ttsTwitchTerms = emptyList()
     }
 
@@ -1251,6 +1263,7 @@ class StreamService : Service() {
      */
     private fun startTts() {
         stopTts()
+        redemptions.open()
         val speaker = TtsSpeaker(this).also { ttsSpeaker = it }
         val earbuds = SoundPlayer(this).also { ttsEarbuds = it }
         val audio = getSystemService(android.media.AudioManager::class.java)
@@ -1512,8 +1525,9 @@ class StreamService : Service() {
                     image = if (stamp >= 0) OverlayStore.loadImage(this@StreamService) else null
                     imageStamp = stamp
                 }
-                val chat = OverlayLayout.visibleChat(drawn.lines, System.currentTimeMillis())
-                val key = listOf(s, stamp, chat.map { it.id }, EmoteCache.version.value, plan, cardOnly)
+                val watchesChat = OverlayRefresh.chatVisible(s.chat, cardOnly, plan?.chat == true)
+                val chat = if (watchesChat) OverlayLayout.visibleChat(drawn.lines, System.currentTimeMillis()) else emptyList()
+                val key = listOf(s, stamp, chat.map { it.id }, if (watchesChat) EmoteCache.version.value else 0, plan, cardOnly)
                 val redraw = key != lastKey
                 val bmp = if (redraw) OverlayComposer.compose(s, chat, image, width, height, plan, userLayers = !cardOnly) else null
                 if (redraw) lastDrewSomething = bmp != null
@@ -1553,7 +1567,7 @@ class StreamService : Service() {
                 } else REDRAW_EVERY_MS
                 fun left() = untilNext - (android.os.SystemClock.elapsedRealtime() - now)
                 // A card coming or going is drawn at once; anything else waits at least MIN_REDRAW_MS, never past a tick.
-                withTimeoutOrNull(minOf(MIN_REDRAW_MS, left()).coerceAtLeast(1L)) { inputs.first { it.card != drawn.card } }
+                withTimeoutOrNull(minOf(OverlayRefresh.interval(rung, MIN_REDRAW_MS), left()).coerceAtLeast(1L)) { inputs.first { it.card != drawn.card } }
                 if (inputs.value.card == drawn.card && left() > 0) withTimeoutOrNull(left()) { inputs.first { it != drawn } }
             }
         } }
@@ -1600,12 +1614,12 @@ class StreamService : Service() {
         AlertQueue.onPosted = null
         HypeTrainNow.clear()
         AdBreaks.clear()
+        twitchJob?.cancel(); twitchJob = null
         stopTts()
         tipsJob?.cancel(); tipsJob = null
         synchronized(this) { speaker?.shutdown(); speaker = null }
         remoteJob?.cancel(); remoteJob = null
         AlertQueue.clear()
-        twitchJob?.cancel(); twitchJob = null
         altStreamJob?.cancel(); altStreamJob = null
         altDebugJob?.cancel(); altDebugJob = null
         ChatFeed.clear()
@@ -1631,6 +1645,7 @@ class StreamService : Service() {
             return START_NOT_STICKY
         }
         live = false
+        sessionActive = false
         ending = true
         // On a deliberate end, viewers see the Ending card and hear nothing from here on: the last second or two while
         // the server is told and the output stops must not be the camera and mic the streamer thinks are off.
@@ -1699,7 +1714,7 @@ class StreamService : Service() {
 
     override fun onDestroy() {
         destroyed = true
-        alive = false
+        sessionActive = false
         main.removeCallbacksAndMessages(null)
         val log = sessionLog
         sessionLog = null
@@ -1767,18 +1782,14 @@ class StreamService : Service() {
     }
 
     private fun acquireLocks() {
-        if (wakeLock == null) {
-            wakeLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "irlsupreme:stream")
-                .apply { setReferenceCounted(false); acquire() }
-        }
+        wakeLock.acquire()
         if (wifiLocks == null) {
             wifiLocks = WifiLocks.of(getSystemService(WifiManager::class.java)).apply { acquire("irlsupreme:stream") }
         }
     }
 
     private fun releaseLocks() {
-        wakeLock?.let { if (it.isHeld) it.release() }; wakeLock = null
+        wakeLock.release()
         wifiLocks?.release(); wifiLocks = null
     }
 
@@ -1813,8 +1824,8 @@ class StreamService : Service() {
          */
         private val ttsAfterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        /** The service exists (a preview or a stream): nothing should tidy up after "the last stream" meanwhile. */
-        @Volatile internal var alive = false
+        /** A start or stream is active (binding from Home alone does not count): nothing should tidy up after "the last stream" meanwhile. */
+        @Volatile internal var sessionActive = false
             private set
         const val ACTION_START = "app.irlsupreme.START"
         const val ACTION_STOP = "app.irlsupreme.STOP"
@@ -1824,6 +1835,8 @@ class StreamService : Service() {
         const val ACTION_GO_LIVE = "app.irlsupreme.GO_LIVE"
         /** Start in preview: nothing is sent until [ACTION_GO_LIVE]. */
         const val EXTRA_PREVIEW = "preview"
+        private const val EXTRA_TEST = "test"
+        private const val EXTRA_OBS = "obs"
         const val EXTRA_SCENE = "scene"
         const val EXTRA_MUTED = "muted"
         const val EXTRA_URL = "url"
@@ -1838,9 +1851,10 @@ class StreamService : Service() {
         const val EXTRA_BOND_STREAM_ID = "bond_stream_id"
         const val EXTRA_BOND_PASSPHRASE = "bond_passphrase"
 
-        fun start(ctx: Context, url: String, width: Int, height: Int, bitrate: Int, broadcasterId: String? = null, fps: Int = 30, preview: Boolean = false) {
+        fun start(ctx: Context, url: String, width: Int, height: Int, bitrate: Int, broadcasterId: String? = null, fps: Int = 30, preview: Boolean = false, test: Boolean? = null) {
             ctx.startForegroundService(
                 Intent(ctx, StreamService::class.java).setAction(ACTION_START)
+                    .apply { if (test != null) putExtra(EXTRA_TEST, test) }
                     .putExtra(EXTRA_URL, url).putExtra(EXTRA_WIDTH, width)
                     .putExtra(EXTRA_HEIGHT, height).putExtra(EXTRA_BITRATE, bitrate).putExtra(EXTRA_FPS, fps)
                     .putExtra(EXTRA_BROADCASTER_ID, broadcasterId).putExtra(EXTRA_PREVIEW, preview),
@@ -1849,14 +1863,17 @@ class StreamService : Service() {
 
         /**
          * "Combine connections": stream to a paired BRB server, which sends it on to Twitch (the app sets the
-         * server's output first). [streamId] is "live/PUBLISH_ID" for a paired server.
+         * server's output first). [streamId] is "live/PUBLISH_ID-SESSION" for a paired server.
          */
         fun startBonded(
             ctx: Context, host: String, port: Int, streamId: String, passphrase: String?,
             width: Int, height: Int, bitrate: Int, broadcasterId: String? = null, fps: Int = 30, preview: Boolean = false,
+            test: Boolean? = null, obs: Boolean = false,
         ) {
             ctx.startForegroundService(
                 Intent(ctx, StreamService::class.java).setAction(ACTION_START)
+                    .apply { if (test != null) putExtra(EXTRA_TEST, test) }
+                    .putExtra(EXTRA_OBS, obs)
                     .putExtra(EXTRA_BOND_HOST, host).putExtra(EXTRA_BOND_PORT, port).putExtra(EXTRA_BOND_STREAM_ID, streamId)
                     .putExtra(EXTRA_BOND_PASSPHRASE, passphrase)
                     .putExtra(EXTRA_WIDTH, width).putExtra(EXTRA_HEIGHT, height).putExtra(EXTRA_BITRATE, bitrate).putExtra(EXTRA_FPS, fps)

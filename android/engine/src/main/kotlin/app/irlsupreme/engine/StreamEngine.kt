@@ -175,6 +175,8 @@ class StreamEngine(private val context: Context) {
     @Synchronized
     fun start(config: StreamConfig): Boolean {
         if (compositor != null) return true
+        mute = SceneMute()
+        waitingForKeyframe = false
         // The cards and alerts are drawn in the bundled faces; cheap after the first call, and never Roboto on stream.
         app.irlsupreme.engine.video.BrandType.load(context)
         // 60 fps only where the phone camera and encoder can carry it at this size; anything else runs at 30.
@@ -325,6 +327,16 @@ class StreamEngine(private val context: Context) {
                 t.cellularAsSecondary,
             ).also { b -> b.onLinkEvent = { line -> _events.tryEmit(EngineEvent.Link(line)) } }
         }
+        return try {
+            configureRateControl(config, out)
+            out
+        } catch (t: Throwable) {
+            runCatching { out.stop() }
+            throw t
+        }
+    }
+
+    private fun configureRateControl(config: StreamConfig, out: StreamOutput) {
         val t = config.target
         abr = if (out is BondedOutput && t is OutputTarget.Bonded) BitrateController(
             minBps = config.minVideoBitrate,
@@ -336,7 +348,6 @@ class StreamEngine(private val context: Context) {
         rtmpAbr = if (out is RtmpOutput) RtmpRateController(
             minBps = config.minVideoBitrate, maxBps = config.videoBitrate, startBps = config.videoBitrate,
         ) else null
-        return out
     }
 
     /**
@@ -350,9 +361,12 @@ class StreamEngine(private val context: Context) {
     fun goLive(firstScene: Scene? = null): Boolean {
         if (output !== PreviewOutput) return false
         val comp = compositor ?: return false
-        if (firstScene != null && comp.scene != firstScene) {
+        if (firstScene != null) {
             setScene(firstScene)
-            Thread.sleep(app.irlsupreme.engine.video.SceneRules.CROSSFADE_MS + FIRST_SCENE_MARGIN_MS)
+            if (!comp.awaitCard(firstScene) || comp.scene != firstScene) {
+                note("first card not ready, staying in preview")
+                return false
+            }
         }
         return startSending()
     }
@@ -364,7 +378,15 @@ class StreamEngine(private val context: Context) {
         if (!running || output !== PreviewOutput) return false
         val previewMs = System.currentTimeMillis() - startedAtMs
         val out = try {
-            openOutput(cfg)
+            openOutput(cfg).also { opened ->
+                try {
+                    videoFormat?.let { (sps, pps) -> opened.setVideoConfig(sps.duplicate(), pps.duplicate()) }
+                    audioFormat?.let { (rate, stereo) -> opened.setAudioConfig(rate, stereo) }
+                } catch (failure: Throwable) {
+                    runCatching { opened.stop() }
+                    throw failure
+                }
+            }
         } catch (e: Throwable) {
             android.util.Log.e(TAG, "go live failed", e)
             abr = null
@@ -377,9 +399,7 @@ class StreamEngine(private val context: Context) {
         targetBitrate = abr?.targetBps ?: cfg.videoBitrate
         abrStarted = false
         preLive = PreLiveRate()
-        // The encoders announced their formats during the preview: hand them to the new output before any frame.
-        videoFormat?.let { (sps, pps) -> out.setVideoConfig(sps.duplicate(), pps.duplicate()) }
-        audioFormat?.let { (rate, stereo) -> out.setAudioConfig(rate, stereo) }
+        waitingForKeyframe = true
         output = out
         comp.setBitrate(targetBitrate)
         comp.requestKeyframe()
@@ -530,8 +550,16 @@ class StreamEngine(private val context: Context) {
     fun detachPreview() = compositor?.detachPreview()
     fun setDisplayRotation(degrees: Int) = compositor?.setDisplayRotation(degrees)
 
-    fun setScene(scene: Scene) {
-        compositor?.scene = scene
+    private val sceneLock = Any()
+    private var mute = SceneMute()
+
+    fun setScene(scene: Scene) = synchronized(sceneLock) {
+        val comp = compositor ?: return@synchronized
+        val muted = mute.enter(scene)
+        if (muted) applyMute(true)
+        comp.scene = scene
+        if (!muted) applyMute(false)
+        updateSlateAudio()
         publish()
     }
 
@@ -812,11 +840,15 @@ class StreamEngine(private val context: Context) {
         note("captions off${if (c.restarts > 0) " (recogniser restarted ${c.restarts}x)" else ""}")
     }
 
-    fun setMicMuted(muted: Boolean) {
-        if (muted) captions?.clear()
-        audio?.muted = muted
+    fun setMicMuted(muted: Boolean) = synchronized(sceneLock) {
+        applyMute(mute.manual(muted))
         updateSlateAudio()
         publish()
+    }
+
+    private fun applyMute(muted: Boolean) {
+        audio?.muted = muted
+        if (muted) captions?.clear()
     }
 
     /** What the cards' footers say about the sound: what viewers really hear right now. */
@@ -848,6 +880,7 @@ class StreamEngine(private val context: Context) {
 
     // Both sinks follow whichever output is current: the preview's stand-in, then the real one from goLive.
     // RtmpOutput counts what it really hands to its client (frames it gated or dropped aren't sent): see bytesSentSoFar.
+    @Volatile private var waitingForKeyframe = false
     private val videoSink = object : VideoSink {
         override fun onVideoConfig(sps: ByteBuffer, pps: ByteBuffer) {
             videoFormat = copyOf(sps) to copyOf(pps)
@@ -857,6 +890,10 @@ class StreamEngine(private val context: Context) {
             val out = output ?: return
             val i = rebased(info) ?: return
             if (out.phase == ConnectionPhase.LIVE) {
+                if (waitingForKeyframe) {
+                    if (i.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME == 0) return
+                    waitingForKeyframe = false
+                }
                 out.sendVideo(buffer, i)
                 if (out !is RtmpOutput) bytesSent.addAndGet(i.size.toLong())
             } else if (liveSinceMs != 0L) droppedWhileDown++ // connecting time isn't a drop: nobody was watching yet
@@ -1207,8 +1244,6 @@ class StreamEngine(private val context: Context) {
     }
 
     private companion object {
-        /** After a first scene's crossfade, a frame or two more before [goLive] sends anything. */
-        private const val FIRST_SCENE_MARGIN_MS = 70L
         /** The heat rung that pauses live captions (the recogniser costs most of a core); they resume below it. */
         const val CAPTIONS_OFF_RUNG = 3
         const val TAG = "Engine"

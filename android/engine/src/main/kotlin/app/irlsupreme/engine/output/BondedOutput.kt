@@ -57,27 +57,42 @@ class BondedOutput(
      */
     @Volatile var onLinkEvent: ((String) -> Unit)? = null
     private val resume = ResumeDetector()
-    private val sender = SrtlaSender(
-        InetSocketAddress("127.0.0.1", 0),
-        // The scheduler never sends a packet that would arrive too late for this latency, and keeps links whose delay
-        // doesn't fit it out of the stream.
-        SrtlaConfig(latencyMs = latencyMs),
-        onEvent = { e ->
-            val line = "srtla: ${describe(e)}"
-            Log.i(TAG, line)
-            onLinkEvent?.let { runCatching { it(line) } }
-            if (e is SrtlaEvent.GroupRegistered || e is SrtlaEvent.LinkUp) heardFromServer = true
-            if (e is SrtlaEvent.LinkUp) everLinked = true
-            if (e is SrtlaEvent.LinkUp && e.afterOutage) resume.onLinkUpAfterOutage()
-            if (e is SrtlaEvent.LinkDown) helperHost?.linkFailed(e.linkId)
-        },
-        log = { Log.i(TAG, it) },
-        // Above default: a late wake-up of this thread delays every packet of every link.
-        onThreadStart = { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) },
-    ).start()
-    private val linkManager = LinkManager(context, sender, host, port, cellularAsSecondary).also { it.start() }
+    private val resources = OutputResources()
+    private val sender = resources.acquire {
+        SrtlaSender(
+            InetSocketAddress("127.0.0.1", 0),
+            // The scheduler never sends a packet that would arrive too late for this latency, and keeps links whose delay
+            // doesn't fit it out of the stream.
+            SrtlaConfig(latencyMs = latencyMs),
+            onEvent = { e ->
+                val line = "srtla: ${describe(e)}"
+                Log.i(TAG, line)
+                onLinkEvent?.let { runCatching { it(line) } }
+                if (e is SrtlaEvent.GroupRegistered || e is SrtlaEvent.LinkUp) heardFromServer = true
+                if (e is SrtlaEvent.LinkUp) everLinked = true
+                if (e is SrtlaEvent.LinkUp && e.afterOutage) resume.onLinkUpAfterOutage()
+                if (e is SrtlaEvent.LinkDown) helperHost?.linkFailed(e.linkId)
+            },
+            log = { Log.i(TAG, it) },
+            // Above default: a late wake-up of this thread delays every packet of every link.
+            onThreadStart = { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) },
+        ).also { s -> resources.defer { s.close() } }.start()
+    }
+    private val linkManager = resources.acquire {
+        LinkManager(context, sender, host, port, cellularAsSecondary).also { links ->
+            resources.defer { links.stop() }
+            links.start()
+        }
+    }
     init {
-        helperHost = helpers?.let { HelperHost(context, it, linkManager, host, port).also { h -> h.start() } }
+        helperHost = helpers?.let { hosting ->
+            resources.acquire {
+                HelperHost(context, hosting, linkManager, host, port).also { h ->
+                    resources.defer { h.stop() }
+                    h.start()
+                }
+            }
+        }
     }
     @Volatile private var stopping = false
     // "live/ID" -> "slate/ID": a paired server only accepts streams carrying the pairing's publish ID.
@@ -85,12 +100,18 @@ class BondedOutput(
     // The server's own Weak signal screen: shown while packets keep getting lost on the way to it.
     private val weakSlateUploader = SlateUploader(context, host, port, latencyMs, "slate-weak" + streamId.removePrefix("live"), passphrase)
     private var slateThread: Thread? = null
-    private val srt = SrtOutput(
-        "srt://127.0.0.1:${sender.localPort}/$streamId?latency=$latencyMs",
-        config.width, config.height, config.fps, latencyMs, passphrase,
-    ) {
-        onConnected()
-        sendSlateOnce()
+    private val srt = resources.acquire {
+        SrtOutput(
+            "srt://127.0.0.1:${sender.localPort}/$streamId?latency=$latencyMs",
+            config.width, config.height, config.fps, latencyMs, passphrase,
+        ) {
+            onConnected()
+            sendSlateOnce()
+        }.also { output ->
+            // Leave links up briefly for the asynchronous SRT shutdown.
+            resources.defer { Thread.sleep(SHUTDOWN_GRACE_MS) }
+            resources.defer { output.stop() }
+        }
     }
 
     /**
@@ -191,19 +212,24 @@ class BondedOutput(
      * Watches for the server hearing this phone again after a gap and asks for a keyframe then (see [ResumeDetector]),
      * only while SRT is LIVE: on a reconnect, SRT's own success callback already asks.
      */
-    private val watcher = Executors.newSingleThreadScheduledExecutor { Thread(it, "engine-bond-watch").apply { isDaemon = true } }.also {
-        it.scheduleWithFixedDelay({
-            try {
-                val silent = sender.stats.links.mapNotNull { l -> l.proofAgoMs }.minOrNull()
-                if (resume.update(System.nanoTime() / 1_000_000, silent) && !stopping && srt.phase == ConnectionPhase.LIVE) {
-                    Log.i(TAG, "server hears us again: asking for a keyframe")
-                    onConnected()
+    init {
+        resources.acquire {
+            val watcher = Executors.newSingleThreadScheduledExecutor { Thread(it, "engine-bond-watch").apply { isDaemon = true } }
+            resources.defer { watcher.shutdownNow() }
+            watcher.scheduleWithFixedDelay({
+                try {
+                    val silent = sender.stats.links.mapNotNull { l -> l.proofAgoMs }.minOrNull()
+                    if (resume.update(System.nanoTime() / 1_000_000, silent) && !stopping && srt.phase == ConnectionPhase.LIVE) {
+                        Log.i(TAG, "server hears us again: asking for a keyframe")
+                        onConnected()
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "bond watch failed", t)
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "bond watch failed", t)
-            }
-        }, RESUME_POLL_MS, RESUME_POLL_MS, TimeUnit.MILLISECONDS)
+            }, RESUME_POLL_MS, RESUME_POLL_MS, TimeUnit.MILLISECONDS)
+        }
     }
+
     override val reconnectAttempt: Int get() = srt.reconnectAttempt
     override val sentBitrate: Long get() = sender.stats.totalTxBitsPerSec
     /**
@@ -307,18 +333,9 @@ class BondedOutput(
 
     override fun stop() {
         stopping = true
-        watcher.shutdownNow()
-        srt.stop()
-        // The SRT client sends its SHUTDOWN asynchronously. Keep the links up briefly so it actually reaches the BRB
-        // server: that clean close is how the server tells "streamer ended" (end Twitch now) from a dropout (show BRB).
-        Thread.sleep(SHUTDOWN_GRACE_MS)
-        // Helpers first (late link failures then find no host), and they finish before the link manager shuts down.
-        val h = helperHost
         helperHost = null
-        h?.stop()
-        linkManager.stop()
-        sender.close()
-        slateThread?.join(SLATE_STOP_WAIT_MS) // it notices `stopping` within ~50 ms and closes its own connection
+        resources.close()
+        runCatching { slateThread?.join(SLATE_STOP_WAIT_MS) } // it notices `stopping` within ~50 ms and closes its own connection
     }
 
     private fun describe(e: SrtlaEvent) = when (e) {

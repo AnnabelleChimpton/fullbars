@@ -7,6 +7,7 @@ import okhttp3.tls.HeldCertificate
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -78,6 +79,19 @@ class BrbServerTest {
         assertEquals("waiting", st.state)
         assertEquals("Twitch (test stream)", st.outputLabel)
         assertEquals("Bearer $token", server.takeRequest().headers["Authorization"])
+    }
+
+    @Test fun requireMatchingSessionAcknowledgement() {
+        val cert = HeldCertificate.Builder().commonName("brb").build()
+        serve(cert)
+        val client = BrbClient(BrbPairing(server.hostName, server.port, token, pinOf(cert), null))
+        fun setup() = client.configure("123-current", "rtmps://example.invalid/app/key?bandwidthtest=true", false, true, emptyList())
+        server.enqueue(MockResponse.Builder().body("""{"stream":"123-current","test":false}""").build())
+        assertTrue(runCatching { setup() }.isFailure)
+        server.enqueue(MockResponse.Builder().body("""{"stream":"123-current","test":true}""").build())
+        setup()
+        server.enqueue(MockResponse.Builder().body("""{"ok":true,"stale":true}""").build())
+        assertFalse(client.end(stream = "123-current"))
     }
 
     @Test fun `a server with any other key gets nothing, least of all the stream key`() {

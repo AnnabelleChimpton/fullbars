@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,9 +35,7 @@ import (
 // server can tell a go-live the app has since given up on (its request arriving late) from a new one, and refuse it
 // rather than let it replace the newest stream's outputs. Names without that time (older apps) can't be ordered.
 //
-// Who asked for an end goes in a file of its own next to the request (endByFile), so the request stays one line
-// holding its time, as it always was, and the event log says who ended the stream.
-
+// The keeper claims a complete request by rename. It can still read legacy timestamp-only requests.
 const (
 	// endRequestFile holds the time of the app's last POST /v1/end. The keeper takes it (deletes it) when it reads it.
 	endRequestFile = "end.request"
@@ -74,7 +73,22 @@ func (c *control) end(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Stream string `json:"stream"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&body) // no body at all is an older app's request
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err != nil || (len(data) > 0 && (json.Unmarshal(data, &body) != nil || !validStreamID(body.Stream))) {
+		http.Error(w, "invalid end request", 400)
+		return
+	}
+	routeMu.Lock()
+	defer routeMu.Unlock()
+	route, err := readRoute(c.dir)
+	if err != nil {
+		http.Error(w, "cannot read session", 500)
+		return
+	}
+	if route.Bound && body.Stream == "" {
+		http.Error(w, "expected a named session", 400)
+		return
+	}
 	if endIsStale(c.dir, body.Stream) {
 		log.Printf("control: an end request for an earlier stream arrived late; ignored")
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "stale": true})
@@ -165,8 +179,11 @@ func requestEnd(dir string, now time.Time) error {
 // writeEndRequest records an end request for the keeper, asked by by. The server's own ends (a new stream being set
 // up, a mod's End stream) use it directly: they say nothing about whether the app calls /v1/end.
 func writeEndRequest(dir string, now time.Time, by string) error {
-	_ = writeFileAtomic(filepath.Join(dir, endByFile), []byte(by+"\n"), 0o644)
-	return writeFileAtomic(filepath.Join(dir, endRequestFile), []byte(now.UTC().Format(time.RFC3339Nano)+"\n"), 0o644)
+	b, err := json.Marshal(endRecord{At: now.UTC(), By: by, Stream: readStreamID(dir)})
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, endRequestFile), b, 0600)
 }
 
 // markModEnded records that a mod ended the stream named stream ("" for an unnamed one) at now.
@@ -206,6 +223,11 @@ func clearModEnded(dir, id string) {
 
 // readStreamID is the name of the newest stream ("" when the app named none).
 func readStreamID(dir string) string {
+	r, _ := readRoute(dir)
+	return r.Stream
+}
+
+func legacyStreamID(dir string) string {
 	b, err := os.ReadFile(filepath.Join(dir, streamIDFile))
 	if err != nil {
 		return ""
@@ -237,27 +259,45 @@ func endEarlierStream(dir, events, why string) {
 	log.Printf("control: %s; ending the earlier stream the server was still running", why)
 }
 
+var endReadMu sync.Mutex
+
+type endRecord struct {
+	At     time.Time
+	By     string
+	Stream string
+}
+
 // takeEndRequest returns a pending end request (when it was asked, and by whom) and removes it, so it is acted on
 // once.
 func takeEndRequest(dir string) (endAsk, bool) {
 	path := filepath.Join(dir, endRequestFile)
-	b, err := os.ReadFile(path)
+	// Two consumers (poll and clean close) can race. Only the winner owns this file.
+	claim := path + ".claimed"
+	endReadMu.Lock()
+	defer endReadMu.Unlock()
+	if os.Rename(path, claim) != nil {
+		return endAsk{}, false
+	}
+	defer os.Remove(claim)
+	b, err := os.ReadFile(claim)
 	if err != nil {
 		return endAsk{}, false
 	}
-	_ = os.Remove(path)
-	by := endByApp
-	if w, err := os.ReadFile(filepath.Join(dir, endByFile)); err == nil {
-		_ = os.Remove(filepath.Join(dir, endByFile))
-		if v := strings.TrimSpace(string(w)); v != "" {
-			by = v
+	var record endRecord
+	if json.Unmarshal(b, &record) != nil {
+		record.At, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b)))
+		if err != nil {
+			return endAsk{}, false
 		}
-	}
-	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b)))
-	if err != nil {
+		record.By = endByApp
+		if by, err := os.ReadFile(filepath.Join(dir, endByFile)); err == nil {
+			record.By = strings.TrimSpace(string(by))
+			_ = os.Remove(filepath.Join(dir, endByFile))
+		}
+	} else if record.At.IsZero() || record.Stream != readStreamID(dir) {
 		return endAsk{}, false
 	}
-	return endAsk{at: at, by: by}, true
+	return endAsk{at: record.At, by: record.By}, true
 }
 
 // appCallsEnd reports whether this server's app has ever called /v1/end.

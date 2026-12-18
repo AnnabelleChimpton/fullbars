@@ -6,6 +6,14 @@ The BRB server receives a bonded stream from the Fullbars app and keeps one RTMP
 
 **Setting one up:** follow [the BRB server guide](../docs/guides/BRB-SERVER.md). For home OBS instead of straight to Twitch, see [My OBS at home](../docs/guides/HOME-OBS.md).
 
+## Upgrading an existing server
+
+Update the server **between streams, before updating the phone**. Rebuild both the control service and keeper from this checkout using the [server guide](../docs/guides/BRB-SERVER.md). The updated phone requires `PUT /v1/session` for bonded streaming and will stop setup if the server lacks it. Direct RTMPS is independent of this change.
+
+The server reads the previous output, extra destinations and stream ID on first use. The first successful settings write replaces those files with a single private `session.json` in the data directory. Treat it like a stream key. Keep a private backup of the data directory before upgrading if you need to roll back. An older image cannot read the new snapshot. Verify destinations again after rollback.
+
+Each new phone setup commits the stream ID, main destination, Test flag check and extra destinations together. The SRT caller sends `live/PUBLISH_ID-SESSION` and equivalent slate IDs. A replaced preview must be set up again. Older phones can still use the original control routes and unscoped SRT IDs for their own setups.
+
 ```
 phone ──SRTLA──▶ srtla_rec ──SRT──▶ keeper ──TS──▶ ffmpeg -c copy ──RTMPS──▶ Twitch
                  (unmodified,         │              (restarted with backoff if the ingest drops)

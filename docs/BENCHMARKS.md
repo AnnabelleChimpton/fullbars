@@ -82,14 +82,14 @@ of real motion (a walk, not the clip; `analyze.py` counts repeats on any recordi
 
 ## Numbers so far
 
-The dead-link rows are from the fake-clock simulation (three links, 40/60/80 ms one way, 3 Mbps, the last-added
-link dies), not from a real network; FailoverTest prints them on every run. The test's limits are in brackets.
+FailoverTest uses a simulated clock and three links at 40/60/80 ms one way with a 3 Mbps stream.
+The first and last links are cut in separate runs. Both uplink-only and two-way outages gave the same results.
 
 | Measure | Result | How |
 |---|---|---|
-| Dead link: last packet sent to it after the cut | 267 ms on a 160 ms RTT link, uplink-only or both ways (limit: RTT + 150 ms) | FailoverTest, simulated |
-| Dead link: packets lost into it before traffic moves | 19, with an in-flight cap of 42 (limit: cap + 5) | FailoverTest, simulated |
-| Dead link: declared down after the cut | 5.1 s, uplink-only ("uplink dead") or both ways ("timeout"); 48 packets into it in all (limit: 5 s timeout + RTT + 50 ms tick) | FailoverTest, simulated |
+| Last packet sent after the cut | 200 ms at 80 ms RTT, 236 ms at 160 ms RTT (limit RTT + 150 ms) | FailoverTest, simulated |
+| Packets sent into dead link | 19 on first link (cap 29), 18 on last (cap 36) | FailoverTest, simulated |
+| Declared down | First link 4.05 s, last link 4.10 s (limit 4 s + RTT + 50 ms tick) | FailoverTest, simulated |
 | Encoder (OnePlus 12) | not measured yet | EncoderCadenceTest log line |
 | Max IDR interval at 30 / 20 / 15 fps in | not measured yet | EncoderCadenceTest |
 | Bitrate 3-6 s after a change | not measured yet | EncoderCadenceTest |
@@ -97,7 +97,3 @@ link dies), not from a real network; FailoverTest prints them on every run. The 
 | A/V offset, cases 1-6 | not measured yet | tools/avsync |
 | Repeated frames, 10 min walk | not measured yet | tools/avsync |
 | Unrecoverable packets per scenario | not measured yet | netem job |
-
-Known gap the simulation found: when the link that dies was added before the link that carries its resends, an
-acknowledgement for the resend is credited to the dead link. It is then refilled every few seconds and never declared
-down (FailoverTest keeps these cases as ignored tests until the fix lands).

@@ -1,5 +1,6 @@
 package app.irlsupreme.dji
 
+import androidx.core.util.size
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
@@ -27,7 +28,7 @@ class DjiScanner(context: Context) {
         val cb = object : ScanCallback() {
             override fun onScanResult(type: Int, r: ScanResult) {
                 val data = r.scanRecord?.manufacturerSpecificData ?: return
-                for (i in 0 until data.size()) {
+                for (i in 0 until data.size) {
                     if (data.keyAt(i) !in DjiAdvert.COMPANY_IDS) continue
                     val model = DjiAdvert.modelId(data.valueAt(i))
                     val name = r.scanRecord?.deviceName ?: DjiAdvert.name(model)

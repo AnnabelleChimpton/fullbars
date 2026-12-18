@@ -44,19 +44,31 @@ class SlateUploader(
      * [SlatePacer.MIN_BPS].
      */
     fun upload(slate: EncodedSlate, capBps: () -> Int = { DEFAULT_CAP_BPS }, cancelled: () -> Boolean): Boolean {
-        val sender = SrtlaSender(InetSocketAddress("127.0.0.1", 0), SrtlaConfig(), onEvent = {}).start()
-        val links = LinkManager(context, sender, host, port).also { it.start() }
+        val resources = OutputResources()
+        val sender = resources.acquire {
+            SrtlaSender(InetSocketAddress("127.0.0.1", 0), SrtlaConfig()).also { s -> resources.defer { s.close() } }.start()
+        }
+        resources.acquire {
+            LinkManager(context, sender, host, port).also { links ->
+                resources.defer { links.stop() }
+                links.start()
+            }
+        }
         val connected = AtomicReference(CountDownLatch(1))
         val failure = AtomicReference<String?>(null)
-        val client = SrtClient(object : ConnectChecker {
-            override fun onConnectionStarted(url: String) = Unit
-            override fun onConnectionSuccess() = connected.get().countDown()
-            override fun onConnectionFailed(reason: String) { failure.compareAndSet(null, reason); connected.get().countDown() }
-            override fun onNewBitrate(bitrate: Long) = Unit
-            override fun onDisconnect() = Unit
-            override fun onAuthError() { failure.compareAndSet(null, "rejected"); connected.get().countDown() }
-            override fun onAuthSuccess() = Unit
-        })
+        val client = resources.acquire {
+            SrtClient(object : ConnectChecker {
+                override fun onConnectionStarted(url: String) = Unit
+                override fun onConnectionSuccess() = connected.get().countDown()
+                override fun onConnectionFailed(reason: String) { failure.compareAndSet(null, reason); connected.get().countDown() }
+                override fun onNewBitrate(bitrate: Long) = Unit
+                override fun onDisconnect() = Unit
+                override fun onAuthError() { failure.compareAndSet(null, "rejected"); connected.get().countDown() }
+                override fun onAuthSuccess() = Unit
+            })
+        }
+        resources.defer { Thread.sleep(SHUTDOWN_GRACE_MS) }
+        resources.defer { client.disconnect() }
         try {
             client.setLatency(latencyMs)
             client.setCheckServerAlive(false)
@@ -147,10 +159,7 @@ class SlateUploader(
             Log.i(TAG, "slate sent: $sentV video + $sentA audio frames, ${slate.bytes / 1024} KB")
             return true
         } finally {
-            client.disconnect()
-            Thread.sleep(SHUTDOWN_GRACE_MS) // let the SRT SHUTDOWN leave before the links go (see BondedOutput.stop)
-            links.stop()
-            sender.close()
+            resources.close()
         }
     }
 

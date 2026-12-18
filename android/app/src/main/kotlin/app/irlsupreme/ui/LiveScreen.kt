@@ -1,5 +1,6 @@
 package app.irlsupreme.ui
 
+import androidx.core.content.edit
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.layout.onSizeChanged
 import android.os.BatteryManager
@@ -370,18 +371,15 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
     }
     val onStartOn: (Boolean) -> Unit = { card ->
         startOnCard = card
-        settings.edit().putBoolean(START_ON_CARD, card).apply()
+        settings.edit { putBoolean(START_ON_CARD, card) }
     }
 
-    // Privacy mutes the mic. Only Back live from Privacy turns it on again (as the mods' !live does): moving from
-    // Privacy to another card keeps it off, since those cards don't promise anything about the mic.
+    // The engine applies the same mute rules to taps, chat and the remote.
     val chooseScene: (Scene) -> Unit = { s ->
         scenesOpen = false
         if (s != state.scene) {
             FbHaptics.play(view, HapticPattern.TOGGLE)
             sceneTapAt = System.currentTimeMillis()
-            if (s == Scene.PRIVACY) engine.setMicMuted(true)
-            else if (s == Scene.LIVE && state.scene == Scene.PRIVACY) engine.setMicMuted(false)
             engine.setScene(s)
         }
     }

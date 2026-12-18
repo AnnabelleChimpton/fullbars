@@ -370,6 +370,8 @@ func (rm *remote) canEndLocked(now time.Time) (bool, string) {
 // end is a mod's End stream: the server ends the stream itself (end.go), when something is on air and the streamer
 // allows it. It returns the HTTP status and, when refused, why in words.
 func (rm *remote) end(now time.Time) (int, string) {
+	routeMu.Lock()
+	defer routeMu.Unlock()
 	if !onAir(rm.air()) {
 		return http.StatusConflict, "Nothing is on air to end."
 	}

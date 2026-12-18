@@ -45,9 +45,14 @@ class SessionLog internal constructor(
     private val maxBytes: Long = MAX_BYTES,
     private val keep: Int = KEEP,
     private val clock: () -> Long = System::currentTimeMillis,
+    diagnosticsCapacity: Int = 256,
     private val onError: (Throwable) -> Unit = {},
 ) {
     private val io: ExecutorService = Executors.newSingleThreadExecutor { Thread(it, "session-log").apply { isDaemon = true } }
+
+    // Bound queued diagnostics on slow storage. Start/end records and close always get through.
+    private val slots = java.util.concurrent.Semaphore(diagnosticsCapacity)
+    private val skipped = java.util.concurrent.atomic.AtomicInteger()
 
     // Log thread only.
     private var out: Writer? = null
@@ -90,7 +95,19 @@ class SessionLog internal constructor(
         if (closed) return
         // Stamped now, not when the log thread gets to it, so the times are the events' own.
         val stamped = SessionLogText.timestamp(clock(), zone) + " " + SessionLogText.scrub(text) + "\n"
-        submit { append(stamped, essential) }
+        if (!essential && !slots.tryAcquire()) {
+            skipped.incrementAndGet()
+            return
+        }
+        submit {
+            try {
+                val lost = skipped.getAndSet(0)
+                if (lost > 0) append("log busy: skipped $lost diagnostics\n", essential = true)
+                append(stamped, essential)
+            } finally {
+                if (!essential) slots.release()
+            }
+        }
     }
 
     private fun submit(work: () -> Unit) {

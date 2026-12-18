@@ -21,7 +21,15 @@ class EndRetryTest {
         assertFalse(EndRetry.sameStream(epoch))
     }
 
-    @Test fun `an unconfirmed end stops mattering once the server's hold is over`() {
+    @Test fun retriesAreBoundToOneServerAndSession() {
+        val u = ServerEnd.Unconfirmed(0, "current", pin = "server")
+        assertTrue(u.matches("server", "current"))
+        assertFalse(u.matches("other", "current"))
+        assertFalse(u.matches("server", "later"))
+        assertFalse(u.matches("server", null))
+    }
+
+    @Test fun `active retries stop after the budget even if hold is longer`() {
         val u = ServerEnd.Unconfirmed(startMs = 0, stream = "a", endedAtMs = 1_000)
         assertFalse(u.stale(1_000 + 10 * 60_000L))
         assertTrue(u.stale(1_000 + EndRetry.GIVE_UP_AFTER_MS + 1))

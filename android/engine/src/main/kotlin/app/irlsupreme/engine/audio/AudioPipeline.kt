@@ -194,7 +194,8 @@ class AudioPipeline(
     @Volatile private var micError: String? = null
     @Volatile private var codecError: String? = null
     /** The current audio problem in plain words, or null; clears once it's fixed. */
-    val lastError: String? get() = listOfNotNull(micError, codecError).joinToString(" · ").ifEmpty { null }
+    val lastError: String? get() = if (running && lastPcmNs != 0L && System.nanoTime() - lastPcmNs > 2_000_000_000L)
+        "Audio capture stalled" else listOfNotNull(micError, codecError).joinToString(" · ").ifEmpty { null }
 
     private val channels = if (stereo) 2 else 1
     private val dsp = MicDsp(sampleRate, channels)
@@ -250,13 +251,12 @@ class AudioPipeline(
     fun start() {
         running = true
         watchInputs()
-        capture = Thread(::captureLoop, "engine-audio-capture").apply { start() }
+        capture = Thread(::superviseCapture, "engine-audio-capture").apply { start() }
     }
 
     fun stop() {
         running = false
-        capture?.join(2_000)
-        stopCodec()
+        capture?.let { LockSupport.unpark(it); it.join(2_000) }
         unwatchInputs()
     }
 
@@ -301,6 +301,7 @@ class AudioPipeline(
             if (encoderName != c.name) Log.i(TAG, "audio encoder ${c.name}")
             encoderName = c.name
             codecFailed = false
+            lastAacNs = System.nanoTime()
             codec = c
             drain = Thread({ drainLoop(c) }, "engine-aenc-drain").apply { start() }
             codecError = null
@@ -308,6 +309,7 @@ class AudioPipeline(
             true
         } catch (t: Throwable) {
             Log.w(TAG, "audio encoder couldn't start; retrying in $codecBackoffMs ms", t)
+            codec = null
             c?.let { runCatching { it.release() } }
             codecError = "Audio encoder down"
             codecRetryAtNs = System.nanoTime() + codecBackoffMs * 1_000_000
@@ -374,25 +376,43 @@ class AudioPipeline(
 
     /** Reads one full chunk into [pcm]. Returns false when the record has failed (and should be rebuilt). */
     private fun readChunk(r: AudioRecord, pcm: ByteArray): Boolean {
-        var off = 0
-        var empty = 0
-        while (off < pcm.size && running) {
-            val n = r.read(pcm, off, pcm.size - off)
-            if (n < 0) {
-                micError = "Mic stopped working (error $n)"
-                return false
-            }
-            if (n == 0) {
-                // A blocking read that keeps returning nothing is as dead as an error; don't spin a core on it.
-                if (++empty > 50) { micError = "Mic stopped delivering"; return false }
-                LockSupport.parkNanos(5_000_000)
-            }
-            off += n
-        }
-        return true
+        val result = AudioRecovery.readFully(
+            pcm.size, { running }, System::nanoTime, { LockSupport.parkNanos(4_000_000) },
+        ) { offset, size -> r.read(pcm, offset, size, AudioRecord.READ_NON_BLOCKING) }
+        if (result < 0) micError = "Mic stopped working (error $result)"
+        if (result == 0) micError = "Mic stopped delivering"
+        return result == pcm.size
     }
 
-    private fun captureLoop() {
+    @Volatile private var lastAacNs = 0L
+    @Volatile private var lastPcmNs = 0L
+
+    // The same owner recovers from route/driver exceptions. No second reader or encoder
+    // is started alongside a stuck one. Keep the timestamp history across retries.
+    private fun superviseCapture() {
+        val pts = AudioPts(chunkNs)
+        var failures = 0
+        while (running) {
+            val started = System.nanoTime()
+            lastPcmNs = started
+            try {
+                captureLoop(pts)
+            } catch (e: Exception) {
+                micState = AudioInput.FAILING
+                micError = "Audio stopped, retrying"
+                Log.e(TAG, "audio capture failed, retrying", e)
+            } finally {
+                stopCodec()
+                encQueue.clear()
+            }
+            if (!running) break
+            pts.sourceChanged()
+            if (System.nanoTime() - started > 10_000_000_000L) failures = 0
+            LockSupport.parkNanos(AudioRecovery.backoffMs(failures++) * 1_000_000)
+        }
+    }
+
+    private fun captureLoop(pts: AudioPts) {
         // Audio priority: this thread is the AudioRecord's only reader, and a stall longer than its buffer (a warm,
         // throttled phone with the compositor, codecs and links all busy) overruns it into an audible click or gap.
         // AUDIO, not URGENT_AUDIO, which is the system mixer's level.
@@ -403,7 +423,6 @@ class AudioPipeline(
         stage.start(muted)
         val pcm = ByteArray(chunkFrames * bytesPerFrame)
         val ts = AudioTimestamp()
-        val pts = AudioPts(chunkNs)
         var record: AudioRecord? = null
         var everOpened = false
         var recordFrames = 0L
@@ -517,17 +536,13 @@ class AudioPipeline(
                     stage.micFadeInNext()
                 }
                 val level = mixAndEncode(pcm, ptsNs, gainDb, rawOpen, micPresent = r != null, fadeOut = closeAfter)
+                lastPcmNs = System.nanoTime()
                 chunks++
                 if (level.reductionDb > HEAVY_LIMIT_DB) heavyLimitChunks++
                 onLevel(level)
             }
-        } catch (t: Throwable) {
-            // Nothing above should throw; if something does, end this thread quietly rather than the whole app.
-            Log.e(TAG, "audio capture stopped", t)
-            micState = AudioInput.FAILING
-            micError = "Audio stopped"
         } finally {
-            record?.let { closeRecord(it) }
+            (record ?: mic?.record)?.let { closeRecord(it) }
         }
     }
 
@@ -621,6 +636,10 @@ class AudioPipeline(
      * stays over [MAX_QUEUED_CHUNKS] chunks drops its oldest.
      */
     private fun encode(pcm: ByteArray, ptsNs: Long) {
+        if (codec != null && AudioRecovery.encoderStalled(System.nanoTime() - lastAacNs)) {
+            codecFailed = true
+            codecError = "Audio encoder stalled"
+        }
         if (codecFailed) {
             Log.w(TAG, "audio encoder output failed, restarting")
             stopCodec()
@@ -679,7 +698,10 @@ class AudioPipeline(
                     val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                     if (buf != null && !config && info.size > 0) {
                         buf.position(info.offset).limit(info.offset + info.size)
-                        sink.onAudioFrame(buf, info)
+                        if (codec === c && running) {
+                            lastAacNs = System.nanoTime()
+                            sink.onAudioFrame(buf, info)
+                        }
                     }
                     c.releaseOutputBuffer(idx, false)
                 }
@@ -963,3 +985,26 @@ internal fun applyRamp(pcm: ByteArray, frames: Int, channels: Int, from: Float, 
 
 private fun pcm16(b: ByteArray, sample: Int): Int =
     ((b[2 * sample].toInt() and 0xff) or (b[2 * sample + 1].toInt() shl 8)).toShort().toInt()
+
+internal object AudioRecovery {
+    /** No blocking read. Return zero on deadline, the native error on failure, or bytes read. */
+    inline fun readFully(
+        size: Int, active: () -> Boolean, now: () -> Long, wait: () -> Unit,
+        read: (Int, Int) -> Int,
+    ): Int {
+        val start = now()
+        var offset = 0
+        while (offset < size && active()) {
+            if (readStalled(now() - start)) return 0
+            val n = read(offset, size - offset)
+            if (n < 0) return n
+            if (n == 0) wait()
+            offset += n
+        }
+        return offset
+    }
+
+    fun readStalled(elapsedNs: Long) = elapsedNs >= 250_000_000L
+    fun encoderStalled(elapsedNs: Long) = elapsedNs >= 2_000_000_000L
+    fun backoffMs(failures: Int) = 125L shl failures.coerceIn(0, 5)
+}

@@ -33,6 +33,7 @@ func (s state) String() string {
 }
 
 type liveEvent struct {
+	route   string
 	a       *au
 	session int
 	// connected: a new SRT session was accepted (it may not have sent anything yet).
@@ -154,6 +155,7 @@ type keeper struct {
 	// outputChanged reports that the app has set up another stream (other outputs or another name) since the
 	// output opened (sink.changed); nil = never. A new session is then that stream, not a reconnect.
 	outputChanged func() bool
+	selectRoute   func(string)
 	// endPending takes an end request the watcher hasn't passed on yet (it polls every endPoll) and says who asked;
 	// nil = none. The app asks before it closes its session, so a clean close can arrive first and must not put the
 	// slate on air.
@@ -905,6 +907,9 @@ func (k *keeper) onLive(ev liveEvent, now time.Time) error {
 	if ev.session > k.session {
 		if k.newStreamSetUp(ev.session) {
 			return nil
+		}
+		if k.selectRoute != nil {
+			k.selectRoute(ev.route)
 		}
 		k.session = ev.session
 		k.liveEnded = false

@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import app.irlsupreme.twitch.AdBreak
 import app.irlsupreme.twitch.HypeTrainState
@@ -63,10 +64,10 @@ object ThankSettings {
 
     fun setTemplate(context: Context, value: String) {
         val v = value.trim().take(MAX_TEMPLATE)
-        prefs(context).edit().apply { if (v.isEmpty() || v == ThankText.DEFAULT) remove(TEMPLATE) else putString(TEMPLATE, v) }.apply()
+        prefs(context).edit { if (v.isEmpty() || v == ThankText.DEFAULT) remove(TEMPLATE) else putString(TEMPLATE, v) }
     }
 
-    fun setAuto(context: Context, on: Boolean) = prefs(context).edit().putBoolean(AUTO, on).apply()
+    fun setAuto(context: Context, on: Boolean) = prefs(context).edit { putBoolean(AUTO, on) }
 
     const val MAX_TEMPLATE = 200
 

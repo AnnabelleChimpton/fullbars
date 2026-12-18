@@ -71,6 +71,11 @@ func validExtras(list []extraOutput) error {
 }
 
 func loadExtras(dir string) []extraOutput {
+	r, _ := readRoute(dir)
+	return r.Extras
+}
+
+func legacyExtras(dir string) []extraOutput {
 	b, err := os.ReadFile(filepath.Join(dir, extrasFile))
 	if err != nil {
 		return nil
@@ -102,46 +107,8 @@ func (c *control) putExtras(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	stored := readStreamID(c.dir)
-	if body.Stream != nil && olderGoLive(stored, streamIDFor(*body.Stream)) {
-		log.Printf("control: extra outputs for a go-live the app has since replaced arrived late; refused")
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "an older go-live"})
+	if !c.updateRoute(w, body.Stream, nil, &body.Outputs, nil) {
 		return
-	}
-	newStream := body.Stream != nil && streamIDFor(*body.Stream) != stored
-	changed := !sameExtras(loadExtras(c.dir), body.Outputs)
-	if len(body.Outputs) == 0 {
-		if err := os.Remove(filepath.Join(c.dir, extrasFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("control: can't clear extra outputs: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store them"})
-			return
-		}
-		log.Printf("control: extra outputs cleared")
-	} else {
-		b, _ := json.Marshal(body.Outputs)
-		if err := writeFileAtomic(filepath.Join(c.dir, extrasFile), b, 0o600); err != nil {
-			log.Printf("control: can't store extra outputs: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store them"})
-			return
-		}
-		d := make([]string, len(body.Outputs))
-		for i, e := range body.Outputs {
-			d[i] = e.Name + " " + describeURL(e.URL)
-		}
-		log.Printf("control: extra outputs set: %s", strings.Join(d, ", "))
-	}
-	// Stored: now the stream's name, and the end of an earlier stream still running (the keeper that starts after it
-	// must find the new list). An app that names no stream is setting up a new one all the same (clearModEnded).
-	if body.Stream != nil {
-		setStreamID(c.dir, *body.Stream)
-	} else {
-		clearModEnded(c.dir, "")
-	}
-	switch {
-	case newStream:
-		endEarlierStream(c.dir, c.events, "a new stream is being set up")
-	case changed:
-		endEarlierStream(c.dir, c.events, "the extra outputs changed")
 	}
 	extras := summarizeExtras(body.Outputs, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"extras": extras})
@@ -161,8 +128,10 @@ func sameExtras(a, b []extraOutput) bool {
 }
 
 func (c *control) deleteExtras(w http.ResponseWriter, r *http.Request) {
-	_ = os.Remove(filepath.Join(c.dir, extrasFile))
-	log.Printf("control: extra outputs cleared")
+	var empty []extraOutput
+	if !c.updateRoute(w, nil, nil, &empty, nil) {
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

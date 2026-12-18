@@ -137,12 +137,17 @@ class RtmpOutput(
     }
 
     init {
-        client.setReTries(Int.MAX_VALUE)
-        // Off: Twitch's ingest doesn't answer the client's liveness check, which caused a reconnect every ~10 s
-        // in the first Twitch test. Dead connections surface as socket write failures, or through the stall watchdog.
-        client.setCheckServerAlive(false)
-        handler.postDelayed(tick, TICK_MS)
-        watchNetwork()
+        try {
+            client.setReTries(Int.MAX_VALUE)
+            // Off: Twitch's ingest doesn't answer the client's liveness check, which caused a reconnect every ~10 s
+            // in the first Twitch test. Dead connections surface as socket write failures, or through the stall watchdog.
+            client.setCheckServerAlive(false)
+            handler.postDelayed(tick, TICK_MS)
+            watchNetwork()
+        } catch (t: Throwable) {
+            thread.quitSafely()
+            throw t
+        }
     }
 
     // The app declares ACCESS_NETWORK_STATE; without it this fails, is logged, and reconnects keep their backoff.
@@ -220,9 +225,12 @@ class RtmpOutput(
         stopping = true
         runCatching { connectivity?.unregisterNetworkCallback(networkCallback) }
         handler.removeCallbacksAndMessages(null)
-        client.disconnect()
-        thread.quitSafely()
-        phase = ConnectionPhase.IDLE
+        try {
+            client.disconnect()
+        } finally {
+            thread.quitSafely()
+            phase = ConnectionPhase.IDLE
+        }
     }
 
     /** Every [TICK_MS] on the output's thread: measure, police the backlog, watch for a stall. */

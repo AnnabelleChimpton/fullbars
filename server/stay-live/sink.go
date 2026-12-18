@@ -27,35 +27,38 @@ import (
 // full disk) is reported as an "OUTPUT ERROR" event and retried or dropped, while the keeper keeps the phone's
 // session and the slate running. An error here used to end the keeper, which dropped the phone's connection too.
 type sink struct {
-	dir     string // data dir: output.url, recordings
-	env     string // OUTPUT_URL fallback
-	recKeep int    // recordings kept (the newest), counting the one being made
-	events  func(string)
-	pull    func() (*pullServer, error) // the "My OBS" output's SRT server (started on demand)
-	w       io.Writer
-	close   func() error
-	opened  outputConfig // what the output was opened with (changed)
+	dir      string // data dir: output.url, recordings
+	env      string // OUTPUT_URL fallback
+	recKeep  int    // recordings kept (the newest), counting the one being made
+	events   func(string)
+	pull     func() (*pullServer, error) // the "My OBS" output's SRT server (started on demand)
+	w        io.Writer
+	close    func() error
+	expected string       // session accepted by the SRT handshake
+	opened   outputConfig // what the output was opened with (changed)
 }
 
 // outputConfig is where a stream goes: the main output, the extra outputs actually sent next to it, and the name the
 // app gave the stream.
 type outputConfig struct {
-	main   string
-	extras []extraOutput
-	stream string
+	invalid bool
+	main    string
+	extras  []extraOutput
+	stream  string
 }
 
 func (a outputConfig) same(b outputConfig) bool {
-	return a.main == b.main && a.stream == b.stream && sameExtras(a.extras, b.extras)
+	return !a.invalid && !b.invalid && a.main == b.main && a.stream == b.stream && (!extrasAllowed(a.main) || sameExtras(a.extras, b.extras))
 }
 
 // config is where a stream opened now would go.
 func (s *sink) config() outputConfig {
-	u, _ := currentOutput(s.dir, s.env)
-	c := outputConfig{main: u, stream: readStreamID(s.dir)}
-	if extrasAllowed(u) {
-		c.extras = loadExtras(s.dir)
+	r, err := readRoute(s.dir)
+	if err != nil {
+		return outputConfig{invalid: true}
 	}
+	u, _ := r.destination(s.env)
+	c := outputConfig{main: u, stream: r.Stream, extras: r.Extras}
 	return c
 }
 
@@ -76,6 +79,11 @@ func (s *sink) Write(p []byte) (int, error) {
 func (s *sink) open() {
 	s.w, s.close = io.Discard, func() error { return nil }
 	s.opened = s.config()
+	if s.opened.invalid || s.opened.stream != s.expected {
+		s.opened.invalid = true
+		s.events("OUTPUT ERROR: cannot read session")
+		return
+	}
 	u := s.opened.main
 	switch {
 	case u == obsMode:
@@ -99,7 +107,7 @@ func (s *sink) open() {
 
 // openExtras adds the "Also stream to" outputs next to the main one, when this is a real stream.
 func (s *sink) openExtras(main string) {
-	list := loadExtras(s.dir)
+	list := s.opened.extras
 	if len(list) == 0 {
 		return
 	}

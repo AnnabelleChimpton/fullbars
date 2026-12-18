@@ -21,6 +21,7 @@ import (
 // Every /v1 call needs "Authorization: Bearer <pairing token>".
 //
 //	GET    /v1/status   what the server is doing and where its output goes (never the stream key)
+//	PUT    /v1/session  commit stream identity, audience, main and extras in one snapshot
 //	PUT    /v1/output   {"url": "rtmps://..."} or {"mode": "obs"}: where the stream goes from the next go-live on
 //	                    (409 {"error":"an older go-live"}: its stream's name is older than the newest one's, end.go)
 //	DELETE /v1/output   forget it (falls back to OUTPUT_URL from the environment, else recording)
@@ -41,7 +42,8 @@ type statusReply struct {
 	Detail  string         `json:"detail,omitempty"`
 	Updated time.Time      `json:"updated,omitzero"`
 	Output  outputSummary  `json:"output"`
-	Slate   string         `json:"slate"`  // phone | default: whether a phone slate is saved here
+	Slate   string         `json:"slate"` // phone | default: whether a phone slate is saved here
+	Stream  string         `json:"stream,omitempty"`
 	Extras  []extraSummary `json:"extras"` // "Also stream to" destinations (names and hosts, never keys)
 
 	// NeedKeyframe: the keeper is waiting for a live keyframe to put the phone back on air and the phone is sending.
@@ -71,6 +73,7 @@ func (c *control) handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version})
 	})
 	mux.HandleFunc("GET /v1/status", c.auth(c.status))
+	mux.HandleFunc("PUT /v1/session", c.auth(c.putSession))
 	mux.HandleFunc("PUT /v1/output", c.auth(c.putOutput))
 	mux.HandleFunc("DELETE /v1/output", c.auth(c.deleteOutput))
 	mux.HandleFunc("POST /v1/end", c.auth(c.end))
@@ -112,10 +115,16 @@ func (c *control) status(w http.ResponseWriter, r *http.Request) {
 		st.SlateMatches = &m
 	}
 	st.SlateSource, st.SlateSize, st.LiveSize, st.SlateRejected = air.SlateSource, air.SlateSize, air.LiveSize, air.SlateRejected
-	u, src := currentOutput(c.dir, c.env)
+	route, err := readRoute(c.dir)
+	if err != nil {
+		http.Error(w, "cannot read session", 500)
+		return
+	}
+	u, src := route.destination(c.env)
+	st.Stream = route.Stream
 	st.Output = summarize(u)
 	st.Output.Source = src
-	st.Extras = summarizeExtras(loadExtras(c.dir), air.Extras)
+	st.Extras = summarizeExtras(route.Extras, air.Extras)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -136,38 +145,30 @@ func (c *control) putOutput(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	stored := readStreamID(c.dir)
-	if olderGoLive(stored, streamIDFor(body.Stream)) {
-		log.Printf("control: an output for a go-live the app has since replaced arrived late; refused")
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "an older go-live"})
+	if !c.updateRoute(w, &body.Stream, &body.URL, nil, nil) {
 		return
-	}
-	oldURL, _ := currentOutput(c.dir, c.env)
-	newStream := streamIDFor(body.Stream) != stored
-	if err := writeFileAtomic(filepath.Join(c.dir, outputFile), []byte(body.URL+"\n"), 0o600); err != nil {
-		log.Printf("control: can't store output: %v", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "can't store it"})
-		return
-	}
-	setStreamID(c.dir, body.Stream)
-	log.Printf("control: output set to %s", describeURL(body.URL))
-	switch {
-	case newStream:
-		endEarlierStream(c.dir, c.events, "a new stream is being set up")
-	case oldURL != body.URL:
-		endEarlierStream(c.dir, c.events, "the output changed")
 	}
 	writeJSON(w, http.StatusOK, summarize(body.URL))
 }
 
 func (c *control) deleteOutput(w http.ResponseWriter, r *http.Request) {
-	_ = os.Remove(filepath.Join(c.dir, outputFile))
-	log.Printf("control: output cleared")
+	empty := ""
+	if !c.updateRoute(w, nil, &empty, nil, nil) {
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // currentOutput is where the next go-live sends the stream: the app's choice, else OUTPUT_URL, else "" (record).
 func currentOutput(dir, env string) (string, string) {
+	r, err := readRoute(dir)
+	if err != nil {
+		return "", ""
+	}
+	return r.destination(env)
+}
+
+func legacyOutput(dir, env string) (string, string) {
 	if b, err := os.ReadFile(filepath.Join(dir, outputFile)); err == nil {
 		if u := strings.TrimSpace(string(b)); u != "" {
 			return u, "app"

@@ -2,6 +2,7 @@ package app.irlsupreme.twitch
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
@@ -397,7 +398,8 @@ class TwitchChatClient(
                             if (_alertSubscriptions.value.bits !is SubscriptionStatus.Active) {
                                 chat.bits?.let { _alerts.tryEmit(TwitchAlert.Cheer(chat.messageId, chat.chatterDisplayName, it, chat.cheerMessage)) }
                             }
-                            send(chat)
+                            // Keep moderation and redemptions moving when the ticker falls behind.
+                            if (chat.text.startsWith("!")) send(chat) else trySend(chat)
                         }
                         CHAT_NOTIFICATION_TYPE -> {
                             EventSubParser.parseChatNotification(msg.messageId, msg.event)?.let { _alerts.tryEmit(it) }
@@ -405,12 +407,12 @@ class TwitchChatClient(
                             EventSubParser.parseChatNotice(msg.messageId, msg.event)?.let { send(it) }
                         }
                         MESSAGE_DELETE_TYPE, CLEAR_USER_TYPE, CLEAR_TYPE ->
-                            EventSubParser.parseModeration(msg.subscriptionType, msg.event)?.let { _moderation.tryEmit(it) }
+                            EventSubParser.parseModeration(msg.subscriptionType, msg.event)?.let { _moderation.emit(it) }
                         FOLLOW_TYPE -> _alerts.tryEmit(EventSubParser.parseFollow(msg.messageId, msg.event))
                         REDEMPTION_TYPE -> {
                             val r = EventSubParser.parseRedemption(msg.event)
                             if (redemptionIds.add(r.id)) {
-                                if (r.rewardId == redemptionRewardId.value) _redemptions.tryEmit(r)
+                                if (r.rewardId == redemptionRewardId.value) _redemptions.emit(r)
                                 else _alerts.tryEmit(TwitchAlert.Reward(r.id, r.user, r.rewardTitle.ifBlank { "A channel points reward" }, r.cost, r.text.ifEmpty { null }))
                             }
                         }
@@ -477,10 +479,10 @@ class TwitchChatClient(
     }
 
     private fun open(url: String): WsConnection {
-        val events = Channel<WsEvent>(Channel.UNLIMITED)
+        val events = socketInbox()
         val socket = wsHttp.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
-                events.trySend(WsEvent.Text(text))
+                events.trySendBlocking(WsEvent.Text(text))
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -527,6 +529,9 @@ class TwitchChatClient(
     }
 }
 
+// Backpressure reaches only the WebSocket reader. Closing cancels a blocked sender.
+internal fun socketInbox() = Channel<WsEvent>(512)
+
 internal sealed interface WsEvent {
     data class Text(val text: String) : WsEvent
     data class Closed(val code: Int, val reason: String) : WsEvent
@@ -537,6 +542,7 @@ internal class ConnectionLost(message: String, cause: Throwable? = null) : IOExc
 
 internal class WsConnection(private val socket: WebSocket, val events: ReceiveChannel<WsEvent>) {
     fun close() {
+        events.cancel()
         if (!socket.close(1000, null)) socket.cancel()
     }
 

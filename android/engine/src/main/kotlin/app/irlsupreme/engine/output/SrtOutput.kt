@@ -47,10 +47,15 @@ class SrtOutput(
     @Volatile private var audioReady = false
 
     init {
-        client.setReTries(Int.MAX_VALUE)
-        client.setLatency(latencyMs)
-        client.setCheckServerAlive(false)
-        if (passphrase != null) client.setPassphrase(passphrase, EncryptionType.AES128)
+        try {
+            client.setReTries(Int.MAX_VALUE)
+            client.setLatency(latencyMs)
+            client.setCheckServerAlive(false)
+            if (passphrase != null) client.setPassphrase(passphrase, EncryptionType.AES128)
+        } catch (t: Throwable) {
+            thread.quitSafely()
+            throw t
+        }
     }
 
     override fun setVideoConfig(sps: ByteBuffer, pps: ByteBuffer) {
@@ -96,9 +101,12 @@ class SrtOutput(
     override fun stop() {
         stopping = true
         handler.removeCallbacksAndMessages(null)
-        client.disconnect()
-        thread.quitSafely()
-        phase = ConnectionPhase.IDLE
+        try {
+            client.disconnect()
+        } finally {
+            thread.quitSafely()
+            phase = ConnectionPhase.IDLE
+        }
     }
 
     override fun onConnectionStarted(url: String) = Unit

@@ -24,12 +24,12 @@ import kotlin.test.assertTrue
 class FailoverTest {
     private val sec = 1_000L
 
-    // The dead link is the last one added. Which link dies matters today; see the ignored tests.
+    // The dead link is the last one added.
     @Test
-    fun `dead uplink - traffic leaves it within 200 ms and nothing is forced over a cap`() = diverts(dead = 2, uplinkOnly = true)
+    fun `dead uplink - traffic leaves it within one RTT plus margin and nothing is forced over a cap`() = diverts(dead = 2, uplinkOnly = true)
 
     @Test
-    fun `link dead both ways - traffic leaves it within 200 ms and nothing is forced over a cap`() = diverts(dead = 2, uplinkOnly = false)
+    fun `link dead both ways - traffic leaves it within one RTT plus margin and nothing is forced over a cap`() = diverts(dead = 2, uplinkOnly = false)
 
     @Test
     fun `dead last link is declared down within connTimeoutMs`() = declaredDown(dead = 2, uplinkOnly = true)
@@ -41,10 +41,10 @@ class FailoverTest {
     // A dead link added first: a packet lost on it is resent and acknowledged on a live link. That ACK must not count
     // as delivery or proof on the dead link, or it is never declared down and keeps being refilled.
     @Test
-    fun `dead first link - traffic leaves it within 200 ms`() = diverts(dead = 0, uplinkOnly = true)
+    fun `dead first link - traffic leaves it within one RTT plus margin`() = diverts(dead = 0, uplinkOnly = true)
 
     @Test
-    fun `dead first link both ways - traffic leaves it within 200 ms`() = diverts(dead = 0, uplinkOnly = false)
+    fun `dead first link both ways - traffic leaves it within one RTT plus margin`() = diverts(dead = 0, uplinkOnly = false)
 
     @Test
     fun `dead first uplink is declared down within connTimeoutMs`() = declaredDown(dead = 0, uplinkOnly = true)
@@ -82,7 +82,7 @@ class FailoverTest {
     private fun diverts(dead: Int, uplinkOnly: Boolean) {
         val k = warmAndKill(SrtlaConfig(), dead, uplinkOnly)
         val sim = k.sim
-        // Up to just before the dead link's lost packets age out of its delay log (see the ignored tests below).
+        // Up to just before the dead link's lost packets age out of its delay log.
         sim.runUntil(k.killAt + SENT_LOG_AGE_MS - 100)
 
         // The cap stops the dead link within a fraction of a second: only what fits under it goes into the void.

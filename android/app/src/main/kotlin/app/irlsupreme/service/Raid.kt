@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.content.Context
 import app.irlsupreme.twitch.LiveChannel
 import app.irlsupreme.twitch.RaidRefusal
@@ -131,11 +132,11 @@ object ModSettings {
     private const val CAN_RAID = "mods_can_raid"
 
     fun canEnd(context: Context): Boolean = prefs(context).getBoolean(CAN_END, true)
-    fun setCanEnd(context: Context, on: Boolean) = prefs(context).edit().putBoolean(CAN_END, on).apply()
+    fun setCanEnd(context: Context, on: Boolean) = prefs(context).edit { putBoolean(CAN_END, on) }
 
     /** From chat (!raid) and from the mod remote. */
     fun canRaid(context: Context): Boolean = prefs(context).getBoolean(CAN_RAID, true)
-    fun setCanRaid(context: Context, on: Boolean) = prefs(context).edit().putBoolean(CAN_RAID, on).apply()
+    fun setCanRaid(context: Context, on: Boolean) = prefs(context).edit { putBoolean(CAN_RAID, on) }
 
     fun policy(context: Context) = app.irlsupreme.twitch.CommandPolicy(modsCanEnd = canEnd(context), modsCanRaid = canRaid(context))
 
@@ -152,19 +153,19 @@ object RaidSettings {
 
     /** The message sent to chat with a shoutout for whoever raided in; empty: none (Twitch's own card still goes). */
     fun shoutoutMessage(context: Context): String = prefs(context).getString(SHOUTOUT, null) ?: ShoutoutText.DEFAULT
-    fun setShoutoutMessage(context: Context, v: String) = prefs(context).edit().putString(SHOUTOUT, v.trim().take(MAX_MESSAGE)).apply()
+    fun setShoutoutMessage(context: Context, v: String) = prefs(context).edit { putString(SHOUTOUT, v.trim().take(MAX_MESSAGE)) }
 
     /** The message sent to chat as a raid starts; empty: none. */
     fun message(context: Context): String = prefs(context).getString(MESSAGE, null) ?: DEFAULT_MESSAGE
-    fun setMessage(context: Context, v: String) = prefs(context).edit().putString(MESSAGE, v.trim().take(MAX_MESSAGE)).apply()
+    fun setMessage(context: Context, v: String) = prefs(context).edit { putString(MESSAGE, v.trim().take(MAX_MESSAGE)) }
 
     /** Switch to the Ending card as the raid starts. */
     fun endingCard(context: Context): Boolean = prefs(context).getBoolean(ENDING_CARD, true)
-    fun setEndingCard(context: Context, on: Boolean) = prefs(context).edit().putBoolean(ENDING_CARD, on).apply()
+    fun setEndingCard(context: Context, on: Boolean) = prefs(context).edit { putBoolean(ENDING_CARD, on) }
 
     /** End the stream a few seconds after the raid goes. */
     fun autoEnd(context: Context): Boolean = prefs(context).getBoolean(AUTO_END, true)
-    fun setAutoEnd(context: Context, on: Boolean) = prefs(context).edit().putBoolean(AUTO_END, on).apply()
+    fun setAutoEnd(context: Context, on: Boolean) = prefs(context).edit { putBoolean(AUTO_END, on) }
 
     private fun prefs(context: Context) = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 }
@@ -181,7 +182,7 @@ object RaidFriends {
 
     fun remember(context: Context, t: RaidTarget) {
         val p = prefs(context)
-        p.edit().putString(KEY, encode(add(decode(p.getString(KEY, null)), t))).apply()
+        p.edit { putString(KEY, encode(add(decode(p.getString(KEY, null)), t))) }
     }
 
     /** [list] with [t] first, once. Pure, for tests. */

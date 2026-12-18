@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
@@ -27,20 +28,21 @@ class SessionStore(private val context: Context) {
     /** Returns the start time it stored, which also names the stream's [SessionLog]. */
     fun markLive(): Long {
         val now = System.currentTimeMillis()
-        prefs.edit().putBoolean(LIVE, true).putLong(STARTED, now).apply()
+        prefs.edit { putBoolean(LIVE, true).putLong(STARTED, now) }
         return now
     }
 
     fun markEnded(summary: SessionSummary?) {
-        val e = prefs.edit().putBoolean(LIVE, false)
-        if (summary != null) {
-            e.putLong("s_start", summary.startedAtMs).putLong("s_end", summary.endedAtMs)
-                .putLong("s_live", summary.liveSinceMs).putInt("s_drops", summary.recoveredDrops)
-                .putInt("s_enc", summary.encoderRecoveries).putLong("s_bytes", summary.bytesSent)
-                .putInt("s_heat", summary.peakThermalStatus).putInt("s_low", summary.lowestBitrate)
-                .putString("s_err", summary.lastError).putBoolean("s_seen", false)
+        prefs.edit {
+            putBoolean(LIVE, false)
+            if (summary != null) {
+                putLong("s_start", summary.startedAtMs).putLong("s_end", summary.endedAtMs)
+                    .putLong("s_live", summary.liveSinceMs).putInt("s_drops", summary.recoveredDrops)
+                    .putInt("s_enc", summary.encoderRecoveries).putLong("s_bytes", summary.bytesSent)
+                    .putInt("s_heat", summary.peakThermalStatus).putInt("s_low", summary.lowestBitrate)
+                    .putString("s_err", summary.lastError).putBoolean("s_seen", false)
+            }
         }
-        e.apply()
     }
 
     /** The last session's recap, until the user dismisses it. */
@@ -57,26 +59,27 @@ class SessionStore(private val context: Context) {
 
     /** An end the BRB server hasn't confirmed ([ServerEnd]); null clears it. */
     fun setEndUnconfirmed(u: ServerEnd.Unconfirmed?) {
-        prefs.edit().apply {
-            if (u == null) { remove(END_START); remove(END_STREAM); remove(END_AT) } else {
+        prefs.edit {
+            if (u == null) { remove(END_START); remove(END_STREAM); remove(END_AT); remove(END_PIN) } else {
+                putString(END_PIN, u.pin)
                 putLong(END_START, u.startMs)
                 putLong(END_AT, u.endedAtMs)
                 if (u.stream == null) remove(END_STREAM) else putString(END_STREAM, u.stream)
             }
-        }.apply()
+        }
     }
 
     fun endUnconfirmed(): ServerEnd.Unconfirmed? =
         if (!prefs.contains(END_START)) null else prefs.getLong(END_START, 0).let { start ->
-            ServerEnd.Unconfirmed(start, prefs.getString(END_STREAM, null), prefs.getLong(END_AT, start))
+            ServerEnd.Unconfirmed(start, prefs.getString(END_STREAM, null), prefs.getLong(END_AT, start), prefs.getString(END_PIN, null))
         }
 
     /** This stream's support and how it ended (a raid), for the recap; null or empty clears it. */
     fun saveSupport(summary: SupportSummary?, raid: String?) {
-        prefs.edit().apply {
+        prefs.edit {
             if (summary == null || summary.isEmpty) remove(SUPPORT) else putString(SUPPORT, summary.encode())
             if (raid.isNullOrBlank()) remove(RAID) else putString(RAID, raid)
-        }.apply()
+        }
     }
 
     /** The last stream's support, for the recap. */
@@ -85,7 +88,7 @@ class SessionStore(private val context: Context) {
     /** How the last stream ended, if it ended with a raid ("Raided Sam with 34 viewers"). */
     fun raidLine(): String? = prefs.getString(RAID, null)
 
-    fun dismissSummary() = prefs.edit().putBoolean("s_seen", true).apply()
+    fun dismissSummary() = prefs.edit { putBoolean("s_seen", true) }
 
     /**
      * If a stream was supposed to be running but the app isn't streaming, explain why (once). Call when the
@@ -95,19 +98,20 @@ class SessionStore(private val context: Context) {
         if (!prefs.getBoolean(LIVE, false)) return null
         val started = prefs.getLong(STARTED, 0)
         // The stored recap belongs to an earlier stream; don't show it next to this one's explanation.
-        prefs.edit().putBoolean(LIVE, false).putBoolean("s_seen", true).apply()
+        prefs.edit { putBoolean(LIVE, false).putBoolean("s_seen", true) }
         val am = context.getSystemService(ActivityManager::class.java)
         val exit = am.getHistoricalProcessExitReasons(context.packageName, 0, 10)
             .firstOrNull { it.timestamp >= started }
-        val at = exit?.timestamp ?: started
+        if (exit == null) return null // No exit record yet.
+        val at = exit.timestamp
         // The stream's own log stops wherever the process died; Android's reason is only known now, so it goes there too.
-        if (exit != null) SessionLog.appendLater(
+        SessionLog.appendLater(
             context.filesDir, started,
             "after the stream: Android ended the app at ${SessionLogText.timestamp(exit.timestamp, java.time.ZoneId.systemDefault())}, " +
                 "reason ${exit.reason}, status ${exit.status}, importance ${exit.importance}" +
                 (exit.description?.let { ", \"$it\"" } ?: ""),
         )
-        return when (exit?.reason) {
+        return when (exit.reason) {
             // REASON_SIGNALED: OEM killers (OxygenOS's included) end the process with a signal, not a battery reason.
             ApplicationExitInfo.REASON_OTHER, ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
             ApplicationExitInfo.REASON_FREEZER, ApplicationExitInfo.REASON_LOW_MEMORY, ApplicationExitInfo.REASON_SIGNALED,
@@ -138,7 +142,6 @@ class SessionStore(private val context: Context) {
                 offerBackgroundFix = true,
                 fixLabel = "Open app settings",
             )
-            null -> null // no record: most likely still finishing up cleanly
             // The numeric reason means nothing to a streamer; it stays in ApplicationExitInfo for bug reports.
             else -> UnexpectedEnd(
                 at, "Your stream ended unexpectedly",
@@ -155,6 +158,7 @@ class SessionStore(private val context: Context) {
         const val RAID = "s_raid"
         const val END_START = "end_unconfirmed_start"
         const val END_STREAM = "end_unconfirmed_stream"
+        const val END_PIN = "end_unconfirmed_pin"
         const val END_AT = "end_unconfirmed_at"
     }
 }

@@ -84,7 +84,7 @@ func TestControlAPIPairingAndOutput(t *testing.T) {
 	if r, _ := call("PUT", "/v1/output", p.Token, `{"url":"`+u+`"}`); r.StatusCode != 200 {
 		t.Fatalf("put: %d", r.StatusCode)
 	}
-	if fi, _ := os.Stat(filepath.Join(dir, outputFile)); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(filepath.Join(dir, routeFile)); fi.Mode().Perm() != 0o600 {
 		t.Fatalf("output file mode %v", fi.Mode().Perm())
 	}
 	// The event log says a stream is live: a new output is a new stream, so the server ended that one (end.go).

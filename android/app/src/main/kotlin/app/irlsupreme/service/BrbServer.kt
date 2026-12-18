@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import androidx.core.content.edit
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -115,6 +116,7 @@ data class BrbStatus(
     /** The slate's and the live picture's sizes, "1080x1920", when the server reports them. */
     val slateSize: String? = null,
     val liveSize: String? = null,
+    val stream: String? = null,
 ) {
     val outputLabel: String get() = when (outputKind) {
         "twitch" -> if (outputTest) "Twitch (test stream)" else "Twitch"
@@ -150,6 +152,7 @@ class BrbClient(private val pairing: BrbPairing) {
         val o = call(Request.Builder().url("$base/v1/status").get(), client)
         val out = o.optJSONObject("output") ?: JSONObject()
         return BrbStatus(
+            stream = o.optString("stream").ifBlank { null },
             state = o.optString("state", "unknown"),
             outputKind = out.optString("kind", "record"),
             outputHost = out.optString("host").ifBlank { null },
@@ -169,6 +172,22 @@ class BrbClient(private val pairing: BrbPairing) {
             slateSize = o.optString("slateSize").ifBlank { null },
             liveSize = o.optString("liveSize").ifBlank { null },
         )
+    }
+
+    /** All destinations and the identity used for End commit together or preview stays closed. */
+    fun configure(stream: String, url: String?, obs: Boolean, test: Boolean, extras: List<Pair<String, String>>) {
+        require(!test || extras.isEmpty())
+        val outputs = org.json.JSONArray()
+        extras.forEach { (name, target) -> outputs.put(JSONObject().put("name", name).put("url", target)) }
+        val body = JSONObject().put("stream", stream).put("test", test).put("outputs", outputs)
+            .putOpt("url", url).putOpt("mode", if (obs) "obs" else null)
+        val reply = try {
+            call(Request.Builder().url("$base/v1/session").put(body.toString().toRequestBody("application/json".toMediaType())))
+        } catch (e: BrbException) {
+            if (e.code == 404 || e.code == 405) throw BrbException("Update your BRB server to set all destinations together, or use direct Twitch.")
+            throw e
+        }
+        if (reply.optString("stream") != stream || reply.opt("test") != test) throw BrbException("Your server didn't confirm this stream's destinations.")
     }
 
     /** Where the server sends the stream from the next go-live on (an RTMP(S)/SRT URL with the key). */
@@ -245,7 +264,9 @@ class BrbClient(private val pairing: BrbPairing) {
         val task = FutureTask { call(Request.Builder().url("$base/v1/end").post(body), quick) }
         Thread(task, "brb-end").apply { isDaemon = true }.start()
         try {
-            return !task.get(timeoutMs, TimeUnit.MILLISECONDS).optBoolean("stale")
+            val reply = task.get(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!reply.optBoolean("ok")) throw BrbException("End wasn't acknowledged")
+            return !reply.optBoolean("stale")
         } catch (e: TimeoutException) {
             task.cancel(true)
             throw BrbException("The BRB server didn't answer within $timeoutMs ms")
@@ -293,6 +314,9 @@ private class PinMismatch : CertificateException("server key doesn't match the p
 internal fun base64Url(bytes: ByteArray): String = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
 
 /** Trusts exactly one public key: the one whose SHA-256 (base64url) came in the pairing QR. */
+// Pairing trusts a QR-provisioned public key for a self-signed server. Platform CA trust alone
+// cannot authenticate this endpoint. BrbServerTest checks mismatched, truncated and empty pins.
+@android.annotation.SuppressLint("CustomX509TrustManager")
 private class PinnedTrustManager(private val pin: String) : X509TrustManager {
     override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
         val leaf = chain.firstOrNull() ?: throw PinMismatch()
@@ -472,7 +496,7 @@ object EndRetry {
         else -> 30_000
     }
 
-    /** The server holds a dropped stream's slate for up to 10 minutes (HOLD); past that and a minute, nothing's left to end. */
+    /** Active retry budget. The server may hold longer, so the warning persists until status confirms. */
     const val GIVE_UP_AFTER_MS = 11 * 60_000L
 
     /** Each retry may wait this long for the server: nothing is waiting on it now. */
@@ -492,22 +516,17 @@ object EndRetry {
 
 /**
  * The name this phone gives each bonded stream, so the BRB server can match "this stream ended" to the stream it was
- * said about. Made as Go live tells the server where to send the stream, kept until the next one; null when Go live
- * told the server nothing (it uses its own output), and then the end request names no stream, as before.
+ * said about. Only replace it after the complete session is acknowledged.
  */
 object BrbStream {
     private const val KEY = "brb_stream_id"
     private const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
 
-    /** A new name, remembered as this phone's current stream. */
-    fun begin(context: android.content.Context): String {
-        val id = name(System.currentTimeMillis())
-        prefs(context).edit().putString(KEY, id).apply()
-        return id
+    fun remember(context: android.content.Context, id: String, pin: String) {
+        prefs(context).edit { putString(KEY, id).putString("brb_stream_pin", pin) }
     }
 
-    /** No name for the stream about to start. */
-    fun clear(context: android.content.Context) = prefs(context).edit().remove(KEY).apply()
+    fun pin(context: android.content.Context): String? = prefs(context).getString("brb_stream_pin", null)
 
     fun current(context: android.content.Context): String? = prefs(context).getString(KEY, null)
 
