@@ -325,6 +325,7 @@ class SrtlaCore(
         var link = if (!data) controlLink(nowMs) else if (resend && config.steerResends) resendLink(seq, nowMs) else null
         if (link == null) link = selectLink(nowMs, warm = data && !resend)
         if (link == null) {
+            if (resend && config.steerResends && repairPending(seq, nowMs)) return
             link = leastLoadedLink(nowMs, null)
             overCap = link != null
         }
@@ -554,34 +555,42 @@ class SrtlaCore(
         return best
     }
 
+    // Under saturation, repeated NAKs can flood every path with copies of the same repair.
+    // Always allow the first repair. Allow another once a queued round trip has elapsed,
+    // bounded to a quarter of the playback budget, or immediately if its path failed.
+    private fun repairPending(seq: Int, nowMs: Long): Boolean {
+        for (i in linkList.indices) {
+            val l = linkList[i]
+            if (!l.carriedResend(seq) || !l.hasSent(seq) || !l.isUsable(nowMs) || l.isSilent(nowMs)) continue
+            val wait = minOf(config.latencyMs / 4L, l.baseDelayMs() + l.queueDelayMs(nowMs))
+            if (l.sentWithin(seq, nowMs, wait)) return true
+        }
+        return false
+    }
+
     /**
-     * Where to resend [seq]: the usable link that delivers soonest (base delay plus its current queue), preferring
-     * one with room, then one that didn't carry it already, in the highest priority class that has one. A resend that
-     * goes back out on a slow or lossy link is often too late or lost again. A resend is worth more than a new packet
-     * (the receiver is already waiting for it), so a link at its cap still takes it if it arrives in time. Null when
-     * no link qualifies yet (no delay samples); the normal choice applies then.
+     * Prefer a path with room that didn't carry [seq], then the shortest delay. When all paths are full,
+     * let the overflow scheduler distribute a block of repairs instead of using one stale ACK delay for all.
      */
     private fun resendLink(seq: Int, nowMs: Long): LinkState? {
         var best: LinkState? = null
-        var bestRoom = false
         var bestCarried = true
         var bestCost = Long.MAX_VALUE
         for (i in 0 until linkList.size) {
             val l = linkList[i]
             val rtt = l.minRttMs
             if (rtt < 0 || !l.isUsable(nowMs) || l.isSilent(nowMs) || !inTime(l, nowMs)) continue
-            val room = !l.atCap(nowMs)
+            if (l.atCap(nowMs)) continue
             val carried = l.hasSent(seq) || l.carried(seq)
             val cost = rtt + l.queueDelayMs(nowMs)
             val better = when {
                 best == null -> true
                 l.priority != best.priority -> l.priority < best.priority
-                room != bestRoom -> room
                 carried != bestCarried -> !carried
                 else -> cost < bestCost
             }
             if (better) {
-                best = l; bestRoom = room; bestCarried = carried; bestCost = cost
+                best = l; bestCarried = carried; bestCost = cost
             }
         }
         return best
@@ -679,8 +688,8 @@ class SrtlaCore(
     }
 
     /**
-     * Every link is full (the stream exceeds what the bond carries right now): the least overdue link, then the one
-     * with the most relative room, among those that still get a packet there in time. Never a link whose ACKs have
+     * Every link is full (the stream exceeds what the bond carries right now): the least overdue link, then by estimated arrival
+     * (relative room when rates are unknown), among those that still get a packet there in time. Never a link whose ACKs have
      * stopped, that has gone silent, or whose socket just refused a packet while another is still answering; higher
      * classes first among equals. When no usable link can get it there in time, a connected one that has gone quiet
      * for a moment (a Wi-Fi stall) takes it while its packets can still arrive in time: the stall releases them.
@@ -712,6 +721,15 @@ class SrtlaCore(
         val bo = b.overdueMs(nowMs)
         if (ao != bo) return ao < bo
         if (a.priority != b.priority) return a.priority < b.priority
+        // A long RTT inflates the cap even at the same bandwidth. Splitting overflow by cap then
+        // sends most of a keyframe down the slower path, amplifying reordering and resends.
+        val fast = minOf(a.minRttMs, b.minRttMs)
+        val slow = maxOf(a.minRttMs, b.minRttMs)
+        if (fast > 0 && slow > 2 * fast && a.capScale == 1.0 && b.capScale == 1.0) {
+            val arrivalA = a.expectedArrivalMs(nowMs)
+            val arrivalB = b.expectedArrivalMs(nowMs)
+            if (arrivalA >= 0 && arrivalB >= 0 && arrivalA != arrivalB) return arrivalA < arrivalB
+        }
         return a.ownInFlight.toDouble() / a.capPackets() < b.ownInFlight.toDouble() / b.capPackets()
     }
 

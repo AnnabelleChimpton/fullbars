@@ -8,8 +8,9 @@ the sender's time base), sender-stats.jsonl (our sender's per-second stats), sin
 or keeper-events.jsonl/sink.log (Stay-live), video-pts.txt and probe.txt. Standard library only.
 
 Every number is about what a viewer gets or what the bond wastes:
-  srt_dropped_unrecoverable  packets the SRT receiver gave up on (too late): visible glitches
-  srt_lost / srt_retransmitted / retransmit_excess_ratio   loss detected, resends received, and the share of resends
+  srt_dropped_unrecoverable  Stay-live skips at delivery or srt-live-transmit packet drops
+  srt_discarded              raw Stay-live discards, including duplicates
+  srt_lost / srt_retransmitted / retransmit_excess_ratio   receiver loss, resends received, and (for srt-live-transmit) resends
                              beyond the losses (resends of packets that were only reordered or already there)
   video_gaps                 holes over 0.5 s in the received video's timestamps
   time_to_divert_s           per link-down event: seconds until the dead link carries (almost) nothing
@@ -108,10 +109,14 @@ def srt_live_transmit_stats(path):
     rates = []
     for r in read_jsonl(path):
         rv = r.get("recv", {})
+        if "packetsDropped" not in rv:
+            continue
         lost += rv.get("packetsLost", 0)
         dropped += rv.get("packetsDropped", 0)
         retrans += rv.get("packetsRetransmitted", 0)
         rates.append(rv.get("mbitRate", 0))
+    if not rates:
+        return None, None, None, rates
     return lost, dropped, retrans, rates
 
 
@@ -130,7 +135,7 @@ def staylive_stats(out):
         if src.exists():
             for m in STAYLIVE.finditer(src.read_text(errors="replace")):
                 v = (int(m.group(2)), int(m.group(4)), int(m.group(5)), int(m.group(3)))  # received, lost, dropped, resent
-                if m.group(1) not in last or v[0] >= last[m.group(1)][0]:
+                if m.group(1) not in last or v > last[m.group(1)]:
                     last[m.group(1)] = v
     if not last:
         return None
@@ -143,17 +148,28 @@ def main(out):
     events = read_jsonl(out / "harness-events.jsonl")
     rows = read_jsonl(out / "sender-stats.jsonl")
 
-    # Receiver-side SRT truth.
+    # Only srt-live-transmit reports detected losses for the excess retransmission estimate.
+    excess = None
     st = staylive_stats(out)
     if st is not None:
-        lost, dropped, retrans = st
+        # gosrt counts skips at delivery in PktRecvLost. PktRecvDrop includes duplicates.
+        lost, discarded, retrans = st
+        dropped = lost
+        res["srt_discarded"] = discarded
         rates = []
         res["srt_stats_source"] = "stay-live (session-end totals, or the last 30 s report for an open session)"
+    elif meta.get("sink") == "keeper" or meta.get("receiver") == "staylive":
+        # Missing reports must not turn into perfect zero-loss trials.
+        lost = dropped = retrans = None
+        rates = []
+        res["srt_stats_source"] = "stay-live (missing counters)"
     else:
         lost, dropped, retrans, rates = srt_live_transmit_stats(out / "sink-srt-stats.jsonl")
         res["srt_stats_source"] = "srt-live-transmit"
+        if retrans is not None:
+            excess = round(max(0, retrans - lost) / retrans, 3) if retrans else 0.0
     res.update(srt_lost=lost, srt_dropped_unrecoverable=dropped, srt_retransmitted=retrans,
-               retransmit_excess_ratio=round(max(0, retrans - lost) / retrans, 3) if retrans else 0.0,
+               retransmit_excess_ratio=excess,
                # srt-live-transmit reports every 1000 packets (-s counts packets, not ms): about every 3.5 s at
                # 3 Mbps, so this counts reports, not seconds.
                reports_below_0_5mbps=sum(1 for x in rates[1:-1] if x < 0.5) if rates else None)
@@ -221,7 +237,7 @@ def main(out):
         res["sender_events"] = [l.split(" ", 1)[-1] for l in log.read_text(errors="replace").splitlines() if "EVENT" in l][:200]
 
     (out / "result.json").write_text(json.dumps(res, indent=1, sort_keys=True) + "\n")
-    keys = ["receiver", "scenario", "seed", "commit", "srt_dropped_unrecoverable", "srt_lost", "srt_retransmitted",
+    keys = ["receiver", "scenario", "seed", "commit", "srt_dropped_unrecoverable", "srt_discarded", "srt_lost", "srt_retransmitted",
             "retransmit_excess_ratio", "time_to_divert_s", "utilisation", "abr_target_mean_kbps", "abr_queue_p95_ms",
             "overcap_total", "video_gaps", "decode_error_lines"]
     for k in keys:

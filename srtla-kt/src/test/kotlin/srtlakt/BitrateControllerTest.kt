@@ -32,6 +32,54 @@ class BitrateControllerTest {
         }
     }
 
+    private fun pressure(sent: Long, overflow: Long, queue: Int, delivery: Long = 3_000_000): SenderStats {
+        val sample = stats(queue, 3_400_000)
+        return sample.copy(links = sample.links.map {
+            it.copy(packetsSent = sent, overCapSent = overflow, ownInFlight = 45, capPackets = 20,
+                deliveredBps = delivery / 2)
+        })
+    }
+
+    @Test
+    fun `persistent overflow with rising delay backs off before the normal queue threshold`() {
+        val c = controller()
+        c.update(0, pressure(0, 0, 0))
+        c.update(250, pressure(40, 32, 85))
+        assertEquals(3_000_000, c.targetBps, "one keyframe is insufficient")
+        c.update(500, pressure(80, 64, 110))
+        assertEquals(2_250_000, c.targetBps)
+    }
+
+    @Test
+    fun `a bandwidth collapse cuts immediately when every path is overloaded`() {
+        val c = controller()
+        c.update(0, pressure(0, 0, 0))
+        c.update(250, pressure(40, 36, 160, 1_400_000))
+        assertEquals(1_500_000, c.targetBps)
+    }
+
+    @Test
+    fun `overflow without queueing and reset counters do not cause a cut`() {
+        val c = controller()
+        repeat(5) { c.update(it * 250L, pressure(it * 40L, it * 36L, 0)) }
+        val before = c.targetBps
+        c.update(1250, pressure(1, 1, 120))
+        assertEquals(before, c.targetBps)
+    }
+
+    @Test
+    fun `a clean path probes faster after a capacity cut than a path with residual queueing`() {
+        fun recover(queue: Int): Int {
+            now = 0
+            val c = BitrateController(1_000_000, 8_000_000, startBps = 6_000_000)
+            run(c, 1.0, queueMs = 30)
+            run(c, 0.25, queueMs = 300)
+            run(c, 10.0, queueMs = queue)
+            return c.targetBps
+        }
+        assertTrue(recover(0) > recover(30))
+    }
+
     private fun controller() = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000)
 
     @Test

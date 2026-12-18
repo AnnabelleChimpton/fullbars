@@ -113,6 +113,39 @@ class SrtlaSchedulingTest {
     }
 
     @Test
+    fun `full paths carry the first repair but suppress a duplicate still in flight`() {
+        val sim = Sim()
+        sim.connect(0, 1)
+        sim.run(2_000)
+        sim.packetEveryMs = 0
+        sim.run(100)
+        repeat(100) { sim.send(10_000 + it) }
+        val before = sim.stats().overCapSent
+        sim.send(10_000)
+        sim.send(10_000)
+        assertEquals(before + 1, sim.stats().overCapSent)
+        assertEquals(2, sim.data.count { it.third == 10_000 })
+        sim.run(100)
+        sim.send(10_000)
+        assertEquals(3, sim.data.count { it.third == 10_000 })
+    }
+
+    @Test
+    fun `a burst beyond both caps favours the path that will deliver sooner`() {
+        val sim = Sim(rtt = mapOf(0 to 30L, 1 to 120L))
+        sim.connect(0, 1)
+        sim.run(4_000)
+        sim.packetEveryMs = 0
+        sim.run(150)
+        val before = sim.stats().links
+        val burst = before.sumOf { it.capPackets } + 100
+        repeat(burst) { sim.send(10_000 + it) }
+        val extra = sim.stats().links.associate { it.id to it.overCapSent - before.first { b -> b.id == it.id }.overCapSent }
+        assertEquals(100L, extra.values.sum())
+        assertTrue(extra.getValue(0) > extra.getValue(1), "overflow split $extra")
+    }
+
+    @Test
     fun `a blackholed link gets no data once silent, even after its lost packets age out, and is down within 4 s`() {
         val sim = Sim()
         sim.connect(0, 1)

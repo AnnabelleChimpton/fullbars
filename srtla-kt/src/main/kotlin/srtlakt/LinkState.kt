@@ -488,6 +488,11 @@ internal class LinkState(val id: Int, val label: String, private val config: Srt
         minRttCur = min(minRttCur, rtt)
     }
 
+    fun sentWithin(seq: Int, nowMs: Long, intervalMs: Long): Boolean {
+        val sent = sentLog.get(seq.toLong(), ABSENT)
+        return sent != ABSENT && nowMs - ((sent and NO_SAMPLE.inv()) ushr 12) < intervalMs
+    }
+
     /** True if this link's delay log has [seq] (used to spot retransmissions across links). */
     fun hasSent(seq: Int): Boolean = seq.toLong() in sentLog
 

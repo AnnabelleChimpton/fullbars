@@ -48,14 +48,15 @@ from 6 to 2.5 Mbit, handover flapping and 8-10 Mbps over a 30 ms and a 120 ms li
 
 Each run writes `result.json`. The headline numbers per scenario:
 
-- **unrecoverable packets** (`srt_dropped_unrecoverable`): what the SRT receiver gave up on; each one is a visible
-  glitch. Target: 0 outside the tunnel scenario.
+- **Unrecoverable packets** (`srt_dropped_unrecoverable`) count delivery skips (`srt_lost`) on Stay-live
+  and receiver drops on srt-live-transmit. Stay-live's `srt_discarded` includes duplicates. Aim for zero skips
+  outside the tunnel. Packet counts alone cannot establish visible glitches.
 - **time to divert** (`time_to_divert_s`): from a link dying to it carrying almost nothing, from per-second counts.
 - **utilisation**: the bitrate the controller settles on, over the shaped capacity. With `SOURCE=synth`, `run.sh`
   sets the controller's ceiling above each scenario's capacity, so the links, not the ceiling, limit it;
   `abr_seconds_at_ceiling` in `result.json` shows when that didn't hold.
-- **resend excess** (`retransmit_excess_ratio`): resends beyond the real losses; high means reordering is mistaken for
-  loss.
+- **Resend excess** (`retransmit_excess_ratio`) estimates resends beyond detected losses for srt-live-transmit.
+  Stay-live only counts final skips as lost, so this ratio is unavailable there.
 
 The on-demand job runs every scenario 3 times by default and posts medians and their spread next to
 `bench/baseline.json`. It only reports: a difference smaller than the spread between runs is noise, and the baseline

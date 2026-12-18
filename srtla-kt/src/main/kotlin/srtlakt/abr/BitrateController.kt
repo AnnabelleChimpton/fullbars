@@ -53,8 +53,8 @@ enum class DelayPreset(val srtLatencyMs: Int, val backOffQueueMs: Int, val rampQ
  * NAKs: a stock receiver NAKs every gap, and on bonded links most gaps are reordering, so they mean nothing there. A
  * receiver that waits out reordering before it NAKs ([receiverReorderTolerant], like the stay-live server) still NAKs
  * when a gap outlasts its wait (very different link delays), so even then a high NAK rate only stops the ramp; cuts
- * come from loss the receiver could not recover ([update]'s unrecoveredLossPerSec). Packets over the links' in-flight
- * caps aren't a signal either: every keyframe briefly overflows them, and a sustained overflow shows up as queue delay.
+ * come from loss the receiver could not recover ([update]'s unrecoveredLossPerSec). Keyframes can overflow the
+ * caps briefly. Sustained overflow with queueing across the bond warns of congestion before the usual delay threshold.
  *
  * Policy, AIMD with memory:
  *  - congested -> x[DECREASE_FACTOR], and the level where the episode started becomes [knownLimitBps]. Within the
@@ -197,6 +197,8 @@ class BitrateController(
     private val counterNaks = LongArray(MAX_TRACKED_LINKS)
     private val counterPackets = LongArray(MAX_TRACKED_LINKS)
     private val counterLost = LongArray(MAX_TRACKED_LINKS)
+    private val counterOverflow = LongArray(MAX_TRACKED_LINKS)
+    private var overflowTicks = 0
     private var counterNext = 0
 
     // Unrecovered loss in 1 s buckets; bit i of lossHistory = the bucket i seconds ago was bad.
@@ -316,9 +318,14 @@ class BitrateController(
         // rate is measured over 1 s while the target moves every 250 ms.
         val storm = stormOverhead > STORM_OVERHEAD && queue > preset.rampQueueMs
 
-        if (queue > preset.backOffQueueMs || storm) {
+        // A sharp capacity drop can fill the latency budget before a second delivery window arrives.
+        // Require measured shortfall and full links together before acting on a single overflow tick.
+        val pressure = overflowTicks > 0 && queue >= preset.rampQueueMs
+        val collapse = pressure && deliveredMediaBps > 0 &&
+            deliveredMediaBps < min(mediaBps, targetBps.toLong()) * 0.65 && allFull(stats)
+        if (queue > preset.backOffQueueMs || storm || collapse || (pressure && overflowTicks >= 2)) {
             if (congestedSinceMs == Long.MIN_VALUE) congestedSinceMs = nowMs
-            congested(nowMs, stats, queue, mediaBps, sinceDecrease, storm)
+            congested(nowMs, stats, queue, mediaBps, sinceDecrease, storm, collapse)
         } else if (lossHistory.countOneBits() >= LOSS_BAD_SECONDS) {
             congestedSinceMs = Long.MIN_VALUE
             val to = (targetBps * DECREASE_FACTOR).roundToInt().coerceIn(minBps, maxBps)
@@ -342,8 +349,8 @@ class BitrateController(
         return targetBps
     }
 
-    private fun congested(nowMs: Long, stats: SenderStats, queue: Int, mediaBps: Long, sinceDecrease: Long, storm: Boolean) {
-        val emergency = queue > preset.srtLatencyMs / 3
+    private fun congested(nowMs: Long, stats: SenderStats, queue: Int, mediaBps: Long, sinceDecrease: Long, storm: Boolean, collapse: Boolean) {
+        val emergency = collapse || queue > preset.srtLatencyMs / 3
         val newEpisode = sinceDecrease >= EPISODE_GAP_MS
         // Only delivery measured after the congestion began counts: a window from before it shows what the links
         // carried then (often more, if the capacity just dropped), and would read as "draining" for a second.
@@ -512,6 +519,9 @@ class BitrateController(
             clean -> RAMP_STARTUP_CLEAN_PER_S
             fast -> RAMP_FAST_PER_S
             startup -> RAMP_STARTUP_PER_S
+            // After a capacity drop the old limit can sit far below restored bandwidth.
+            // Probe faster only after settling, with clean queues and no resend storm.
+            !episodeStorm && queue < preset.rampQueueMs / 4 && overhead < CLEAN_OVERHEAD -> 2 * RAMP_PROBE_PER_S
             else -> RAMP_PROBE_PER_S
         }
         val step = max(MIN_STEP_BPS_PER_S, targetBps * rate) * dtMs / 1000.0
@@ -725,6 +735,8 @@ class BitrateController(
         var dNaks = 0L
         var dLost = 0L
         var dMain = 0L
+        var overflow = 0L
+        var spillingLinks = 0
         for (i in stats.links.indices) {
             val l = stats.links[i]
             var k = 0
@@ -735,11 +747,14 @@ class BitrateController(
                 counterIds[k] = l.id
                 counterNaks[k] = l.naks
                 counterPackets[k] = l.packetsSent
+                counterOverflow[k] = l.overCapSent
                 counterLost[k] = l.lostPackets
                 continue
             }
             val n = l.naks - counterNaks[k]
             val p = l.packetsSent - counterPackets[k]
+            val extra = l.overCapSent - counterOverflow[k]
+            counterOverflow[k] = l.overCapSent
             val lo = l.lostPackets - counterLost[k]
             counterNaks[k] = l.naks
             counterPackets[k] = l.packetsSent
@@ -749,8 +764,16 @@ class BitrateController(
                 dNaks += n
                 dLost += lo
                 dMain += p
+                if (extra in 1..p) {
+                    overflow += extra
+                    if (l.deliveredBps > 0) spillingLinks++
+                }
             }
         }
+        // A keyframe briefly fills every path. Require continuing spillover on consecutive active ticks.
+        overflowTicks = if (dtMs in 1..DELIVERY_WINDOW_MS && spillingLinks >= 2 && dMain >= 10 && overflow * 2 >= dMain) {
+            min(2, overflowTicks + 1)
+        } else 0
         nakDeltas[lossIdx] = dNaks
         lostDeltas[lossIdx] = dLost
         packetDeltas[lossIdx] = dMain

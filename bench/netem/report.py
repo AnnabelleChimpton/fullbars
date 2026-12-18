@@ -15,6 +15,7 @@ import statistics
 METRICS = [
     # (key, lower is better)
     ("srt_dropped_unrecoverable", True),
+    ("srt_discarded", True),
     ("srt_lost", True),
     ("srt_retransmitted", True),
     ("retransmit_excess_ratio", True),
@@ -25,6 +26,14 @@ METRICS = [
     ("overcap_total", True),
     ("video_gap_count", True),
 ]
+
+
+def normalize(r, staylive):
+    """Read pre-fix runs and baselines without comparing skips against duplicate discards."""
+    if staylive and "srt_discarded" not in r and "srt_lost" in r:
+        r["srt_discarded"] = r.get("srt_dropped_unrecoverable")
+        r["srt_dropped_unrecoverable"] = r["srt_lost"]
+        r.pop("retransmit_excess_ratio", None)
 
 
 def group_key(r):
@@ -52,6 +61,7 @@ def main():
             r = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
+        normalize(r, r.get("receiver") == "staylive" or r.get("sink") == "keeper")
         r["video_gap_count"] = len(r["video_gaps"]) if isinstance(r.get("video_gaps"), list) else None
         groups.setdefault(group_key(r), []).append(r)
 
@@ -59,10 +69,14 @@ def main():
     if a.baseline and a.baseline.exists():
         baseline = json.loads(a.baseline.read_text()).get("groups", {})
 
+    for key, metrics in baseline.items():
+        normalize(metrics, key.startswith("staylive/"))
+
     medians = {}
     print("## Bonding netem bench\n")
     print("Medians over repeated runs. Spread is how far the furthest run sits from the median. "
-          "Report only: differences inside the spread are noise.\n")
+          "Zero medians show the range. Stay-live unrecoverable packets are delivery skips. "
+          "Its discards include duplicates.\n")
     for key in sorted(groups):
         runs = groups[key]
         commits = sorted({str(r.get("commit")) for r in runs})
@@ -74,7 +88,8 @@ def main():
             if not vals:
                 continue
             m = statistics.median(vals)
-            spread = max(abs(v - m) for v in vals) / abs(m) * 100 if m else 0.0
+            distance = max(abs(v - m) for v in vals)
+            spread = f"±{distance / abs(m) * 100:.0f}%" if m else f"{fmt(min(vals))}–{fmt(max(vals))}"
             medians[key][metric] = m
             b = baseline.get(key, {}).get(metric)
             change = ""
@@ -82,7 +97,7 @@ def main():
                 pct = (m - b) / abs(b) * 100
                 better = pct < 0 if lower_better else pct > 0
                 change = f"{pct:+.0f}% ({'better' if better else 'worse'})" if abs(pct) >= 1 else "same"
-            print(f"| {metric} | {fmt(m)} | ±{spread:.0f}% | {fmt(b)} | {change} |")
+            print(f"| {metric} | {fmt(m)} | {spread} | {fmt(b)} | {change} |")
         print()
     if a.json:
         a.json.write_text(json.dumps({"groups": medians}, indent=1, sort_keys=True) + "\n")
