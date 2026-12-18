@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Log
 import app.irlsupreme.engine.Scene
 import app.irlsupreme.engine.StreamEngine
-import app.irlsupreme.twitch.ChatCommand
 import app.irlsupreme.twitch.ChatCommandParser
 import app.irlsupreme.twitch.ChatConnectionState
 import app.irlsupreme.twitch.CommandResult
@@ -25,8 +24,6 @@ internal class StreamChat(
     private val speech: ViewerSpeech,
     private val live: () -> Boolean,
     private val log: (String) -> Unit,
-    private val onCommand: (ChatCommand) -> String?,
-    private val endRaid: (automatic: Boolean) -> Unit,
 ) {
     private var twitchJob: Job? = null
 
@@ -36,7 +33,7 @@ internal class StreamChat(
      * tokens). Chat that ends for good (sign-in revoked, password changed, refresh refused) turns chat off for this
      * stream; the stream goes on.
      */
-    fun startTwitch(broadcasterId: String) {
+    fun startTwitch(broadcasterId: String, commands: ModeratorCommands, endRaid: (Boolean) -> Unit) {
         twitchJob?.cancel()
         val twitch = Twitch.get(ctx)
         val hints = HintCooldown()
@@ -94,7 +91,7 @@ internal class StreamChat(
                     app.irlsupreme.ui.theme.FbHaptics.play(ctx, app.irlsupreme.ui.theme.HapticPattern.TOGGLE)
                 }
             }
-            launch { runRaids(twitch, broadcasterId) }
+            launch { runRaids(twitch, broadcasterId, endRaid) }
             // Shoutouts for raiders, from the Support list: the streamer's message in chat, and Twitch's own card (which
             // needs a live stream, and is allowed once every 2 minutes, the same channel once an hour).
             launch {
@@ -147,7 +144,7 @@ internal class StreamChat(
                     ChatFeed.add(msg, isCommand = result is CommandResult.Accepted)
                     readAloud(msg, result is CommandResult.Accepted)
                     val reply = when (result) {
-                        is CommandResult.Accepted -> onCommand(result.command)?.let { "[${result.issuedByLogin}] $it" }
+                        is CommandResult.Accepted -> commands.apply(result.command)?.let { "[${result.issuedByLogin}] $it" }
                         // A mod's typo ("!end" without the confirm word): tell them, but not on every repeat.
                         is CommandResult.Invalid -> if (hints.allow(result.command, System.currentTimeMillis())) "[${msg.chatterLogin}] ${result.hint}" else null
                         else -> null
@@ -236,7 +233,11 @@ internal class StreamChat(
      * Ends the stream by itself only after Twitch confirms a raid started here ([RaidRules.END_AFTER_MS] later, unless
      * the streamer taps Keep streaming): whether going offline during the countdown cancels a raid isn't documented.
      */
-    private suspend fun runRaids(twitch: app.irlsupreme.twitch.TwitchClient, broadcasterId: String) = kotlinx.coroutines.coroutineScope {
+    private suspend fun runRaids(
+        twitch: app.irlsupreme.twitch.TwitchClient,
+        broadcasterId: String,
+        endRaid: (automatic: Boolean) -> Unit,
+    ) = kotlinx.coroutines.coroutineScope {
         suspend fun chat(text: String) { runCatching { twitch.chat.sendChatMessage(broadcasterId, broadcasterId, text) } }
         suspend fun start(target: RaidTarget, fromChat: Boolean) {
             val p = RaidState.phase.value

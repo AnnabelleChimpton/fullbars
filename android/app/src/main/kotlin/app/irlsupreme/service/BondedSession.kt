@@ -2,7 +2,6 @@ package app.irlsupreme.service
 
 import android.content.Context
 import android.util.Log
-import app.irlsupreme.engine.Scene
 import app.irlsupreme.engine.StreamEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -14,8 +13,6 @@ internal class BondedSession(
     private val ctx: Context,
     private val engine: StreamEngine,
     private val scope: CoroutineScope,
-    private val showScene: (Scene) -> Unit,
-    private val endRemotely: () -> Unit,
 ) {
     private var keyframeJob: Job? = null
     /**
@@ -115,7 +112,7 @@ internal class BondedSession(
      * The mod remote: while live through the paired BRB server, every 2 s tell it what viewers see and apply the
      * scenes mods picked there, exactly like their chat commands.
      */
-    fun startRemote() {
+    fun startRemote(commands: ModeratorCommands, endRemotely: () -> Unit) {
         remoteJob?.cancel()
         remoteJob = scope.launch {
             val pairing = BrbPairingStore(SecretStore(ctx)).load() ?: return@launch
@@ -126,6 +123,7 @@ internal class BondedSession(
                 val own = SceneNames.created.map { (scene, name) -> scene.name to name }
                 val raid = raidLineForRemote(RaidState.phase.value, System.currentTimeMillis())
                 runCatching { client.pollRemote(st.running, st.scene.name, !st.micMuted, own, raid, ModSettings.canEnd(ctx)) }.getOrNull()?.forEach { cmd ->
+                    if (!isActive) return@launch
                     when (cmd) {
                         is RemoteCommand.Raid -> if (ModSettings.canRaid(ctx)) {
                             Log.i(TAG, "mod remote: raid")
@@ -151,7 +149,7 @@ internal class BondedSession(
                             val scene = ModScenes.fromRemote(cmd.name, SceneNames.created)
                             if (scene != null) {
                                 Log.i(TAG, "mod remote: ${SceneNames.logName(scene)}")
-                                showScene(scene)
+                                commands.showScene(scene)
                             }
                         }
                     }

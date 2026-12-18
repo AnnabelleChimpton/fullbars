@@ -15,6 +15,13 @@ internal class StreamLifecycle {
 
     fun current(token: Int) = !destroyed && token == generation
 
+    /** Capture on the main thread at startup and check on the main thread at delivery. */
+    fun forCurrentStream(action: () -> Unit): Runnable {
+        check(active)
+        val token = generation
+        return Runnable { if (active && current(token)) action() }
+    }
+
     fun begin(atMs: Long): Int {
         check(!active && !destroyed)
         phase = Phase.ACTIVE

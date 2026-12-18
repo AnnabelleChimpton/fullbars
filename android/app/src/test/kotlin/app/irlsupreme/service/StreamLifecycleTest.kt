@@ -4,6 +4,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StreamLifecycleTest {
+    @Test fun delayedModeratorEndCannotStopARestartedStream() {
+        val state = StreamLifecycle()
+        state.begin(1L)
+        val delayed = state.forCurrentStream { state.beginEnd() }
+        state.beginEnd()
+        state.begin(2L)
+        delayed.run()
+        assertTrue(state.active)
+        val current = state.forCurrentStream { state.beginEnd() }
+        current.run()
+        current.run()
+        assertTrue(state.ending)
+    }
+
+    @Test fun remoteEndAfterDestructionIsIgnored() {
+        val state = StreamLifecycle()
+        state.begin(1L)
+        val remote = state.forCurrentStream { fail("Ended a destroyed service") }
+        state.destroy()
+        remote.run()
+    }
+
     @Test fun restartOwnsTheServiceBeforePreviousStopReturns() {
         val state = StreamLifecycle()
         val first = state.begin(1L)

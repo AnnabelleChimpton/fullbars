@@ -44,7 +44,7 @@ fun rememberSetupController(running: Boolean, links: Int = 0): SetupController {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { c.reloadSignIn() }
     // Typed secrets still waiting to be saved: save them before the app goes to the background or the screen goes.
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { c.flushWrites() }
-    DisposableEffect(c) { onDispose { c.flushWrites() } }
+    DisposableEffect(c) { onDispose { c.disposeCamera(); c.flushWrites() } }
     // The paired server's status every 30 s while the app is on screen and not streaming (it used to be read once).
     LaunchedEffect(c.pairing, c.combine, running) {
         c.resetBrbStatus()
