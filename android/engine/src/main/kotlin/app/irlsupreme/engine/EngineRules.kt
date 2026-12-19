@@ -157,3 +157,13 @@ internal class SceneMute {
         return manual || privacy
     }
 }
+
+/** Opaque, single-use revision shared with the moderator page. Access under StreamEngine's scene lock. */
+data class SceneControl(val revision: String = java.util.UUID.randomUUID().toString(), val privacyLocked: Boolean = false) {
+    // Moving between cards (including an automatic Ending card) must not hand control back to a mod.
+    fun local(scene: Scene) = SceneControl(privacyLocked = scene == Scene.PRIVACY || privacyLocked && scene != Scene.LIVE)
+
+    /** Chat has no poll revision. Neither chat nor a delayed poll can release local Privacy. */
+    fun moderator(expected: String?): SceneControl? =
+        if (privacyLocked || expected != null && expected != revision) null else SceneControl()
+}

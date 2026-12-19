@@ -25,16 +25,16 @@ import (
 //
 //	GET  /v1/remote          (paired) the remote's path, creating its secret if needed
 //	POST /v1/remote/reset    (paired) a new secret: old links stop working
-//	POST /v1/remote/poll     (paired) {"live","scene","mic","scenes"} in, {"commands":[{"id","scene"} or {"id","action"}]} out
+//	POST /v1/remote/poll     (paired) {"stream","revision","live","scene","mic","scenes","sceneAck","sceneApplied"} in, {"commands":[{"id","scene"} or {"id","action"}]} out
 //	GET  /remote/{secret}         the page
 //	GET  /remote/{secret}/status  {"online","live","scene","mic","air","scenes"}
-//	POST /remote/{secret}/scene   {"scene":"BRB"}
+//	POST /remote/{secret}/scene   {"scene":"BRB","revision":"…"}
 //	POST /remote/{secret}/skip    (no body) skip the viewer TTS message being read; 409 unless the phone is online and live
 //	POST /remote/{secret}/raid    {"channel":"somestreamer"} raid that channel; 409 unless the phone is online and live
 //	POST /remote/{secret}/unraid  (no body) cancel the raid counting down; 409 unless the phone is online and live
 //	POST /remote/{secret}/end     (no body) end the stream on the server; 409 (with the reason) when it isn't allowed
 //
-// A scene command reaches the phone as {"id":1,"scene":"BRB"}, exactly as before skips existed; a skip as
+// Scenes require a matching stream and scene revision. The phone echoes the receipt after applying. A skip arrives as
 // {"id":2,"action":"skip"}, with no scene, which phones that predate it ignore (they drop commands without one).
 // "scenes" are the streamer's own scenes the phone reports ([{"id":"CUSTOM_1","name":"Lunch"}]), so the page can
 // offer a button for each; an older phone sends none and the page shows the built-in five. A raid reaches the phone as
@@ -54,13 +54,15 @@ import (
 // It is dropped instead if the phone polls while not live, or a new stream has been set up meanwhile: it is for the
 // stream the mod ended, never the next one. Phones that predate it ignore it.
 type remote struct {
-	dir     string
-	mu      sync.Mutex
-	pending []remoteCmd
-	nextID  int
-	status  remoteStatus
-	seen    time.Time // last poll from the phone
-	keeper  func() string
+	dir       string
+	mu        sync.Mutex
+	pending   []remoteCmd // one-shot actions only
+	pick      *remoteCmd  // latest scene intent; independent of the action queue
+	pickState string
+	nextID    int
+	status    remoteStatus
+	seen      time.Time // last poll from the phone
+	keeper    func() string
 	// modsCanEnd: the streamer's "mods can end the stream" setting, as the phone last reported it (modsFile); nil =
 	// never reported (an older app). Read from disk on first use.
 	modsCanEnd *bool
@@ -71,11 +73,14 @@ type remote struct {
 }
 
 type remoteCmd struct {
-	ID      int       `json:"id"`
-	Scene   string    `json:"scene,omitempty"`   // a scene pick; always set on those
-	Action  string    `json:"action,omitempty"`  // remoteSkip, remoteRaid or remoteUnraid; Scene is then empty
-	Channel string    `json:"channel,omitempty"` // with remoteRaid: the login to raid
-	at      time.Time // dropped if the phone hasn't collected it within remoteCmdTTL
+	ID       int       `json:"id"`
+	Stream   string    `json:"stream,omitempty"`
+	Revision string    `json:"revision,omitempty"`
+	Receipt  string    `json:"receipt,omitempty"`
+	Scene    string    `json:"scene,omitempty"`   // a scene pick; always set on those
+	Action   string    `json:"action,omitempty"`  // remoteSkip, remoteRaid or remoteUnraid; Scene is then empty
+	Channel  string    `json:"channel,omitempty"` // with remoteRaid: the login to raid
+	at       time.Time // dropped if the phone hasn't collected it within remoteCmdTTL
 }
 
 // remoteSkip is a mod skipping the viewer TTS message the phone is reading; remoteRaid and remoteUnraid start and
@@ -103,11 +108,16 @@ func raidChannel(in string) string {
 }
 
 type remoteStatus struct {
-	Live   bool          `json:"live"`
-	Scene  string        `json:"scene"`
-	Mic    bool          `json:"mic"`
-	Scenes []remoteScene `json:"scenes,omitempty"`
-	Raid   string        `json:"raid,omitempty"` // how the streamer's raid is going, in words; empty without one
+	Stream        string        `json:"stream"`
+	Revision      string        `json:"revision"`
+	PrivacyLocked bool          `json:"privacyLocked"`
+	SceneAck      string        `json:"sceneAck"`
+	SceneApplied  bool          `json:"sceneApplied"`
+	Live          bool          `json:"live"`
+	Scene         string        `json:"scene"`
+	Mic           bool          `json:"mic"`
+	Scenes        []remoteScene `json:"scenes,omitempty"`
+	Raid          string        `json:"raid,omitempty"` // how the streamer's raid is going, in words; empty without one
 	// ModsCanEnd: the streamer lets mods end the stream (End stream on this page, !end in chat); absent from older apps.
 	ModsCanEnd *bool `json:"modsCanEnd,omitempty"`
 }
@@ -209,6 +219,7 @@ func (rm *remote) routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.Ha
 		}
 		rm.mu.Lock()
 		rm.pending = nil
+		rm.pick, rm.pickState = nil, ""
 		rm.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]string{"path": "/remote/" + s})
 	}))
@@ -251,14 +262,19 @@ func (rm *remote) routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.Ha
 			return
 		}
 		var body struct {
-			Scene string `json:"scene"`
+			Scene    string `json:"scene"`
+			Revision string `json:"revision"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil || !remoteScenes[body.Scene] {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown scene"})
 			return
 		}
-		rm.add(body.Scene, time.Now())
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		receipt := rm.add(body.Scene, body.Revision, time.Now())
+		if receipt == "" {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "scene unavailable or changed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "receipt": receipt})
 	})
 	mux.HandleFunc("POST /remote/{secret}/skip", func(w http.ResponseWriter, r *http.Request) {
 		if !rm.valid(r.PathValue("secret")) {
@@ -399,11 +415,45 @@ func (rm *remote) end(now time.Time) (int, string) {
 	return http.StatusOK, ""
 }
 
-// add queues a mod's pick; the newest few are kept.
-func (rm *remote) add(scene string, now time.Time) {
+// add binds a button press to the exact scene the page last saw. Never expose the stream
+// name to the browser. A new pick supersedes any older uncollected pick.
+func (rm *remote) add(scene, revision string, now time.Time) string {
+	stream := readStreamID(rm.dir)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	rm.queue(remoteCmd{Scene: scene}, now)
+	if !rm.liveLocked(now) || stream == "" || stream != rm.status.Stream ||
+		revision == "" || revision != rm.status.Revision || rm.status.PrivacyLocked {
+		return ""
+	}
+	rm.nextID++
+	rm.pick = &remoteCmd{ID: rm.nextID, Scene: scene, Stream: stream, Revision: revision, Receipt: rand.Text(), at: now}
+	rm.pickState = "queued"
+	return rm.pick.Receipt
+}
+
+// Keep the original deadline even when the phone polls repeatedly. A receipt is unique
+// across server restarts. Only an acknowledgement for this pick can confirm application.
+func (rm *remote) pollSceneLocked(st remoteStatus, now time.Time) *remoteCmd {
+	c := rm.pick
+	if c == nil || rm.pickState != "queued" {
+		return nil
+	}
+	switch {
+	case !st.Live || st.Stream != c.Stream:
+		rm.pickState = "superseded"
+	case st.SceneAck == c.Receipt:
+		rm.pickState = "rejected"
+		if st.SceneApplied {
+			rm.pickState = "applied"
+		}
+	case st.Revision != c.Revision || st.PrivacyLocked:
+		rm.pickState = "superseded"
+	case now.Sub(c.at) > remoteCmdTTL:
+		rm.pickState = "expired"
+	default:
+		return c
+	}
+	return nil
 }
 
 // skip queues a mod's skip of the TTS message being read, only while the phone is online and live (a skip saved for
@@ -449,6 +499,10 @@ func (rm *remote) poll(st remoteStatus, now time.Time) []remoteCmd {
 	stream := readStreamID(rm.dir) // a file read: outside the lock
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+	// A late poll from a previous broadcast must not drain the current queue or replace its status.
+	if st.Stream != "" && st.Stream != stream {
+		return []remoteCmd{}
+	}
 	if st.ModsCanEnd != nil {
 		rm.modsLocked()
 		if rm.modsCanEnd == nil || *rm.modsCanEnd != *st.ModsCanEnd {
@@ -459,8 +513,15 @@ func (rm *remote) poll(st remoteStatus, now time.Time) []remoteCmd {
 			}
 		}
 	}
+	// A skip or raid belongs to the phone session that was live when it was queued.
+	if !st.Live || st.Stream != rm.status.Stream {
+		rm.pending = nil
+	}
 	rm.status, rm.seen = st, now
 	out := []remoteCmd{}
+	if c := rm.pollSceneLocked(st, now); c != nil {
+		out = append(out, *c)
+	}
 	for _, c := range rm.pending {
 		if now.Sub(c.at) <= remoteCmdTTL {
 			out = append(out, c)
@@ -494,7 +555,15 @@ func (rm *remote) snapshot(now time.Time) map[string]any {
 		raid = rm.status.Raid
 	}
 	canEnd, _ := rm.canEndLocked(now)
-	return map[string]any{"online": online, "live": online && rm.status.Live, "scene": rm.status.Scene, "mic": rm.status.Mic, "air": air, "scenes": scenes, "raid": raid,
+	scene, state := "", ""
+	if c := rm.pick; c != nil && c.Stream == rm.status.Stream {
+		scene, state = c.Scene, rm.pickState
+		if state == "queued" && now.Sub(c.at) > remoteCmdTTL {
+			state = "expired"
+		}
+	}
+	return map[string]any{"revision": rm.status.Revision, "privacyLocked": rm.status.PrivacyLocked,
+		"scenePick": scene, "sceneResult": state, "online": online, "live": online && rm.status.Live, "scene": rm.status.Scene, "mic": rm.status.Mic, "air": air, "scenes": scenes, "raid": raid,
 		"canEnd": canEnd && onAir(air)}
 }
 
@@ -533,6 +602,7 @@ h2{font-size:16px;margin:24px 0 8px}#raidst{color:var(--accent);margin:0 0 8px;m
 <button data-s="BRB">BRB</button><button data-s="PRIVACY">Privacy (mic off)</button>
 <button data-s="STARTING_SOON">Starting soon</button><button data-s="ENDING">Ending</button>
 </div><div class="grid" id="own"></div>
+<p id="delivery" role="status"></p>
 <button id="skip" class="sec" data-a="skip">Skip TTS</button>
 <h2>Raid</h2><p id="raidst"></p>
 <div class="row"><input id="ch" placeholder="Channel name" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40"><button id="raid" data-a="raid">Raid</button></div>
@@ -543,29 +613,34 @@ h2{font-size:16px;margin:24px 0 8px}#raidst{color:var(--accent);margin:0 0 8px;m
 <p id="msg"></p></main>
 <script>
 var base=location.pathname.replace(/\/$/,''),names={LIVE:'Camera',BRB:'BRB',PRIVACY:'Privacy',STARTING_SOON:'Starting soon',ENDING:'Ending'};
-var own={},ownKey='',grid=document.getElementById('own'),st=document.getElementById('st'),msg=document.getElementById('msg');
+var revision="",delivery=document.getElementById('delivery'),own={},ownKey='',grid=document.getElementById('own'),st=document.getElementById('st'),msg=document.getElementById('msg');
 function nameOf(id){return names[id]||own[id]||id}
 function send(b){var a=b.dataset.a,ch=document.getElementById('ch').value.trim();
 if(a==='raid'&&!ch){msg.textContent='Type the channel to raid first.';return}
 msg.textContent='Sending…';
-var path=a==='skip'?'/skip':a==='raid'?'/raid':a==='unraid'?'/unraid':'/scene',body=a==='raid'?{channel:ch}:a?{}:{scene:b.dataset.s};
+var path=a==='skip'?'/skip':a==='raid'?'/raid':a==='unraid'?'/unraid':'/scene',body=a==='raid'?{channel:ch}:a?{}:{scene:b.dataset.s,revision:revision};
 var what=a==='skip'?'skip the TTS message':a==='raid'?'raid '+ch:a==='unraid'?'cancel the raid':nameOf(b.dataset.s);
 fetch(base+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-.then(function(r){if(r.status===404){gone();return}msg.textContent=r.ok?'Sent: '+what+'. It takes a couple of seconds.':r.status===409?'The streamer isn\'t live.':r.status===400&&a==='raid'?'That isn\'t a Twitch channel name.':'Didn\'t work. Reload the page.'})
+.then(function(r){if(r.status===404){gone();return}if(!a){if(!r.ok){msg.textContent='Scene unavailable or changed. Check the current scene.';return}
+msg.textContent='';delivery.textContent='Queued · '+what;poll();return}
+msg.textContent=r.ok?'Sent: '+what+'. It takes a couple of seconds.':r.status===409?'The streamer isn\'t live.':r.status===400&&a==='raid'?'That isn\'t a Twitch channel name.':'Didn\'t work. Reload the page.'})
 .catch(function(){msg.textContent='Can\'t reach the server.'})}
 function render(list){list=list||[];var k=JSON.stringify(list);if(k===ownKey)return;ownKey=k;own={};grid.textContent='';
 list.forEach(function(x){own[x.id]=x.name;var b=document.createElement('button');b.dataset.s=x.id;b.textContent=x.name;b.onclick=function(){send(b)};grid.appendChild(b)})}
-function show(s){render(s.scenes);var on=s.online&&s.live;
+function show(s){render(s.scenes);var on=s.online&&s.live;revision=s.revision;
+var label={queued:'Queued',applied:'Applied on phone',expired:'Expired without confirmation',rejected:'Declined by phone',superseded:'Superseded'};
+delivery.textContent=s.scenePick?nameOf(s.scenePick)+' · '+label[s.sceneResult]:'';
+if(on&&(!revision||s.privacyLocked))delivery.textContent=s.privacyLocked?'Privacy locked on phone':'Update the phone to control scenes';
 var held=s.air==='slate'||s.air==='weak',screen=s.air==='weak'?'Weak signal':'BRB';
 st.textContent=!s.online?(held?'Viewers see the '+screen+' screen. The streamer\'s phone is reconnecting; scene buttons come back when it does.':s.air==='error'?'The stream\'s output has a problem, and the streamer\'s phone isn\'t connected.':'The streamer isn\'t live (or their phone can\'t reach the server).')
 :s.air==='weak'?'Live · viewers see the Weak signal screen until the connection steadies'
 :'Live · viewers see '+nameOf(s.scene)+(s.mic?'':' · mic off');
-document.querySelectorAll('button:not(.end)').forEach(function(b){b.disabled=!on;b.classList.toggle('on',on&&b.dataset.s===s.scene)});
+document.querySelectorAll('button:not(.end)').forEach(function(b){b.disabled=!on||!!b.dataset.s&&(!revision||s.privacyLocked);b.classList.toggle('on',on&&b.dataset.s===s.scene)});
 endbox.hidden=!s.canEnd;if(!s.canEnd)askEnd(false);
 var raid=s.raid||'';document.getElementById('raidst').textContent=raid;document.getElementById('unraid').hidden=!/^(Raiding|Starting)/.test(raid)}
-var timer,dead=false,GONE='This remote link doesn\'t work any more. Ask the streamer for a new one.';
+var timer,lastPoll=0,dead=false,GONE='This remote link doesn\'t work any more. Ask the streamer for a new one.';
 function gone(){dead=true;clearInterval(timer);st.textContent=GONE;msg.textContent='';document.querySelectorAll('button,input').forEach(function(b){b.disabled=true})}
-function poll(){if(dead)return;fetch(base+'/status',{cache:'no-store'}).then(function(r){if(r.status===404){gone();return null}return r.json()}).then(function(s){if(s&&!dead)show(s)}).catch(function(){if(!dead)st.textContent='Can\'t reach the server.'})}
+function poll(){if(dead)return;var seq=++lastPoll;fetch(base+'/status',{cache:'no-store'}).then(function(r){if(r.status===404){gone();return null}return r.json()}).then(function(s){if(s&&!dead&&seq===lastPoll)show(s)}).catch(function(){if(!dead&&seq===lastPoll)st.textContent='Can\'t reach the server.'})}
 document.querySelectorAll('button:not(.end)').forEach(function(b){b.onclick=function(){send(b)}});
 var endbox=document.getElementById('endbox'),endb=document.getElementById('end'),endask=document.getElementById('endask');
 function askEnd(on){endb.hidden=on;endask.hidden=!on}

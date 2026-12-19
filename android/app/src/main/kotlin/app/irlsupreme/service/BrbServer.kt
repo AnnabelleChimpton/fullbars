@@ -1,6 +1,7 @@
 package app.irlsupreme.service
 
 import androidx.core.content.edit
+import app.irlsupreme.engine.SceneControl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -232,14 +233,16 @@ class BrbClient(private val pairing: BrbPairing) {
      * Tells the server what viewers see and collects the mods' picks since the last poll (scene names). [own] are the
      * streamer's own scenes, (enum name, name as shown), so the remote can offer them. Blocking.
      */
-    fun pollRemote(
+    internal fun pollRemote(
         live: Boolean, scene: String, micOn: Boolean, own: List<Pair<String, String>> = emptyList(), raid: String = "",
-        modsCanEnd: Boolean = true,
+        modsCanEnd: Boolean, stream: String, control: SceneControl, ack: SceneAck?,
     ): List<RemoteCommand> {
         val scenes = org.json.JSONArray().apply { own.forEach { (id, name) -> put(JSONObject().put("id", id).put("name", name)) } }
         // modsCanEnd: the server offers mods End stream on the remote only when the streamer allows it.
         val body = JSONObject().put("live", live).put("scene", scene).put("mic", micOn).put("scenes", scenes).put("raid", raid)
             .put("modsCanEnd", modsCanEnd)
+            .put("stream", stream).put("revision", control.revision).put("privacyLocked", control.privacyLocked)
+            .put("sceneAck", ack?.receipt).put("sceneApplied", ack?.applied)
             .toString().toRequestBody("application/json".toMediaType())
         val cmds = call(Request.Builder().url("$base/v1/remote/poll").post(body)).optJSONArray("commands") ?: return emptyList()
         return (0 until cmds.length()).mapNotNull { cmds.optJSONObject(it)?.let(RemoteCommand::of) }
@@ -460,7 +463,7 @@ object PendingPairing {
  * raid started or cancelled (`{"action":"raid","channel":"name"}`, `{"action":"unraid"}`).
  */
 sealed interface RemoteCommand {
-    data class Scene(val name: String) : RemoteCommand
+    data class Scene(val name: String, val stream: String, val revision: String, val receipt: String) : RemoteCommand
     data object SkipTts : RemoteCommand
     data class Raid(val login: String) : RemoteCommand
     data object Unraid : RemoteCommand
@@ -474,7 +477,9 @@ sealed interface RemoteCommand {
             o.optString("action") == "raid" -> o.optString("channel").lowercase().takeIf { LOGIN.matches(it) }?.let { Raid(it) }
             o.optString("action") == "unraid" -> Unraid
             o.optString("action") == "end" -> End
-            o.optString("scene").isNotEmpty() -> Scene(o.optString("scene"))
+            // Older servers cannot prove which broadcast and scene this pick belongs to.
+            listOf("scene", "stream", "revision", "receipt").all { (o.opt(it) as? String)?.isNotBlank() == true } ->
+                Scene(o.getString("scene"), o.getString("stream"), o.getString("revision"), o.getString("receipt"))
             else -> null
         }
 

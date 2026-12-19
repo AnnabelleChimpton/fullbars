@@ -53,6 +53,51 @@ class SrtlaCoreTest {
         out.clear()
     }
 
+    private fun beginRejoin() {
+        register(3)
+        now += 5_001
+        core.tick(now, out)
+        out.clear()
+        feed(0, Packets.regNgp())
+        val id = out.ofType(Srtla.TYPE_REG1).single().second.copyOfRange(2, 258)
+        for (i in 128 until 256) id[i] = 0x66
+        feed(0, Packets.reg2(id))
+        assertTrue(core.isGroupRegistered)
+        assertEquals(3, out.ofType(Srtla.TYPE_REG2).size)
+    }
+
+    @Test
+    fun delayedUnknownGroupDuringRejoin() {
+        beginRejoin()
+        feed(1, Packets.regNgp())
+        repeat(3) { feed(it, Packets.reg3()) }
+        assertEquals(3, core.stats(now).connectedLinks, "new registration survives delayed NGP")
+    }
+
+    @Test
+    fun `delayed rejection after first join does not evict the live path`() {
+        beginRejoin()
+        feed(0, Packets.reg3())
+        feed(0, Packets.regNgp())
+        assertEquals(1, core.stats(now).connectedLinks)
+    }
+
+    @Test
+    fun `lost joins retry and a real second restart can replace the fresh group`() {
+        beginRejoin()
+        out.clear()
+        now += 500
+        feed(1, Packets.regNgp())
+        core.tick(now, out)
+        assertEquals(3, out.ofType(Srtla.TYPE_REG2).size)
+        now += 1_500
+        feed(2, Packets.regNgp())
+        feed(1, Packets.reg3())
+        assertFalse(core.isGroupRegistered)
+        assertEquals(0, core.stats(now).connectedLinks)
+        assertEquals(listOf(2), out.ofType(Srtla.TYPE_REG1).map { it.first })
+    }
+
     @Test
     fun `registration REG1 then REG2 broadcast then REG3 connects every link`() {
         register(3)

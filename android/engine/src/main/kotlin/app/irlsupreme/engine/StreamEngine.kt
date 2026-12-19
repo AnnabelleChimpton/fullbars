@@ -175,7 +175,10 @@ class StreamEngine(private val context: Context) {
     @Synchronized
     fun start(config: StreamConfig): Boolean {
         if (compositor != null) return true
-        mute = SceneMute()
+        synchronized(sceneLock) {
+            mute = SceneMute()
+            sceneControl = SceneControl()
+        }
         waitingForKeyframe = false
         // The cards and alerts are drawn in the bundled faces; cheap after the first call, and never Roboto on stream.
         app.irlsupreme.engine.video.BrandType.load(context)
@@ -553,14 +556,30 @@ class StreamEngine(private val context: Context) {
     private val sceneLock = Any()
     private var mute = SceneMute()
 
-    fun setScene(scene: Scene) = synchronized(sceneLock) {
-        val comp = compositor ?: return@synchronized
+    private var sceneControl = SceneControl()
+
+    fun sceneSnapshot() = synchronized(sceneLock) { (compositor?.scene ?: Scene.LIVE) to sceneControl }
+
+    fun setScene(scene: Scene) {
+        synchronized(sceneLock) { changeScene(scene, sceneControl.local(scene)) }
+    }
+
+    /** Compare and consume the poll revision atomically with the actual scene and mute change. */
+    fun setModeratorScene(scene: Scene, expected: String? = null): Boolean = synchronized(sceneLock) {
+        if (!running) return@synchronized false
+        changeScene(scene, sceneControl.moderator(expected) ?: return@synchronized false)
+    }
+
+    private fun changeScene(scene: Scene, next: SceneControl): Boolean {
+        val comp = compositor ?: return false
+        sceneControl = next
         val muted = mute.enter(scene)
         if (muted) applyMute(true)
         comp.scene = scene
         if (!muted) applyMute(false)
         updateSlateAudio()
         publish()
+        return true
     }
 
     fun restartCamera() = compositor?.restartCamera()

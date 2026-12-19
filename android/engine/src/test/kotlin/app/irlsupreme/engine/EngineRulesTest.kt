@@ -9,6 +9,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EngineRulesTest {
+    @Test fun onlyLocalLiveReleasesLocalPrivacy() {
+        val before = SceneControl()
+        val locked = before.local(Scene.PRIVACY)
+        for (state in listOf(locked, locked.local(Scene.BRB), locked.local(Scene.ENDING))) {
+            assertNull(state.moderator(null)) // chat, including a custom scene
+            assertNull(state.moderator(before.revision)) // in-flight Live
+            assertNull(state.moderator(state.revision))
+        }
+        val released = locked.local(Scene.LIVE)
+        assertNull(released.moderator(before.revision))
+        assertFalse(released.privacyLocked)
+        assertTrue(released.moderator(null) != null)
+    }
+
+    @Test fun sceneRevisionsCannotBeReused() {
+        val initial = SceneControl()
+        val next = checkNotNull(initial.moderator(initial.revision))
+        assertNull(next.moderator(initial.revision))
+        assertNull(initial.local(Scene.BRB).moderator(initial.revision))
+        assertTrue(next.moderator(next.revision) != null)
+    }
+
     @Test fun sixtyFpsOnlyForThePhoneCameraAndOnlyWhereItRuns() {
         var asked = 0
         val yes = { _: Int -> asked++; true }

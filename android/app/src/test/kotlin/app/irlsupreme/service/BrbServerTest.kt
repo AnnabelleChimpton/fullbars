@@ -1,5 +1,6 @@
 package app.irlsupreme.service
 
+import app.irlsupreme.engine.SceneControl
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import okhttp3.tls.HandshakeCertificates
@@ -118,11 +119,45 @@ class BrbServerTest {
         assertEquals(0, server.requestCount)
     }
 
+    @Test fun scenePollCarriesScopeAndRepeatsAcknowledgement() {
+        val cert = HeldCertificate.Builder().commonName("brb").build()
+        serve(cert)
+        val client = BrbClient(BrbPairing(server.hostName, server.port, token, pinOf(cert), null))
+        val delivery = SceneDelivery("current")
+        var control = SceneControl("before")
+        var changes = 0
+        repeat(3) { i ->
+            server.enqueue(MockResponse.Builder().body(
+                """{"commands":[{"scene":"PRIVACY","stream":"current","revision":"before","receipt":"one"}]}"""
+            ).build())
+            val cmd = client.pollRemote(true, "LIVE", true, modsCanEnd = false, stream = "current",
+                control = control, ack = delivery.ack).single() as RemoteCommand.Scene
+            val sent = JSONObject(server.takeRequest().body!!.utf8())
+            assertEquals("current", sent.getString("stream"))
+            assertEquals(control.revision, sent.getString("revision"))
+            if (i > 0) {
+                assertEquals("one", sent.getString("sceneAck"))
+                assertTrue(sent.getBoolean("sceneApplied"))
+            }
+            delivery.receive(cmd) {
+                changes++
+                control = checkNotNull(control.moderator(cmd.revision))
+                true
+            }
+        }
+        assertEquals(1, changes)
+        delivery.receive(RemoteCommand.Scene("LIVE", "old", "before", "two")) { error("old stream applied") }
+        assertEquals(SceneAck("one", true), delivery.ack)
+        delivery.receive(RemoteCommand.Scene("LIVE", "current", "before", "three")) { false }
+        assertEquals(SceneAck("three", false), delivery.ack)
+    }
+
     // --- what mods send ---------------------------------------------------------------------------------------------
 
     @Test fun `the mod remote's commands, and nothing this app doesn't know`() {
         fun of(json: String) = RemoteCommand.of(JSONObject(json))
-        assertEquals(RemoteCommand.Scene("BRB"), of("""{"id":1,"scene":"BRB"}"""))
+        assertNull(of("""{"id":1,"scene":"BRB"}"""))
+        assertNull(of("""{"scene":"LIVE","stream":"s","receipt":"one","revision":null}"""))
         assertEquals(RemoteCommand.SkipTts, of("""{"id":2,"action":"skip"}"""))
         assertEquals(RemoteCommand.Unraid, of("""{"id":3,"action":"unraid"}"""))
         assertEquals(RemoteCommand.Raid("some_streamer"), of("""{"id":4,"action":"raid","channel":"Some_Streamer"}"""))

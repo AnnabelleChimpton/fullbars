@@ -5,22 +5,19 @@ import app.irlsupreme.engine.StreamEngine
 import app.irlsupreme.twitch.ChatCommand
 import app.irlsupreme.twitch.ChatConnectionState
 
-/** One instance per stream. Chat and the remote share scene semantics. */
+/** One instance per stream. Chat and the remote use the same engine scene lock. */
 internal class ModeratorCommands(
     private val engine: StreamEngine,
     private val cameras: CameraConnections,
     private val endAfterReply: () -> Unit,
 ) {
-    /** Applies a mod command (chat or the mod remote; any thread); returns a short acknowledgement for chat (null = none). */
+    /** Applies a chat command (any thread); returns a short acknowledgement for chat (null = none). */
     fun apply(command: ChatCommand): String? = when (command) {
-        ChatCommand.Brb -> { engine.setScene(Scene.BRB); "BRB card on" }
-        ChatCommand.Live -> {
-            engine.setScene(Scene.LIVE)
-            ModReplies.backLive(micStillOff = engine.state.value.micMuted)
-        }
-        ChatCommand.Privacy -> { engine.setScene(Scene.PRIVACY); "Privacy on: Privacy card, mic off" }
-        ChatCommand.StartingSoon -> { engine.setScene(Scene.STARTING_SOON); "Starting soon card on" }
-        ChatCommand.Ending -> { engine.setScene(Scene.ENDING); "Ending card on" }
+        ChatCommand.Brb -> showScene(Scene.BRB)
+        ChatCommand.Live -> showScene(Scene.LIVE)
+        ChatCommand.Privacy -> showScene(Scene.PRIVACY)
+        ChatCommand.StartingSoon -> showScene(Scene.STARTING_SOON)
+        ChatCommand.Ending -> showScene(Scene.ENDING)
         // The raid's own replies come once Twitch answers (runRaids).
         is ChatCommand.Raid -> { RaidState.request(RaidRequest.StartByLogin(command.login)); null }
         ChatCommand.Unraid -> {
@@ -38,10 +35,16 @@ internal class ModeratorCommands(
         ChatCommand.Skip -> if (TtsQueue.now.value != null) { TtsQueue.skip(); "TTS skipped" } else null
     }
 
-    /** Shows [scene] for a mod (`!scene`, the mod remote): a built-in as its own command does, your own scenes directly. */
-    fun showScene(scene: Scene): String? = ModScenes.command(scene)?.let { apply(it) } ?: run {
-        engine.setScene(scene)
-        ModReplies.sceneOn(SceneNames.name(scene))
+    private fun showScene(scene: Scene): String {
+        if (!engine.setModeratorScene(scene)) return "Scene unchanged. Only the streamer can release Privacy."
+        return when (ModScenes.command(scene)) {
+            ChatCommand.Live -> ModReplies.backLive(micStillOff = engine.state.value.micMuted)
+            ChatCommand.Brb -> "BRB card on"
+            ChatCommand.Privacy -> "Privacy on: Privacy card, mic off"
+            ChatCommand.StartingSoon -> "Starting soon card on"
+            ChatCommand.Ending -> "Ending card on"
+            else -> ModReplies.sceneOn(SceneNames.name(scene))
+        }
     }
 }
 

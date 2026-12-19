@@ -112,17 +112,27 @@ internal class BondedSession(
      * The mod remote: while live through the paired BRB server, every 2 s tell it what viewers see and apply the
      * scenes mods picked there, exactly like their chat commands.
      */
-    fun startRemote(commands: ModeratorCommands, endRemotely: () -> Unit) {
+    fun startRemote(streamId: String, endRemotely: () -> Unit) {
         remoteJob?.cancel()
         remoteJob = scope.launch {
             val pairing = BrbPairingStore(SecretStore(ctx)).load() ?: return@launch
             val client = brbClient(pairing)
+            val prefix = "live/${pairing.publishId}-"
+            if (!streamId.startsWith(prefix)) return@launch
+            val stream = streamId.removePrefix(prefix).ifBlank { return@launch }
+            val delivery = SceneDelivery(stream)
             while (isActive) {
                 val st = engine.state.value
                 // Your own scenes go up with their names, so the remote shows a button for each.
                 val own = SceneNames.created.map { (scene, name) -> scene.name to name }
                 val raid = raidLineForRemote(RaidState.phase.value, System.currentTimeMillis())
-                runCatching { client.pollRemote(st.running, st.scene.name, !st.micMuted, own, raid, ModSettings.canEnd(ctx)) }.getOrNull()?.forEach { cmd ->
+                val (scene, control) = engine.sceneSnapshot()
+                runCatching {
+                    client.pollRemote(
+                        st.running && !st.preview, scene.name, !st.micMuted, own, raid, ModSettings.canEnd(ctx),
+                        stream, control, delivery.ack,
+                    )
+                }.getOrNull()?.forEach { cmd ->
                     if (!isActive) return@launch
                     when (cmd) {
                         is RemoteCommand.Raid -> if (ModSettings.canRaid(ctx)) {
@@ -145,12 +155,9 @@ internal class BondedSession(
                             Log.i(TAG, "mod remote: skip TTS")
                             TtsQueue.skip()
                         }
-                        is RemoteCommand.Scene -> {
-                            val scene = ModScenes.fromRemote(cmd.name, SceneNames.created)
-                            if (scene != null) {
-                                Log.i(TAG, "mod remote: ${SceneNames.logName(scene)}")
-                                commands.showScene(scene)
-                            }
+                        is RemoteCommand.Scene -> delivery.receive(cmd) {
+                            val selected = ModScenes.fromRemote(cmd.name, SceneNames.created)
+                            selected != null && engine.setModeratorScene(selected, cmd.revision)
                         }
                     }
                 }
@@ -171,5 +178,18 @@ internal class BondedSession(
         const val TAG = "Engine"
         /** A keyframe poll gives up after this: the next one is due soon anyway. */
         private const val KEYFRAME_POLL_TIMEOUT_MS = 1_500L
+    }
+}
+
+internal data class SceneAck(val receipt: String, val applied: Boolean)
+
+/** One serial poller per broadcast. Repeat the latest ack even when the request or response was lost. */
+internal class SceneDelivery(private val stream: String) {
+    var ack: SceneAck? = null
+        private set
+
+    fun receive(cmd: RemoteCommand.Scene, apply: () -> Boolean) {
+        if (stream != cmd.stream || ack?.receipt == cmd.receipt) return
+        ack = SceneAck(cmd.receipt, apply())
     }
 }

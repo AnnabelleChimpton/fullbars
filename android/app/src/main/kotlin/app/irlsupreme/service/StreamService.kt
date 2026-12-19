@@ -223,7 +223,7 @@ class StreamService : Service() {
         val commands = ModeratorCommands(engine, cameras) { main.postDelayed(modEnd, 1_500) }
         if (target is OutputTarget.Bonded) {
             val remoteEnd = lifecycle.forCurrentStream { stopAndForget(EndReason.REMOTE) }
-            bond.startRemote(commands) { main.post(remoteEnd) }
+            bond.startRemote(target.streamId) { main.post(remoteEnd) }
         }
         if (ExternalCamera.kind(this) == ExternalCamera.Kind.POCKET) cameras.startPocket()
         if (broadcasterId != null) {

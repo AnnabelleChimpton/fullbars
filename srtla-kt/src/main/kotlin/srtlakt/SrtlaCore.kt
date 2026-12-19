@@ -201,6 +201,7 @@ class SrtlaCore(
     private val linkList = ArrayList<LinkState>()
 
     private var groupRegistered = false
+    private var joinGraceUntilMs = LinkState.NEVER
     private var reg1LinkId: Int? = null
     private var reg1SentMs = LinkState.NEVER
     private var reg1Cursor = 0
@@ -771,6 +772,9 @@ class SrtlaCore(
         for (i in 0 until half) if (buf[2 + i] != srtlaId[i]) return // not an answer to our REG1
         buf.copyInto(srtlaId, 0, 2, 2 + Srtla.ID_LEN)
         groupRegistered = true
+        // NGP has no group ID. Old joins can still be in flight on other paths when REG2 wins.
+        // Give the new joins one bounded response window, independent of retries and NGP volume.
+        joinGraceUntilMs = nowMs + reg1TimeoutMs(link)
         reg1LinkId = null
         reg1Tried.clear()
         reg1Cursor = 0
@@ -799,6 +803,9 @@ class SrtlaCore(
     }
 
     private fun onRegNgp(link: LinkState, nowMs: Long, out: SrtlaOutput) {
+        // tick keeps retrying REG2 during this window. Even after the first REG3, a stale NGP
+        // must not evict a healthy path or put another joining path into backoff.
+        if (groupRegistered && nowMs < joinGraceUntilMs) return
         // Receiver doesn't know our group (e.g. it restarted, or forgot us during a long outage such as a tunnel —
         // every receiver we tested drops groups after ~10 s of silence). Only start over if nothing else is connected.
         if (linkList.any { it.phase == LinkPhase.CONNECTED }) {

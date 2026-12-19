@@ -82,8 +82,8 @@ func TestModRemote(t *testing.T) {
 	if _, st := call("GET", path+"/status", "", ""); field(st, "online") != false {
 		t.Fatalf("status before any poll: %s", st)
 	}
-	// A mod picks BRB; an unknown scene is refused.
-	if code, _ := call("POST", path+"/scene", "", `{"scene":"BRB"}`); code != 200 {
+	// Scene buttons require a live, scoped poll.
+	if code, _ := call("POST", path+"/scene", "", `{"scene":"BRB"}`); code != 409 {
 		t.Fatalf("scene: %d", code)
 	}
 	if code, _ := call("POST", path+"/scene", "", `{"scene":"EVIL"}`); code != 400 {
@@ -93,16 +93,28 @@ func TestModRemote(t *testing.T) {
 	if code, _ := call("POST", path+"/skip", "", ""); code != 409 {
 		t.Fatalf("skip while offline: %d", code)
 	}
-	// The phone collects the pick once, in the same JSON as before skips existed, and reports what viewers see.
-	_, polled := call("POST", "/v1/remote/poll", p.Token, `{"live":true,"scene":"LIVE","mic":true}`)
-	if polled != `{"commands":[{"id":1,"scene":"BRB"}]}`+"\n" {
+	// The page names the revision it saw, and the phone confirms the receipt on its next poll.
+	setStreamID(dir, "streamAAAAAAAA")
+	const live = `{"stream":"streamAAAAAAAA","revision":"r1","live":true,"scene":"LIVE","mic":true}`
+	call("POST", "/v1/remote/poll", p.Token, live)
+	if code, _ := call("POST", path+"/scene", "", `{"scene":"BRB","revision":"old"}`); code != 409 {
+		t.Fatalf("stale page: %d", code)
+	}
+	code, pick := call("POST", path+"/scene", "", `{"scene":"BRB","revision":"r1"}`)
+	receipt, _ := field(pick, "receipt").(string)
+	if code != 200 || receipt == "" {
+		t.Fatalf("pick: %s", pick)
+	}
+	_, polled := call("POST", "/v1/remote/poll", p.Token, live)
+	var reply struct{ Commands []remoteCmd }
+	if json.Unmarshal([]byte(polled), &reply) != nil || len(reply.Commands) != 1 || reply.Commands[0].Receipt != receipt || reply.Commands[0].Scene != "BRB" {
 		t.Fatalf("poll: %q", polled)
 	}
-	_, polled = call("POST", "/v1/remote/poll", p.Token, `{"live":true,"scene":"BRB","mic":true}`)
+	_, polled = call("POST", "/v1/remote/poll", p.Token, `{"stream":"streamAAAAAAAA","revision":"r2","sceneAck":"`+receipt+`","sceneApplied":true,"live":true,"scene":"BRB","mic":true}`)
 	if cmds, _ := field(polled, "commands").([]any); len(cmds) != 0 {
 		t.Fatalf("a command must be delivered once: %s", polled)
 	}
-	if _, st := call("GET", path+"/status", "", ""); field(st, "online") != true || field(st, "scene") != "BRB" {
+	if _, st := call("GET", path+"/status", "", ""); field(st, "online") != true || field(st, "scene") != "BRB" || field(st, "sceneResult") != "applied" {
 		t.Fatalf("status after poll: %s", st)
 	}
 
@@ -113,10 +125,10 @@ func TestModRemote(t *testing.T) {
 	if code, _ := call("POST", path+"/skip", "", strings.Repeat("x", 2048)); code != 400 {
 		t.Fatalf("oversized skip: %d", code)
 	}
-	if _, polled = call("POST", "/v1/remote/poll", p.Token, `{"live":true,"scene":"BRB","mic":true}`); polled != `{"commands":[{"id":2,"action":"skip"}]}`+"\n" {
+	if _, polled = call("POST", "/v1/remote/poll", p.Token, `{"stream":"streamAAAAAAAA","revision":"r2","live":true,"scene":"BRB","mic":true}`); polled != `{"commands":[{"id":2,"action":"skip"}]}`+"\n" {
 		t.Fatalf("skip poll: %q", polled)
 	}
-	if _, polled = call("POST", "/v1/remote/poll", p.Token, `{"live":true,"scene":"BRB","mic":true}`); polled != `{"commands":[]}`+"\n" {
+	if _, polled = call("POST", "/v1/remote/poll", p.Token, `{"stream":"streamAAAAAAAA","revision":"r2","live":true,"scene":"BRB","mic":true}`); polled != `{"commands":[]}`+"\n" {
 		t.Fatalf("a skip must be delivered once: %q", polled)
 	}
 	if !strings.Contains(string(page), ">Skip TTS</button>") {
@@ -143,7 +155,7 @@ func TestModRemote(t *testing.T) {
 }
 
 // A skip is only queued while the phone is online and live, is dropped like a pick if the phone doesn't collect it in
-// time, and shares the queue (ids, cap) with scene picks.
+// time, and shares the id sequence with scene picks.
 func TestModRemoteSkip(t *testing.T) {
 	rm := &remote{dir: t.TempDir()}
 	t0 := time.Unix(1000, 0)
@@ -159,20 +171,24 @@ func TestModRemoteSkip(t *testing.T) {
 		t.Fatal("the phone stopped polling: a skip must be refused")
 	}
 
-	// Queued and drained, beside a scene pick whose JSON is unchanged.
-	rm.add("BRB", t0)
+	// A skip is never replayed while awaiting a scene acknowledgement.
+	st := liveRemote(t, rm, t0)
+	rm.add("BRB", st.Revision, t0)
 	if !rm.skip(t0) {
 		t.Fatal("live: a skip must be queued")
 	}
-	got := rm.poll(remoteStatus{Live: true, Scene: "LIVE"}, t0)
-	b, _ := json.Marshal(got)
-	if string(b) != `[{"id":1,"scene":"BRB"},{"id":2,"action":"skip"}]` {
-		t.Fatalf("commands: %s", b)
+	got := rm.poll(st, t0)
+	if len(got) != 2 || got[0].Scene != "BRB" || got[0].ID != 1 || got[1].ID != 2 {
+		t.Fatalf("commands: %+v", got)
 	}
-	if len(got) != 2 || got[1].Action != remoteSkip || got[1].Scene != "" {
+	if got[1].Action != remoteSkip || got[1].Scene != "" {
 		t.Fatalf("skip: %+v", got)
 	}
-	if got := rm.poll(remoteStatus{Live: true}, t0); len(got) != 0 {
+	if retry := rm.poll(st, t0); len(retry) != 1 || retry[0].Scene != "BRB" {
+		t.Fatalf("retry: %+v", retry)
+	}
+	st.SceneAck, st.SceneApplied = got[0].Receipt, true
+	if got := rm.poll(st, t0); len(got) != 0 {
 		t.Fatalf("drained: %+v", got)
 	}
 
@@ -181,7 +197,7 @@ func TestModRemoteSkip(t *testing.T) {
 	if !rm.skip(t1) {
 		t.Fatal("still live: a skip must be queued")
 	}
-	if got := rm.poll(remoteStatus{Live: true}, t1.Add(remoteCmdTTL+time.Second)); len(got) != 0 {
+	if got := rm.poll(st, t1.Add(remoteCmdTTL+time.Second)); len(got) != 0 {
 		t.Fatalf("a stale skip must be dropped: %+v", got)
 	}
 
@@ -189,7 +205,7 @@ func TestModRemoteSkip(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		rm.skip(t1.Add(remoteCmdTTL + time.Second))
 	}
-	if got := rm.poll(remoteStatus{Live: true}, t1.Add(remoteCmdTTL+time.Second)); len(got) != remoteMaxCmds {
+	if got := rm.poll(st, t1.Add(remoteCmdTTL+time.Second)); len(got) != remoteMaxCmds {
 		t.Fatalf("expected at most %d, got %d", remoteMaxCmds, len(got))
 	}
 }
@@ -198,17 +214,22 @@ func TestModRemoteSkip(t *testing.T) {
 func TestModRemoteDropsStalePicks(t *testing.T) {
 	rm := &remote{dir: t.TempDir()}
 	t0 := time.Unix(1000, 0)
-	rm.add("BRB", t0)
-	rm.add("ENDING", t0.Add(25*time.Second))
-	got := rm.poll(remoteStatus{Live: true, Scene: "LIVE"}, t0.Add(40*time.Second))
-	if len(got) != 1 || got[0].Scene != "ENDING" {
-		t.Fatalf("expected only the fresh pick, got %+v", got)
+	st := liveRemote(t, rm, t0)
+	rm.add("BRB", st.Revision, t0)
+	if got := rm.poll(st, t0.Add(remoteCmdTTL+time.Second)); len(got) != 0 {
+		t.Fatalf("expired: %+v", got)
 	}
+	if rm.snapshot(t0.Add(time.Minute))["sceneResult"] != "expired" {
+		t.Fatal("missing expiry")
+	}
+	now := t0.Add(time.Minute)
+	rm.poll(st, now)
 	for i := 0; i < 8; i++ {
-		rm.add("BRB", t0)
+		rm.add("BRB", st.Revision, now)
 	}
-	if got := rm.poll(remoteStatus{}, t0); len(got) != remoteMaxCmds {
-		t.Fatalf("expected at most %d, got %d", remoteMaxCmds, len(got))
+	rm.add("ENDING", st.Revision, now)
+	if got := rm.poll(st, now); len(got) != 1 || got[0].Scene != "ENDING" {
+		t.Fatalf("latest pick: %+v", got)
 	}
 }
 
@@ -270,8 +291,9 @@ func TestModRemoteOwnScenes(t *testing.T) {
 			t.Fatalf("%s must be a scene mods can pick", id)
 		}
 	}
-	rm.add("CUSTOM_1", t0)
-	if cmds := rm.poll(remoteStatus{}, t0); len(cmds) != 1 || cmds[0].Scene != "CUSTOM_1" {
+	st := liveRemote(t, rm, t0)
+	rm.add("CUSTOM_1", st.Revision, t0)
+	if cmds := rm.poll(st, t0); len(cmds) != 1 || cmds[0].Scene != "CUSTOM_1" {
 		t.Fatalf("pick: %+v", cmds)
 	}
 	if !strings.Contains(remotePage, `id="own"`) || !strings.Contains(remotePage, "textContent=x.name") {
@@ -433,9 +455,11 @@ func TestModRemoteEndReachesOnlyTheEndedStream(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(dir, modEndedFile)); !strings.HasPrefix(string(b), "streamAAAAAAAA\n") {
 		t.Fatalf("the mark must name the stream: %q", b)
 	}
+	rm.mu.Lock()
 	for i := 0; i < 8; i++ {
-		rm.add("BRB", later)
+		rm.queue(remoteCmd{Action: remoteSkip}, later)
 	}
+	rm.mu.Unlock()
 	// Back ten minutes later, still live: it gets the end, once, with the picks.
 	back := later.Add(10 * time.Minute)
 	got := rm.poll(remoteStatus{Live: true, Scene: "LIVE"}, back)
