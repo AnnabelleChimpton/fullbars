@@ -639,6 +639,12 @@ class SrtlaCore(
         return false
     }
 
+    private fun anyProven(nowMs: Long): Boolean {
+        // This runs for every packet during an outage. Avoid allocating a range and iterator.
+        for (i in 0 until linkList.size) if (linkList[i].isProven(nowMs)) return true
+        return false
+    }
+
     /**
      * Excludes links whose delay doesn't fit the latency (or that keep flapping) and readmits them once they fit again
      * (see [LinkState.updateFit]). When no connected link fits, the quickest (and any within 1.25x of its delay) carry
@@ -702,7 +708,7 @@ class SrtlaCore(
             if (l === exclude || !l.isUsable(nowMs) || !inTime(l, nowMs)) continue
             if (best == null || lessLoaded(l, best, nowMs)) best = l
         }
-        if (best != null || linkList.indices.none { linkList[it].isProven(nowMs) }) return best
+        if (best != null || !anyProven(nowMs)) return best
         for (i in 0 until linkList.size) {
             val l = linkList[i]
             if (l === exclude || l.phase != LinkPhase.CONNECTED || (l.excludedReason != null && !l.fallback) || !inTime(l, nowMs)) continue

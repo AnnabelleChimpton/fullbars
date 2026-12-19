@@ -36,3 +36,18 @@ tasks.test {
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
     }
 }
+
+// HotSpot may otherwise optimize away per-packet objects before the measurement starts.
+tasks.register<Test>("testPacketAllocations") {
+    description = "Check the sender's allocation budget without HotSpot escape analysis."
+    group = "verification"
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching("srtlakt.AllocationTest") }
+    jvmArgs("-XX:-DoEscapeAnalysis")
+    testLogging {
+        events("passed", "failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
