@@ -18,7 +18,7 @@ func TestAcceptLoopStopsWhenListenerCloses(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		acceptLoop(context.Background(), ln, make(chan liveEvent, 1), make(chan slateUpdate, 1), make(chan qualityEvent, 1), "", "", func(string) {})
+		acceptLoop(context.Background(), ln, make(chan liveEvent, 1), make(chan slateUpdate, 1), make(chan qualityEvent, 1), "", "", func(string) {}, nil)
 		close(done)
 	}()
 	time.Sleep(50 * time.Millisecond)

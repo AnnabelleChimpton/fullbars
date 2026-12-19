@@ -37,16 +37,17 @@ type control struct {
 }
 
 type statusReply struct {
-	Media    mediaProgress  `json:"media"`
-	ServerMs int64          `json:"serverMs"`
-	Version  string         `json:"version"`
-	State    string         `json:"state"` // waiting | live | slate | weak | error | unknown
-	Detail   string         `json:"detail,omitempty"`
-	Updated  time.Time      `json:"updated,omitzero"`
-	Output   outputSummary  `json:"output"`
-	Slate    string         `json:"slate"` // phone | default: whether a phone slate is saved here
-	Stream   string         `json:"stream,omitempty"`
-	Extras   []extraSummary `json:"extras"` // "Also stream to" destinations (names and hosts, never keys)
+	Receiver *receiverSample `json:"receiver,omitempty"`
+	Media    mediaProgress   `json:"media"`
+	ServerMs int64           `json:"serverMs"`
+	Version  string          `json:"version"`
+	State    string          `json:"state"` // waiting | live | slate | weak | error | unknown
+	Detail   string          `json:"detail,omitempty"`
+	Updated  time.Time       `json:"updated,omitzero"`
+	Output   outputSummary   `json:"output"`
+	Slate    string          `json:"slate"` // phone | default: whether a phone slate is saved here
+	Stream   string          `json:"stream,omitempty"`
+	Extras   []extraSummary  `json:"extras"` // "Also stream to" destinations (names and hosts, never keys)
 
 	// NeedKeyframe: the keeper is waiting for a live keyframe to put the phone back on air and the phone is sending.
 	// While a slate is on air the app polls this and asks its encoder for a keyframe when it is set.
@@ -126,6 +127,9 @@ func (c *control) status(w http.ResponseWriter, r *http.Request) {
 	}
 	u, src := route.destination(c.env)
 	st.Stream = route.Stream
+	if air.Media.Stream == route.Stream {
+		st.Receiver = readReceiver(c.dir, route.Stream, air.Media.Generation, time.UnixMilli(st.ServerMs))
+	}
 	st.Output = summarize(u)
 	st.Output.Source = src
 	st.Extras = summarizeExtras(route.Extras, air.Extras)

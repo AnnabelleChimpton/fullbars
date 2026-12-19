@@ -157,7 +157,7 @@ class BondLab(
         private set
     private val eventLog = ArrayList<String>()
     val core = SrtlaCore(config.copy(latencyMs = latencyMs), Random(seed)) { e -> eventLog += "%7.1f %s".format(now / 1000.0, describe(e)) }
-    val ctl = BitrateController(minBps = minBps, maxBps = maxBps, preset = DelayPreset.forLatency(latencyMs), receiverReorderTolerant = nakAfterMs > 0)
+    val ctl = BitrateController(minBps = minBps, maxBps = maxBps, preset = DelayPreset.forLatency(latencyMs))
 
     private class Ev(val at: Long, val order: Long, val run: Runnable)
     private var order = 0L

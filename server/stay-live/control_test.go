@@ -556,7 +556,7 @@ func TestKeeperRefusesStreamsWhenNotPaired(t *testing.T) {
 	events := func(e string) { mu.Lock(); evs = append(evs, e); mu.Unlock() }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go acceptLoop(ctx, ln, make(chan liveEvent, 8), make(chan slateUpdate, 1), make(chan qualityEvent, 1), "", dir, events)
+	go acceptLoop(ctx, ln, make(chan liveEvent, 8), make(chan slateUpdate, 1), make(chan qualityEvent, 1), "", dir, events, nil)
 	for i := 0; i < 2; i++ {
 		cfg := srt.DefaultConfig()
 		cfg.StreamId = "live"
@@ -651,6 +651,8 @@ func TestStatusDistinguishesConfiguredRouteFromActualMedia(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, stateFile), b, 0600); err != nil {
 		t.Fatal(err)
 	}
+	feed := receiverFeed{path: filepath.Join(dir, feedbackFile), generation: media.Generation}
+	feed.publish(receiverSample{Stream: media.Stream, Session: 2, Sequence: 9, AtMs: time.Now().UnixMilli(), Lost: 7})
 	rr := httptest.NewRecorder()
 	c.status(rr, httptest.NewRequest("GET", "/v1/status", nil))
 	var st statusReply
@@ -659,5 +661,14 @@ func TestStatusDistinguishesConfiguredRouteFromActualMedia(t *testing.T) {
 	}
 	if st.Stream != "streamBBBBBBBB" || st.Media != media || st.ServerMs <= media.VideoMs || rr.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("status: %s", rr.Body)
+	}
+	if st.Receiver != nil {
+		t.Fatal("counters leaked across routes")
+	}
+	setStreamID(dir, media.Stream)
+	rr = httptest.NewRecorder()
+	c.status(rr, httptest.NewRequest("GET", "/v1/status", nil))
+	if err := json.Unmarshal(rr.Body.Bytes(), &st); err != nil || st.Receiver == nil || st.Receiver.Lost != 7 {
+		t.Fatalf("missing receiver feedback: %s", rr.Body)
 	}
 }

@@ -20,6 +20,16 @@ class ReceiverMetricsTest(unittest.TestCase):
             verify.main(out)
             return json.loads((out / "result.json").read_text())
 
+    def test_late_hold_is_separate_from_poll_advice(self):
+        result = self.verify_run({
+            "meta.json": '{"feedback":"active"}',
+            "sender.log": "3 RECEIVER seq=1 advice=none active=true",
+            "sender-stats.jsonl": '{"t":4,"abr":"hold (receiver skips)","links":[]}',
+        })
+        self.assertEqual(1, result["receiver_hold_samples"])
+        self.assertEqual(0, result["receiver_holds"])
+        self.assertEqual(0, result["receiver_reductions"])
+
     def test_staylive_duplicate_discards_are_not_skips(self):
         counters = (" received 100 (unique 92), reordered but in time 3, resent 9,"
                     " asked for again 2, lost 0, dropped 8")
@@ -76,3 +86,19 @@ class ReceiverMetricsTest(unittest.TestCase):
             with patch("sys.argv", ["report.py", *paths]), contextlib.redirect_stdout(output):
                 report.main()
             self.assertIn("| srt_dropped_unrecoverable | 0 | 0–258 |", output.getvalue())
+
+
+class DecodedContinuityTest(unittest.TestCase):
+    def test_slate_and_silence_do_not_count_as_recovery(self):
+        from media import decode_metrics
+        video = "".join(f"pts_time:{n/30} pos: {n} checksum:{n} mean:[{30 if 20 <= n < 90 else 125}]\n"
+                        for n in range(361))
+        audio = "".join(f"pts_time:{n/50}\nlavfi.astats.Overall.RMS_level={-90 if 35 <= n < 200 else -20}\n"
+                        for n in range(601))
+        result = decode_metrics(video, audio, 30)
+        self.assertAlmostEqual(3.02, result["decoded_av_return_s"])
+        self.assertAlmostEqual(2.033, result["motion_gap_s"])
+        self.assertAlmostEqual(3.02, result["tone_gap_s"])
+        self.assertEqual(0, result["slate_entries"])
+        with self.assertRaises(ValueError):
+            decode_metrics(video, audio, 350)

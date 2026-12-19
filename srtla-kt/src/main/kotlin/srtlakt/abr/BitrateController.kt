@@ -50,10 +50,8 @@ enum class DelayPreset(val srtLatencyMs: Int, val backOffQueueMs: Int, val rampQ
  *    in between (a flapping Wi-Fi), the cut is undone;
  *  - silence: when no link has heard anything for a while (a tunnel), ACKs are overdue because nothing gets through,
  *    not because of congestion; the controller holds rather than cutting on it.
- * NAKs: a stock receiver NAKs every gap, and on bonded links most gaps are reordering, so they mean nothing there. A
- * receiver that waits out reordering before it NAKs ([receiverReorderTolerant], like the stay-live server) still NAKs
- * when a gap outlasts its wait (very different link delays), so even then a high NAK rate only stops the ramp; cuts
- * come from loss the receiver could not recover ([update]'s unrecoveredLossPerSec). Keyframes can overflow the
+ * NAKs can mean reordering even on a tolerant receiver. Only final delivery skips from a scoped receiver
+ * report can drive the receiver policy. Keyframes can overflow the
  * caps briefly. Sustained overflow with queueing across the bond warns of congestion before the usual delay threshold.
  *
  * Policy, AIMD with memory:
@@ -74,8 +72,6 @@ class BitrateController(
     val maxBps: Int,
     startBps: Int = min(maxBps, max(minBps, DEFAULT_START_BPS)),
     val preset: DelayPreset = DelayPreset.BALANCED,
-    /** The receiver waits out reordering before it NAKs (the stay-live server does; stock srtla_rec/SLS don't). */
-    val receiverReorderTolerant: Boolean = false,
 ) {
     var targetBps: Int = startBps.coerceIn(minBps, maxBps)
         private set
@@ -206,13 +202,22 @@ class BitrateController(
     private var bucketLost = 0.0
     private var bucketPackets = 0L
     private var lossHistory = 0
+    private val feedback = ReceiverFeedback()
+    val receiverDelta: ReceiverDelta? get() = feedback.delta
+    var receiverAction = "none"
+        private set
 
     /**
      * [mediaBps]: what the encoder actually produced recently (CBR encoders undershoot on simple scenes).
      * [unrecoveredLossPerSec]: packets per second the receiver lost for good (reported by the server, 0 when it
      * doesn't): at least [LOSS_MIN_PACKETS] and [LOSS_MIN_SHARE] of what was sent in 2 of 3 seconds is a cut.
      */
-    fun update(nowMs: Long, stats: SenderStats, mediaBps: Long = targetBps.toLong(), unrecoveredLossPerSec: Double = 0.0): Int {
+    fun update(
+        nowMs: Long, stats: SenderStats, mediaBps: Long = targetBps.toLong(),
+        unrecoveredLossPerSec: Double = 0.0, receiver: ReceiverInput? = null,
+    ): Int {
+        receiverAction = "none"
+        val advice = feedback.update(receiver, nowMs)
         val first = lastUpdateMs == Long.MIN_VALUE
         val dtMs = if (first) 0L else nowMs - lastUpdateMs
         lastUpdateMs = nowMs
@@ -225,6 +230,7 @@ class BitrateController(
             return targetBps
         }
         if (connected == 0) { // a tunnel: nothing to measure, keep the target
+            feedback.reset()
             if (noLinksSinceMs == Long.MIN_VALUE) noLinksSinceMs = nowMs
             shareCount = 0
             awayCount = 0
@@ -240,6 +246,7 @@ class BitrateController(
         noLinksSinceMs = Long.MIN_VALUE
         if (gapEnded || resumePending) {
             resumePending = false
+            feedback.reset()
             awayCount = 0
             targetBps = min(targetBps, (knownLimitBps * RESUME_SHARE).roundToInt()).coerceIn(minBps, maxBps)
             lastDecreaseMs = nowMs
@@ -347,6 +354,23 @@ class BitrateController(
             }
         } else {
             congestedSinceMs = Long.MIN_VALUE
+            // Queue and path changes take precedence. Give local backoff time to reach the
+            // receiver before reacting to delayed skips. Only one modest cut per loss episode.
+            if (advice != ReceiverFeedback.Advice.NONE) {
+                val reduce = advice == ReceiverFeedback.Advice.REDUCE && sinceDecrease >= 4_000 &&
+                    targetBps > minBps && stats.totalTxBitsPerSec >= targetBps * APP_LIMITED_SHARE
+                receiverAction = if (reduce) "reduce" else "hold"
+                if (receiver?.active == true) {
+                    if (reduce) {
+                        targetBps = max(minBps, (targetBps * 0.9).roundToInt())
+                        lastDecreaseMs = nowMs
+                        queueAtLastCut = queue
+                        awayCount = 0
+                    }
+                    lastAction = if (reduce) "down (receiver skips)" else "hold (receiver skips)"
+                    return targetBps
+                }
+            }
             clear(nowMs, stats, queue, dtMs, sinceDecrease)
         }
         return targetBps

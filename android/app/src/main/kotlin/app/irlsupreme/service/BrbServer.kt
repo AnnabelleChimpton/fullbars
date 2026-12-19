@@ -7,6 +7,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import srtlakt.abr.ReceiverSample
 import srtlakt.protocol.Packets
 import srtlakt.protocol.Srtla
 import java.io.IOException
@@ -119,6 +120,7 @@ data class BrbStatus(
     val liveSize: String? = null,
     val stream: String? = null,
     val media: ServerMedia? = null,
+    val receiver: ReceiverSample? = null,
 ) {
     val outputLabel: String get() = when (outputKind) {
         "twitch" -> if (outputTest) "Twitch (test stream)" else "Twitch"
@@ -155,6 +157,7 @@ class BrbClient(private val pairing: BrbPairing) {
         val out = o.optJSONObject("output") ?: JSONObject()
         return BrbStatus(
             stream = o.optString("stream").ifBlank { null },
+            receiver = o.optJSONObject("receiver")?.let { ReceiverSample.parse(it.toString()) },
             media = o.optJSONObject("media")?.let { m ->
                 ServerMedia(
                     m.optString("stream"), m.optString("generation"), m.optString("source"),

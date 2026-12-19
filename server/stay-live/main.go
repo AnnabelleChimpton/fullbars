@@ -90,6 +90,7 @@ func main() {
 	waitLive := flag.Bool("wait-live", false, "write nothing until the first live keyframe; exit after -hold on slate")
 	pullListen := flag.String("pull-listen", ":5001", "with -data: SRT address home OBS pulls from in \"My OBS\" mode")
 	dataDir := flag.String("data", "", "data directory: output to the app's output (or OUTPUT_URL) / a recording there, and only accept paired streams; empty = TS to stdout, any stream")
+	feedbackPath := flag.String("bench-feedback", "", "standalone test sink only: export receiver counters for the local sender")
 	phoneSlate := flag.String("phone-slate", "", "where to keep the slate the phone sends (stream id \"slate\"); preferred over -slate when present. Its Weak signal slate (\"slate-weak\") goes next to it")
 	flag.Parse()
 	log.SetOutput(os.Stderr)
@@ -233,7 +234,11 @@ func main() {
 		k.modEnded = func() bool { return modEnded(*dataDir, time.Now()) }
 		go watchEndRequests(ctx, *dataDir, t0, ends)
 	}
-	go acceptLoop(ctx, ln, live, slates, quality, *phoneSlate, *dataDir, events)
+	feed := &receiverFeed{path: *feedbackPath, generation: k.media.Generation}
+	if *dataDir != "" {
+		feed.path = filepath.Join(*dataDir, feedbackFile)
+	}
+	go acceptLoop(ctx, ln, live, slates, quality, *phoneSlate, *dataDir, events, feed)
 
 	runErr := k.run(live, ctx.Done(), *waitLive)
 	if out != nil {
@@ -277,7 +282,7 @@ func (r *rejectLog) allow(addr net.Addr, now time.Time) bool {
 	return true
 }
 
-func acceptLoop(ctx context.Context, ln srt.Listener, live chan<- liveEvent, slates chan slateUpdate, quality chan<- qualityEvent, store, dataDir string, events func(string)) {
+func acceptLoop(ctx context.Context, ln srt.Listener, live chan<- liveEvent, slates chan slateUpdate, quality chan<- qualityEvent, store, dataDir string, events func(string), feed *receiverFeed) {
 	session := 0
 	var newest atomic.Int64
 	var rejects rejectLog
@@ -363,8 +368,8 @@ func acceptLoop(ctx context.Context, ln srt.Listener, live chan<- liveEvent, sla
 			ingest := &ingestStats{}
 			go reportStats(conn, s, ingest, stop, events)
 			go watchLoss(conn, s, quality, stop)
-			if dataDir != "" {
-				go publishStats(conn, s, &newest, dataDir, stop)
+			if dataDir != "" || feed != nil && feed.path != "" {
+				go publishStats(conn, s, &newest, dataDir, stop, feed, route.Stream)
 			}
 			live <- liveEvent{session: s, connected: true}
 			// Damaged data (TS packets lost on the way) is skipped, not the end of the session: ending it made the
@@ -440,24 +445,37 @@ func reportStats(conn srt.Conn, session int, ingest *ingestStats, stop <-chan st
 
 // publishStats writes the newest live session's ingest stats for NOALBS once a second: bitrate (kbps) received,
 // RTT and dropped packets. When the session ends, there is no publisher (NOALBS: offline).
-func publishStats(conn srt.Conn, session int, newest *atomic.Int64, dir string, stop <-chan struct{}) {
+func publishStats(conn srt.Conn, session int, newest *atomic.Int64, dir string, stop <-chan struct{}, feed *receiverFeed, stream string) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	var lastBytes uint64
 	last := time.Now()
+	start := last
+	var seq int64
+	if dir == "" {
+		stream = "netem"
+	}
 	for {
 		select {
 		case <-stop:
-			if newest.Load() == int64(session) {
+			if dir != "" && newest.Load() == int64(session) {
 				writeStats(dir, nil)
 			}
 			return
-		case now := <-t.C:
+		case <-t.C:
+			now := time.Now()
 			var st srt.Statistics
 			conn.Stats(&st)
 			kbps := int64(float64(st.Accumulated.ByteRecv-lastBytes) * 8 / 1000 / now.Sub(last).Seconds())
 			lastBytes, last = st.Accumulated.ByteRecv, now
 			if newest.Load() == int64(session) {
+				if feed != nil && feed.path != "" {
+					seq++
+					feed.publish(receiverSample{Stream: stream, Session: session, Sequence: seq, AtMs: now.UnixMilli(), ElapsedMs: now.Sub(start).Milliseconds(), Received: st.Accumulated.PktRecvUnique, Lost: st.Accumulated.PktRecvLost})
+				}
+				if dir == "" {
+					continue
+				}
 				writeStats(dir, &publisherStats{Bitrate: kbps, RTT: st.Instantaneous.MsRTT, DroppedPkts: int64(st.Accumulated.PktRecvLost),
 					ReadQueueDrops: int64(readQueueDrops(conn))})
 			}

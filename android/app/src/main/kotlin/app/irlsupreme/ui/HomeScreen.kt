@@ -452,7 +452,7 @@ private fun RecapSlot(c: SetupController, countUp: Boolean, reduced: Boolean, on
                 v.summary, wasTest = c.lastStartWasTest, bonded = c.lastStartWasBonded, links = c.recapLinks,
                 countUp = countUp, onOpenInspector = c::openInspector, onDone = onDone,
                 hear = if (c.lastStartWasTest && v.summary.liveDurationMs > 0) ({ HearTestStream(v.summary.endedAtMs) }) else null,
-                support = c.recapSupport, raid = c.recapRaid, viaObs = c.lastStartWasObs,
+                support = c.recapSupport, raid = c.recapRaid, timeline = c.recapTimeline, viaObs = c.lastStartWasObs,
             )
         }
     }

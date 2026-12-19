@@ -185,6 +185,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     /** The last stream's support, for the recap's Thanks to; null when nobody gave or did anything. */
     var recapSupport by mutableStateOf<app.irlsupreme.service.SupportSummary?>(null); private set
     /** "Raided Sam with 34 viewers" when the last stream ended with a raid. */
+    var recapTimeline by mutableStateOf<String?>(null); private set
     var recapRaid by mutableStateOf<String?>(null); private set
     /**
      * A clean test just ended and the bus moved to LIVE by itself: Home moves focus to "Go live now" once, then clears
@@ -344,6 +345,7 @@ class SetupController internal constructor(private val ctx: Context, private val
         val r = session.unseenSummary()?.takeUnless { cancelledPreview(it) }
         recap = r
         recapSupport = if (r != null) session.support() else null
+        recapTimeline = if (r != null) session.timeline() else null
         recapRaid = if (r != null) session.raidLine() else null
         recapLinks = when {
             !lastStartWasBonded -> 1

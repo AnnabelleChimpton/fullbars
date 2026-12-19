@@ -41,6 +41,7 @@ internal class BondedSession(
             val monitor = AirMonitor(stream)
             val cues = AirCues()
             val vibrate = StreamSettings.serverCues(ctx)
+            val receiverAbr = StreamSettings.receiverAbr(ctx)
             var lastReport: Pair<AirMode, Boolean>? = null
             var slateReport = ""
             while (isActive) {
@@ -48,6 +49,7 @@ internal class BondedSession(
                 val status = runCatching { client.status(timeoutMs = KEYFRAME_POLL_TIMEOUT_MS) }.getOrNull()
                 if (!isActive) return@launch
                 val at = android.os.SystemClock.elapsedRealtime()
+                val receivedAt = System.nanoTime() / 1_000_000
                 val reading = monitor.observe(status, at, at - now)
                 val current = engine.state.value
                 if (current.running && !current.preview) {
@@ -59,6 +61,10 @@ internal class BondedSession(
                     // Stop and publication both run on Main. Cancellation discards a late poll from an old stream.
                     withContext(Dispatchers.Main.immediate) {
                         mutableAir.value = reading
+                        val live = current.connection == ConnectionPhase.LIVE
+                        engine.reportReceiver(if (live) status?.receiverInput(
+                            stream, reading, receivedAt, at - now, receiverAbr,
+                        ) else null)
                         val pattern = when (cue) {
                             AirCue.STARTED -> HapticPattern.WENT_LIVE
                             AirCue.BACKUP -> HapticPattern.WORSE
@@ -215,6 +221,7 @@ internal class BondedSession(
     fun stopBackstop() {
         keyframeJob?.cancel(); keyframeJob = null
         mutableAir.value = AirReading()
+        engine.reportReceiver(null)
     }
 
     companion object {

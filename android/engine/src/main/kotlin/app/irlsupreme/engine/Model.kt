@@ -27,11 +27,6 @@ sealed interface OutputTarget {
         val passphrase: String? = null,
         /** Helper phones (Moblink) may join this stream's bonding; null: helpers off. */
         val helpers: HelperHosting? = null,
-        /**
-         * The server waits out reordering before it asks for a resend (the paired stay-live server does; a stock
-         * srtla_rec or SLS doesn't). The bitrate control then reads a high resend rate as a reason to stop ramping.
-         */
-        val receiverReorderTolerant: Boolean = true,
         /** Mobile data only carries what Wi-Fi can't (see the link manager). Off: every link shares the load. */
         val cellularAsSecondary: Boolean = false,
     ) : OutputTarget {

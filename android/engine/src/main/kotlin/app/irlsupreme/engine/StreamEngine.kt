@@ -27,6 +27,7 @@ import app.irlsupreme.engine.video.VideoSink
 import app.irlsupreme.engine.audio.PcmClip
 import srtlakt.abr.BitrateController
 import srtlakt.abr.DelayPreset
+import srtlakt.abr.ReceiverInput
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -80,6 +81,12 @@ class StreamEngine(private val context: Context) {
     private var targetBitrate = 0
     /** Bonded streams: delay-based control from the bonding sender's link stats. */
     @Volatile private var abr: BitrateController? = null
+    @Volatile private var receiverInput: ReceiverInput? = null
+
+    /** Only the ABR tick mutates the controller. The status poll supplies an immutable, expiring observation. */
+    fun reportReceiver(input: ReceiverInput?) {
+        receiverInput = input
+    }
     /** Direct RTMP: control from the send backlog and what leaves the socket. */
     @Volatile private var rtmpAbr: RtmpRateController? = null
     /** The camera's render scale for the bitrate; null unless [StreamConfig.detailRung]. */
@@ -189,6 +196,7 @@ class StreamEngine(private val context: Context) {
         fpsFallback = why
         if (why.isNotEmpty()) note("frame rate: $why")
         @Suppress("NAME_SHADOWING") val config = config.copy(fps = fps)
+        receiverInput = null
         this.config = config
         baseUs = System.nanoTime() / 1000
         targetBitrate = config.videoBitrate
@@ -346,7 +354,6 @@ class StreamEngine(private val context: Context) {
             maxBps = config.videoBitrate,
             // The thresholds follow the SRT latency the stream really runs with.
             preset = DelayPreset.forLatency(t.latencyMs),
-            receiverReorderTolerant = t.receiverReorderTolerant,
         ).also { targetBitrate = it.targetBps } else null
         rtmpAbr = if (out is RtmpOutput) RtmpRateController(
             minBps = config.minVideoBitrate, maxBps = config.videoBitrate, startBps = config.videoBitrate,
@@ -432,6 +439,7 @@ class StreamEngine(private val context: Context) {
             runCatching { m.awaitTermination(1, TimeUnit.SECONDS) }
         }
         monitor = null
+        receiverInput = null
         val out = output
         val comp = compositor
         // The summary is for the recap only: nothing in it may stop the output from stopping below.
@@ -1075,7 +1083,12 @@ class StreamEngine(private val context: Context) {
             note("abr: stream back after a restart, resuming lower")
         }
         val media = comp.measuredBitrate + (config?.audioBitrate ?: 0)
-        ctl.update(now, stats, if (comp.measuredBitrate > 0) media else ctl.targetBps.toLong())
+        val receiver = receiverInput
+        ctl.update(now, stats, if (comp.measuredBitrate > 0) media else ctl.targetBps.toLong(), receiver = receiver)
+        ctl.receiverDelta?.let { d ->
+            note("abr receiver seq=${d.sequence} ms=${d.durationMs} unique=${d.received} skipped=${d.lost} " +
+                "advice=${ctl.receiverAction} active=${receiver?.active == true} target=${ctl.targetBps / 1000} kbps")
+        }
         // The heat cap goes into the controller, so a congestion cut while warm cuts from what's really being sent.
         ctl.capAt(thermalCeiling)
         // The controller's own signal: the queue of the least-queued link carrying the stream. One link stalling isn't

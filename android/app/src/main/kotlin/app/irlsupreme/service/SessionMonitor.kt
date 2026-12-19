@@ -21,6 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 
 internal class SessionMonitor(
     private val ctx: Context,
@@ -32,12 +33,18 @@ internal class SessionMonitor(
 ) {
     private var logJob: Job? = null
 
-    fun start(log: SessionLog) {
+    var timeline = StreamTimeline(false)
+        private set
+
+    fun start(log: SessionLog, bonded: Boolean) {
+        timeline = StreamTimeline(bonded)
+        active = WeakReference(this)
         startLogging(log)
         startDeviceWatch(log)
     }
 
     fun stop() {
+        if (active?.get() === this) active = null
         logJob?.cancel(); logJob = null
         eventsJob?.cancel(); eventsJob = null
         stopDeviceWatch()
@@ -53,6 +60,7 @@ internal class SessionMonitor(
      */
     private fun startLogging(log: SessionLog) {
         logJob?.cancel()
+        val session = timeline
         val mic = MicWindow()
         val startedAt = System.currentTimeMillis()
         logJob = scope.launch {
@@ -61,6 +69,8 @@ internal class SessionMonitor(
             launch {
                 var prev: EngineState? = null
                 engine.state.collect { st ->
+                    val air = BondedSession.air.value.at(android.os.SystemClock.elapsedRealtime())
+                    session.observe(st, air, System.currentTimeMillis())
                     SessionLogText.changes(prev, st).forEach(log::line)
                     prev = st
                 }
@@ -205,8 +215,16 @@ internal class SessionMonitor(
         }.onFailure { Log.w(TAG, "battery read failed: ${it.javaClass.simpleName}") }
     }
 
-    private companion object {
-        const val TAG = "Engine"
+    companion object {
+        // Set and cleared on Main by the service. Never mark an outgoing session from a stale UI.
+        private var active: WeakReference<SessionMonitor>? = null
+
+        fun markMoment(engine: StreamEngine): Boolean {
+            val session = active?.get()?.takeIf { it.engine === engine } ?: return false
+            return session.timeline.mark(engine.state.value, System.currentTimeMillis())
+        }
+
+        private const val TAG = "Engine"
         /** How often the session log writes a full snapshot (changes are written as they happen). */
         private const val SNAPSHOT_EVERY_MS = 5_000L
         /** How often the battery is read into the engine. */

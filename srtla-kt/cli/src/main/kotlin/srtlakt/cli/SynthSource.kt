@@ -13,14 +13,15 @@ import kotlin.math.roundToInt
  * size of a P-frame every [gop] frames, each frame sent back to back as 1316-byte datagrams (7 MPEG-TS null
  * packets) to a local SRT caller, like a muxer would.
  *
- * Only the SRT layer is meaningful downstream (the payload is padding), which is exactly what the bonding
- * benchmark measures: unrecoverable SRT packets at the receiving end.
+ * With an optional constant-rate [fixture], substitute real TS datagrams for padding within the same
+ * budget. The encoded picture stays constant in quality while the controller varies network load.
  */
 class SynthSource(
     private val to: InetSocketAddress,
     @Volatile var bitrateBps: Int,
     private val fps: Int = 30,
     private val gop: Int = 60,
+    private val fixture: ByteArray? = null,
     private val keyframeRatio: Int = 8,
 ) {
     @Volatile private var running = false
@@ -49,6 +50,7 @@ class SynthSource(
         val frameNs = 1_000_000_000L / fps
         val start = System.nanoTime()
         var frame = 0L
+        var offset = 0
         var carry = 0.0 // fractional datagrams carried between frames so the average rate is exact
         while (running) {
             // Average frame = bitrate / fps; within a GOP, (ratio + gop - 1) P-frame units.
@@ -57,9 +59,15 @@ class SynthSource(
             val exact = frameBytes / DATAGRAM + carry
             val n = max(1, exact.roundToInt())
             carry = exact - n
+            val due = (frame + 1) * 600_000 / (8 * fps)
             repeat(n) {
-                datagram.clear()
-                runCatching { ch.send(datagram, to) }
+                val packet = if (fixture != null && offset + DATAGRAM <= minOf(due, fixture.size.toLong())) {
+                    ByteBuffer.wrap(fixture, offset, DATAGRAM).also { offset += DATAGRAM }
+                } else {
+                    datagram.clear()
+                    datagram
+                }
+                runCatching { ch.send(packet, to) }
             }
             bytesSent += n.toLong() * DATAGRAM
             frame++

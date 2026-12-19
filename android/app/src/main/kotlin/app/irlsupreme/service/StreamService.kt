@@ -169,7 +169,7 @@ class StreamService : Service() {
                         if (!lifecycle.current(gen)) return@post // ended while starting; that stop is queued behind us
                         if (started) {
                             startSideFeatures(config, broadcasterId)
-                            monitor.start(log)
+                            monitor.start(log, target is OutputTarget.Bonded)
                             if (target is OutputTarget.Bonded) bond.startKeyframeBackstop(log, target.streamId)
                         } else {
                             failedStart()
@@ -359,6 +359,7 @@ class StreamService : Service() {
         val now = System.currentTimeMillis()
         val screenOffMs = monitor.screenOffMs(now)
         val pocketMs = monitor.pocketMs(now)
+        val timeline = monitor.timeline
         SessionStore(this).saveSupport(SupportSummary.of(SupportLog.entries.value), RaidState.recapLine())
         stopSideFeatures()
         engineExec.execute {
@@ -368,7 +369,7 @@ class StreamService : Service() {
             } catch (t: Throwable) {
                 Log.w(TAG, "telling the server about the end: ${t.javaClass.simpleName}")
             } finally {
-                stopEngine(markEnded, log, reason.words, screenOffMs, pocketMs)
+                stopEngine(markEnded, log, reason.words, screenOffMs, pocketMs, timeline)
             }
             main.post {
                 if (!lifecycle.finishEnd(gen)) return@post // a newer stream owns the service
@@ -384,7 +385,7 @@ class StreamService : Service() {
      * Engine thread (or onDestroy). A start that failed already cleaned up and keeps its reason in the state. Ends and
      * closes the stream's [log], if any, with [why] and the recap.
      */
-    private fun stopEngine(markEnded: Boolean, log: SessionLog? = null, why: String = "", screenOffMs: Long = 0, pocketScreenMs: Long = 0) {
+    private fun stopEngine(markEnded: Boolean, log: SessionLog? = null, why: String = "", screenOffMs: Long = 0, pocketScreenMs: Long = 0, timeline: StreamTimeline? = null) {
         val wasRunning = engine.state.value.running
         if (wasRunning) {
             try {
@@ -393,7 +394,7 @@ class StreamService : Service() {
                 Log.e(TAG, "engine stop failed", t)
                 log?.essential("engine stop threw ${t.javaClass.simpleName}: ${t.message}")
             }
-            if (markEnded) SessionStore(this).markEnded(engine.lastSession.value)
+            if (markEnded) SessionStore(this).markEnded(engine.lastSession.value, timeline?.recap())
         }
         startedTarget = null
         if (log != null) {
@@ -416,7 +417,7 @@ class StreamService : Service() {
         }
         scope.cancel()
         // Normally the engine stopped already. If Android ends the service mid-stream, stop it after whatever is queued.
-        engineExec.execute { stopEngine(markEnded = true, log, EndReason.SYSTEM.words) }
+        engineExec.execute { stopEngine(markEnded = true, log, EndReason.SYSTEM.words, timeline = monitor.timeline) }
         engineExec.shutdown()
         releaseLocks()
         super.onDestroy()

@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.coerceAtLeast
 import androidx.compose.ui.unit.dp
@@ -49,7 +50,7 @@ private const val POCKET_BRIGHTNESS = 0.01f
  * pocket shouldn't light the screen up again.
  */
 @Composable
-internal fun PocketScreenOverlay(pill: PillModel, health: Health, ending: Boolean, cameraDropped: Boolean = false, onLeave: () -> Unit) {
+internal fun PocketScreenOverlay(pill: PillModel, health: Health, ending: Boolean, cameraDropped: Boolean = false, onMark: (() -> Unit)? = null, onLeave: () -> Unit) {
     val view = LocalView.current
     val window = remember(view) { view.context.findActivity()?.window }
     // Read once, before the first dimming, so a switch to an alarm and back never records the dim level as the one to
@@ -72,10 +73,11 @@ internal fun PocketScreenOverlay(pill: PillModel, health: Health, ending: Boolea
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(Unit) { detectTapGestures(onDoubleTap = { onLeave() }) }
+            .pointerInput(onMark != null) { detectTapGestures(onDoubleTap = { onLeave() }, onLongPress = onMark?.let { mark -> { _ -> mark() } }) }
             .semantics {
                 contentDescription = "Pocket screen. ${pill.spoken}"
                 liveRegion = LiveRegionMode.Polite
+                if (onMark != null) onLongClick("Mark this moment") { onMark(); true }
                 onClick("Leave the pocket screen") { onLeave(); true }
             },
     ) {
@@ -88,7 +90,7 @@ internal fun PocketScreenOverlay(pill: PillModel, health: Health, ending: Boolea
                 .clearAndSetSemantics {},
         ) {
             Text(headline, style = FbLiveType.L2, color = if (alarm) OverVideo.text else OverVideo.text.copy(alpha = 0.35f), maxLines = 1)
-            Text("Double tap to leave", style = FbLiveType.L3, color = OverVideo.text2.copy(alpha = if (alarm) 0.8f else 0.3f), maxLines = 1)
+            Text(if (onMark != null) "Hold to mark · Double tap to leave" else "Double tap to leave", style = FbLiveType.L3, color = OverVideo.text2.copy(alpha = if (alarm) 0.8f else 0.3f), maxLines = 1)
         }
     }
 }

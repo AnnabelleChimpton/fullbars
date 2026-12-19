@@ -458,6 +458,7 @@ fun RecapCard(
     support: app.irlsupreme.service.SupportSummary? = null,
     /** How it ended, if with a raid. */
     raid: String? = null,
+    timeline: String? = null,
     /** It went through the streamer's own OBS, which keeps broadcasting to Twitch until they stop it there. */
     viaObs: Boolean = false,
 ) {
@@ -502,6 +503,14 @@ fun RecapCard(
             raid?.let { HelpText(it, Modifier.padding(top = 8.dp)) }
             if (viaObs) InlineError("Fullbars stopped sending to your OBS. OBS is still streaming to Twitch until you stop it there.")
             support?.let { RecapThanks(it) }
+            timeline?.let { lines ->
+                var expanded by remember(s.endedAtMs) { mutableStateOf(false) }
+                FbButton(if (expanded) "Hide timeline" else "Stream timeline", onClick = { expanded = !expanded }, kind = FbButtonKind.Text)
+                if (expanded) {
+                    HelpText("Times are approximate. Audio progress confirms packets, not speech. Moments are timestamps only.")
+                    HelpText(lines, Modifier.padding(top = 8.dp))
+                }
+            }
         }
         FlowRow(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp),

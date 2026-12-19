@@ -3,6 +3,7 @@ package srtlakt
 
 import srtlakt.abr.BitrateController
 import srtlakt.abr.DelayPreset
+import srtlakt.abr.ReceiverSample
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -430,7 +431,7 @@ class BitrateControllerTest {
     @Test
     fun `real loss on the links holds the ramp, NAKs alone don't`() {
         // 5% NAKed but nothing lost (every packet's SRTLA ACK came back): reordering between links, so it ramps.
-        val c = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000, receiverReorderTolerant = true)
+        val c = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000)
         var naks = 0L
         var packets = 0L
         repeat(40) {
@@ -442,7 +443,7 @@ class BitrateControllerTest {
         assertEquals(0.05, c.nakRate, 0.001)
         assertTrue(c.targetBps > 3_000_000, c.lastAction)
         // 5% really lost on the link (never acknowledged, though later packets were): holds, never cuts.
-        val lossy = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000, receiverReorderTolerant = true)
+        val lossy = BitrateController(minBps = 1_000_000, maxBps = 6_000_000, startBps = 3_000_000)
         packets = 0
         var lost = 0L
         repeat(40) {
@@ -639,7 +640,7 @@ class BitrateControllerTest {
     @Test
     fun `a helper far slower than the rest neither cuts nor stops the ramp`() {
         // A 2%-share helper with a 1.5 s queue and every packet NAKed as reordering: the main link is clean.
-        val c = BitrateController(minBps = 500_000, maxBps = 6_000_000, startBps = 3_000_000, receiverReorderTolerant = true)
+        val c = BitrateController(minBps = 500_000, maxBps = 6_000_000, startBps = 3_000_000)
         var naks = 0L
         var mainPackets = 0L
         var helperPackets = 0L
@@ -715,5 +716,31 @@ class BitrateControllerTest {
         bond(congested, wifi = true)
         assertTrue(congested.lastAction.startsWith("up (link back"), congested.lastAction)
         assertTrue(congested.targetBps > after, "restored: ${congested.targetBps} vs $after")
+    }
+
+    @Test fun receiverShadowNeverChangesTheLiveTarget() {
+        val original = BitrateController(1_000_000, 6_000_000)
+        val shadow = BitrateController(1_000_000, 6_000_000)
+        val active = BitrateController(1_000_000, 6_000_000)
+        var cuts = 0
+        var proposals = 0
+        repeat(48) { i ->
+            val n = i / 4 + 1L
+            now += 250
+            val s = ReceiverSample("test", "gen", 1, n, n * 1000, n * 1000, n * 500, n * 10)
+            val tx = stats(0, (original.targetBps * 1.15).toLong())
+            fun report(enabled: Boolean) = s.bind("test", "gen", s.atMs, now, 0, enabled)
+            assertEquals(original.update(now, tx), shadow.update(now, tx, receiver = report(false)))
+            assertEquals(original.lastAction, shadow.lastAction)
+            if (shadow.receiverAction == "reduce") proposals++
+            active.update(now, stats(0, (active.targetBps * 1.15).toLong()), receiver = report(true))
+            if (active.lastAction == "down (receiver skips)") cuts++
+        }
+        assertEquals(1, proposals)
+        assertEquals(1, cuts)
+        assertTrue(active.targetBps < original.targetBps)
+        val before = active.targetBps
+        run(active, 5.0, 0)
+        assertTrue(active.targetBps > before)
     }
 }

@@ -6,6 +6,8 @@ import srtlakt.SrtlaEvent
 import srtlakt.SrtlaSender
 import srtlakt.abr.BitrateController
 import srtlakt.abr.DelayPreset
+import srtlakt.abr.ReceiverInput
+import srtlakt.abr.ReceiverSample
 import java.io.File
 import java.io.PrintWriter
 import java.net.InetAddress
@@ -24,6 +26,9 @@ srtla-send-kt — SRTLA sender (srtla-kt) for desktop/container testing
   --synth HOST:PORT               built-in encoder-shaped source sending MPEG-TS-sized datagrams to an SRT caller
   --bitrate BPS                   synth bitrate (fixed), or the ceiling with --abr (default 6000000)
   --min-bitrate BPS               ABR floor (default 1000000)
+  --fixture FILE                  insert a 600 kbps MPEG-TS test clip into synth traffic
+  --receiver FILE                 poll local Stay-live receiver counters for the benchmark
+  --apply-receiver                use receiver decisions (default: log proposals only)
   --abr fast|balanced|rock        drive the synth bitrate with the delay-based controller (srtlakt.abr)
 """
 
@@ -37,6 +42,9 @@ fun main(args: Array<String>) {
     var synthTo: InetSocketAddress? = null
     var bitrate = 6_000_000
     var minBitrate = 1_000_000
+    var fixture: File? = null
+    var receiverFile: File? = null
+    var applyReceiver = false
     var abr: DelayPreset? = null
 
     var i = 0
@@ -50,6 +58,9 @@ fun main(args: Array<String>) {
                 val local = spec.substringAfter('=').substringBefore('@')
                 links += Triple(label, local, hostPort(spec.substringAfter('@')))
             }
+            "--fixture" -> fixture = File(next())
+            "--receiver" -> receiverFile = File(next())
+            "--apply-receiver" -> applyReceiver = true
             "--stats" -> statsFile = File(next())
             "--conn-timeout" -> connTimeout = next().toLong()
             "--dedup-ms" -> dedupMs = next().toLong()
@@ -85,13 +96,26 @@ fun main(args: Array<String>) {
 
     val out: PrintWriter? = statsFile?.let { PrintWriter(it.outputStream().buffered(), true) }
     val controller = abr?.let { BitrateController(minBitrate, bitrate, preset = it) }
-    val synth = synthTo?.let { SynthSource(it, controller?.targetBps ?: bitrate).start() }
+    val synth = synthTo?.let { SynthSource(it, controller?.targetBps ?: bitrate, fixture = fixture?.readBytes()).start() }
     Runtime.getRuntime().addShutdownHook(Thread { synth?.stop(); sender.close(); out?.close() })
     if (synth != null) println("${ts()} synth source -> ${synthTo.hostString}:${synthTo.port} at ${synth.bitrateBps / 1000} kbps" + (abr?.let { ", ABR $it" } ?: ""))
     var nextStatsMs = System.currentTimeMillis() + 1_000
+    var report: ReceiverInput? = null
+    var nextPoll = Long.MIN_VALUE
     while (true) {
         Thread.sleep(250)
-        if (controller != null && synth != null) synth.bitrateBps = controller.update(System.nanoTime() / 1_000_000, sender.stats)
+        if (controller != null && synth != null) {
+            val now = System.nanoTime() / 1_000_000
+            if (receiverFile != null && now >= nextPoll) {
+                val sample = runCatching { ReceiverSample.parse(receiverFile.readText()) }.getOrNull()
+                report = sample?.bind("netem", sample.generation, System.currentTimeMillis(), now, 0, applyReceiver)
+                nextPoll = now + 2_000
+            }
+            synth.bitrateBps = controller.update(now, sender.stats, receiver = report)
+            controller.receiverDelta?.let { d ->
+                println("${ts()} RECEIVER seq=${d.sequence} ms=${d.durationMs} unique=${d.received} skipped=${d.lost} advice=${controller.receiverAction} active=$applyReceiver")
+            }
+        }
         if (System.currentTimeMillis() < nextStatsMs) continue
         nextStatsMs += 1_000
         val s = sender.stats

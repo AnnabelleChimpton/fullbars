@@ -946,6 +946,13 @@ fun ConnectionsPage(c: SetupController, nav: Navigator) = PageScaffold("Combine 
             checked = serverCues,
             onCheckedChange = { serverCues = it; StreamSettings.setServerCues(ctx, it) },
         )
+        var receiverAbr by remember { mutableStateOf(StreamSettings.receiverAbr(ctx)) }
+        SwitchRow(
+            "Adapt to server loss (experimental)",
+            supporting = "When your server reports missing packets, pause quality increases or lower the bitrate. Off logs suggestions only.",
+            checked = receiverAbr,
+            onCheckedChange = { receiverAbr = it; StreamSettings.setReceiverAbr(ctx, it) },
+        )
         SectionHeader("Delay")
         Column(Modifier.selectableGroup()) {
             StreamDelay.entries.forEach { d ->

@@ -2,6 +2,7 @@ package app.irlsupreme.service
 
 import org.junit.Assert.*
 import org.junit.Test
+import srtlakt.abr.ReceiverSample
 
 class ServerAirTest {
     private val monitor = AirMonitor("current")
@@ -10,6 +11,35 @@ class ServerAirTest {
         video: Long = time, audio: Long = time, phone: Long = audio,
     ) = BrbStatus(source, "twitch", null, false, true, stream = "current",
         media = ServerMedia(stream, generation, source, time, video, audio, phone))
+
+    @Test fun receiverRequiresFreshEvidenceFromTheSameLiveKeeper() {
+        monitor.observe(status(100_000), 0)
+        val report = ReceiverSample("current", "one", 1, 3, 100_500, 3000, 900, 4)
+        val reply = status(101_000).copy(receiver = report)
+        val live = monitor.observe(reply, 1_000)
+        fun input(st: BrbStatus, rtt: Long = 200) = st.receiverInput("current", live, 1_000, rtt, false)
+        val valid = requireNotNull(input(reply))
+        assertEquals(3800L, valid.expiresMs)
+        assertFalse(valid.active)
+        assertNull(input(reply, 3000))
+        assertNull(input(reply.copy(needKeyframe = true)))
+        assertNull(input(reply.copy(stream = "next")))
+        assertNull(input(reply.copy(receiver = report.copy(generation = "old"))))
+        assertNull(input(reply.copy(receiver = null)))
+        assertNull(reply.receiverInput("current", live.at(6000), 6000, 0, true))
+    }
+
+    @Test fun backupAudioLoopDoesNotRenewPhoneAudio() {
+        monitor.observe(status(100_000, "weak", phone = 0), 0)
+        val loop = monitor.observe(status(101_000, "weak", phone = 0), 1000)
+        assertTrue(loop.audio)
+        assertNull(loop.phoneAudioAt)
+        val voice = monitor.observe(status(102_000, "weak"), 2000)
+        assertEquals(2000L, voice.phoneAudioAt)
+        val stale = monitor.observe(status(107_000, "weak", phone = 102_000), 7000)
+        assertTrue(stale.audio)
+        assertNull(stale.phoneAudioAt)
+    }
 
     @Test fun freshHttpCannotKeepFrozenVideoAlive() {
         assertEquals(AirMode.RESTORING, monitor.observe(status(100_000), 0).mode)

@@ -1,5 +1,7 @@
 package app.irlsupreme.service
 
+import srtlakt.abr.ReceiverInput
+
 /** Times of successful keeper writes, on the same clock as serverMs. Phone audio excludes server filler. */
 data class ServerMedia(
     val stream: String, val generation: String, val source: String,
@@ -15,10 +17,12 @@ internal data class AirReading(
     val confirmedAt: Long? = null,
     val expiresAt: Long = Long.MAX_VALUE,
     val audioAt: Long? = null,
+    val phoneAudioAt: Long? = null,
 ) {
     fun at(now: Long) = when {
         now >= expiresAt -> AirReading(confirmedAt = confirmedAt)
-        audioAt != null && now - audioAt >= MEDIA_TTL_MS -> copy(audio = false)
+        audioAt != null && now - audioAt >= MEDIA_TTL_MS -> copy(audio = false, phoneAudioAt = null)
+        phoneAudioAt != null && now - phoneAudioAt >= MEDIA_TTL_MS -> copy(phoneAudioAt = null)
         else -> this
     }
 }
@@ -30,6 +34,7 @@ internal class AirMonitor(private val stream: String) {
     private var audioVerified = false
     private var lastVideo: Long? = null
     private var lastAudio: Long? = null
+    private var lastPhoneAudio: Long? = null
     private var lastConfirmed: Long? = null
 
     fun observe(status: BrbStatus?, now: Long, requestMs: Long = 0): AirReading {
@@ -48,6 +53,7 @@ internal class AirMonitor(private val stream: String) {
             audioVerified = false
             lastVideo = null
             lastAudio = null
+            lastPhoneAudio = null
         }
         // Never refresh the local deadline just because HTTP replayed the same snapshot.
         fun observedAt(stamp: Long): Long? {
@@ -59,6 +65,9 @@ internal class AirMonitor(private val stream: String) {
         if (old == null || m.videoMs > old.videoMs) lastVideo = video
         val seen = lastVideo ?: return interrupt(AirMode.UNCONFIRMED)
         if (now - seen >= MEDIA_TTL_MS) return interrupt(AirMode.UNCONFIRMED)
+        if (old != null && m.phoneAudioMs != old.phoneAudioMs) {
+            lastPhoneAudio = if (m.phoneAudioMs > old.phoneAudioMs) observedAt(m.phoneAudioMs) else null
+        }
         val audioMs = if (m.source == "live") m.phoneAudioMs else m.audioMs
         val oldAudio = if (m.source == "live") old?.phoneAudioMs else old?.audioMs
         if (oldAudio == null || audioMs != oldAudio) lastAudio = observedAt(audioMs)
@@ -74,7 +83,7 @@ internal class AirMonitor(private val stream: String) {
             "weak" -> AirMode.WEAK
             else -> AirMode.PROGRAM
         }
-        return AirReading(mode, audio, seen, seen + MEDIA_TTL_MS, lastAudio)
+        return AirReading(mode, audio, seen, seen + MEDIA_TTL_MS, lastAudio, lastPhoneAudio).at(now)
     }
 
     private fun interrupt(mode: AirMode): AirReading {
@@ -122,4 +131,14 @@ internal class AirCues {
         }
         return null
     }
+}
+
+/** A server can still be serving the old stream while the next route is configured. */
+internal fun BrbStatus.receiverInput(
+    expected: String, reading: AirReading, nowMs: Long, roundTripMs: Long, active: Boolean,
+): ReceiverInput? {
+    val m = media ?: return null
+    if (stream != expected || m.stream != expected || state != m.source || needKeyframe) return null
+    if (reading.mode != AirMode.PROGRAM && reading.mode != AirMode.WEAK) return null
+    return receiver?.bind(expected, m.generation, m.serverMs, nowMs, roundTripMs, active)
 }

@@ -32,10 +32,13 @@ class SessionStore(private val context: Context) {
         return now
     }
 
-    fun markEnded(summary: SessionSummary?) {
+    fun timeline(): String? = prefs.getString("s_timeline", null)?.takeIf { it.isNotBlank() }
+
+    fun markEnded(summary: SessionSummary?, timeline: String? = null) {
         prefs.edit {
             putBoolean(LIVE, false)
             if (summary != null) {
+                putString("s_timeline", timeline)
                 putLong("s_start", summary.startedAtMs).putLong("s_end", summary.endedAtMs)
                     .putLong("s_live", summary.liveSinceMs).putInt("s_drops", summary.recoveredDrops)
                     .putInt("s_enc", summary.encoderRecoveries).putLong("s_bytes", summary.bytesSent)

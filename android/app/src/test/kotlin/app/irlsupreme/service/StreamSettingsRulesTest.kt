@@ -41,7 +41,7 @@ class StreamSettingsRulesTest {
         assertEquals(2_000, StreamRules.bonded("h", 5000, "live/x", null, StreamDelay.BALANCED, null).latencyMs)
         assertEquals(4_000, StreamRules.bonded("h", 5000, "live/x", "pw", StreamDelay.ROCK_SOLID, null).latencyMs)
         assertEquals(listOf(2_000, 4_000), StreamDelay.entries.map { it.latencyMs })
-        assertTrue("the paired server waits out reordering", StreamRules.bonded("h", 5000, "s", null, StreamDelay.BALANCED, null).receiverReorderTolerant)
+        assertEquals("live/x", StreamRules.bonded("h", 5000, "live/x", null, StreamDelay.BALANCED, null).streamId)
         assertFalse("mobile data shares the load as before", StreamRules.bonded("h", 5000, "s", null, StreamDelay.BALANCED, null).cellularAsSecondary)
     }
 

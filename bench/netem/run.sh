@@ -26,6 +26,8 @@
 #                         aggregate and stepdown, else 6000000 (the app's default ceiling). Without ABR, a fixed
 #                         rate: 9000000 for skew, else 3000000.
 #   SEED=1  SINK=srt|keeper  REORDER=64 (staylive's -reorder)
+#   FEEDBACK=off|shadow|active  paired receiver counters (staylive, synth ABR only)
+#   RANDOM_TIMING=1       seed the timing of stepdown and tunnel within a 4-second window
 #   SKIP_BUILD=1          reuse the images already built (nothing is fetched)
 #   GRADLE=./gradlew      how to build the sender CLI from srtla-kt/
 #
@@ -58,6 +60,32 @@ HERE=$(pwd)
 REPO=$(cd ../.. && pwd)
 SENDER=${SENDER:-ours}
 SOURCE=${SOURCE:-x264}
+FEEDBACK=${FEEDBACK:-off}
+FEED_FLAG=""
+case "$FEEDBACK" in
+  shadow|active)
+    if [ "$RECEIVER:$SOURCE:$SENDER" != staylive:synth:ours ] || [ -z "${ABR:-}" ]; then
+      echo "receiver feedback needs staylive with our synthetic ABR sender" >&2; exit 2
+    fi
+    FEED_FLAG="-bench-feedback /out/receiver.json"
+    SENDER_ARGS="${SENDER_ARGS:-} --receiver /out/receiver.json"
+    if [ "$FEEDBACK" = active ]; then SENDER_ARGS="$SENDER_ARGS --apply-receiver"; fi ;;
+  off) ;;
+  *) echo "unknown feedback mode" >&2; exit 2 ;;
+esac
+MEDIA=${MEDIA:-0}
+case "$MEDIA:${RANDOM_TIMING:-0}" in
+  [01]:[01]) ;;
+  *) echo "MEDIA and RANDOM_TIMING must be 0 or 1" >&2; exit 2 ;;
+esac
+SIZE=1920x1080
+if [ "$MEDIA" = 1 ]; then
+  if [ "$RECEIVER:$SOURCE:$SENDER" != staylive:synth:ours ]; then
+    echo "MEDIA needs staylive and our synth sender" >&2; exit 2
+  fi
+  SIZE=640x360
+  SENDER_ARGS="${SENDER_ARGS:-} --fixture /out/fixture.ts"
+fi
 RUN_ID=$(date +%Y%m%d-%H%M%S)-$RECEIVER-$SCENARIO-s$SEED$([ "$SENDER" = ours ] || echo "-$SENDER")
 OUT="$HERE/results/$RUN_ID"
 REL="results/$RUN_ID" # what the logs print: no absolute paths in anything a run leaves behind
@@ -115,11 +143,17 @@ if [ "$SINK" = keeper ]; then
   # asking for a missing one, and covers dropouts with a slate). The slate is encoded like the source so the splice
   # is valid.
   docker run --rm -v "$OUT:/out" --entrypoint sh netem-tools -c "ffmpeg -nostdin -loglevel error \
-    -f lavfi -i color=c=0x1d1f3a:s=1920x1080:r=30 -f lavfi -i anullsrc=r=48000:cl=mono -t 4 \
+    -f lavfi -i color=c=0x1d1f3a:s=$SIZE:r=30 -f lavfi -i anullsrc=r=48000:cl=mono -t 4 \
     -c:v libx264 -preset veryfast -tune zerolatency -b:v $BITRATE -maxrate $BITRATE -bufsize 2M -g 60 -pix_fmt yuv420p \
     -c:a aac -b:a 128k -f mpegts /out/slate.ts"
+  if [ "$MEDIA" = 1 ]; then
+    docker run --rm -v "$OUT:/out" --entrypoint ffmpeg netem-tools -nostdin -loglevel error \
+      -f lavfi -i testsrc2=size=$SIZE:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t "$((DURATION + 10))" \
+      -c:v libx264 -preset veryfast -tune zerolatency -b:v 390k -maxrate 390k -bufsize 390k -g 60 -sc_threshold 0 \
+      -c:a aac -b:a 80k -muxrate 600k -f mpegts /out/fixture.ts
+  fi
   docker run -d --name netem-sink --network container:netem-receiver -v "$OUT:/out" --entrypoint sh netem-keeper -c \
-    "stay-live -listen :4001 -latency 2s -reorder ${REORDER:-64} -slate /out/slate.ts -events /out/keeper-events.jsonl > /out/received.ts 2>/out/sink.log" >/dev/null
+    "stay-live $FEED_FLAG -listen :4001 -latency 2s -reorder ${REORDER:-64} -slate /out/slate.ts -events /out/keeper-events.jsonl > /out/received.ts 2>/out/sink.log" >/dev/null
 else
   docker run -d --name netem-sink --network container:netem-receiver -v "$OUT:/out" --entrypoint sh netem-tools -c \
     "srt-live-transmit -s:1000 -pf:json -statsout:/out/sink-srt-stats.jsonl \
@@ -155,6 +189,9 @@ for i in 1 2 3; do docker network connect --ip 10.31.$i.20 netem-up$i netem-send
 docker start netem-sender >/dev/null
 T0=$(date +%s) # the sender's stats count seconds from about here
 event() { # event <name> [link]: machine-readable timeline for verify.py, in the sender's time base
+  if [ "$MEDIA" = 1 ]; then
+    wc -c < "$OUT/received.ts" > "$OUT/$1.offset"
+  fi
   printf '{"t":%d,"event":"%s"%s}\n' $(( $(date +%s) - T0 )) "$1" "${2:+,\"link\":\"$2\"}" >> "$OUT/harness-events.jsonl"
 }
 sleep 3
@@ -185,6 +222,7 @@ COMMIT=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
 git -C "$REPO" diff --quiet HEAD 2>/dev/null || COMMIT="$COMMIT-dirty"
 cat > "$OUT/meta.json" <<JSON
 {"run":"$RUN_ID","commit":"$COMMIT","receiver":"$RECEIVER","scenario":"$SCENARIO","seed":$SEED,"duration_s":$DURATION,
+ "feedback":"$FEEDBACK","media_fixture":$MEDIA,"random_timing":${RANDOM_TIMING:-0},
  "bitrate":"$BITRATE","sender":"$SENDER","source":"$SOURCE","abr":"${ABR:-}","sink":"$SINK","capacity_kbps":$CAPACITY_KBPS,
  "synth_bps":$( [ "$SOURCE" = synth ] && echo "$SYNTH_BPS" || echo null ),"synth_bps_is_ceiling":$( [ -n "${ABR:-}" ] && echo true || echo false )}
 JSON
@@ -194,6 +232,13 @@ log "commit=$COMMIT source=$SOURCE${ABR:+ abr=$ABR} receiver=$RECEIVER scenario=
 # A seeded schedule for the scenarios that move things around, so a seed replays the same timeline (netem's own
 # randomness isn't seeded, which is why the CI job (weekly, .github/workflows/netem.yml) reports medians over several runs).
 jitter() { python3 -c "import random,sys; random.seed(int(sys.argv[1])); print(' '.join(str(random.randint(0, 999)) for _ in range(64)))" "$SEED"; }
+START=20
+if [ "${RANDOM_TIMING:-0}" = 1 ]; then
+  read -r -a J <<< "$(jitter)"
+  START=$((16 + J[0] % 4))
+  # Vary the offset within a GOP as well as the whole-second start.
+  sleep "0.$((100 + J[1] % 900))"
+fi
 case "$SCENARIO" in
   clean) sleep "$DURATION" ;;
   lossy)
@@ -215,19 +260,19 @@ case "$SCENARIO" in
     sleep 20; netem "$UP2" off; event up up2
     sleep $((DURATION - 40)) ;;
   tunnel)
-    sleep 20; for d in "$UP1" "$UP2" "$UP3"; do netem "$d" loss 100%; done; event down all
+    sleep "$START"; for d in "$UP1" "$UP2" "$UP3"; do netem "$d" loss 100%; done; event down all
     sleep 15; for d in "$UP1" "$UP2" "$UP3"; do netem "$d" off; done; event up all
-    sleep $((DURATION - 35)) ;;
+    sleep $((DURATION - START - 15)) ;;
   stepdown)
     netem "$UP1" delay 40ms rate 2400kbit
     netem "$UP2" delay 60ms rate 2mbit
     netem "$UP3" delay 30ms rate 1600kbit
-    sleep 20
+    sleep "$START"
     netem "$UP1" delay 40ms rate 1mbit
     netem "$UP2" delay 60ms rate 800kbit
     netem "$UP3" delay 30ms rate 700kbit
     event step all
-    sleep $((DURATION - 20)) ;;
+    sleep $((DURATION - START)) ;;
   handover)
     netem "$UP1" delay 40ms; netem "$UP2" delay 70ms; netem "$UP3" delay 50ms
     read -r -a J <<< "$(jitter)"
@@ -260,6 +305,14 @@ docker logs netem-sender > "$OUT/sender.log" 2>&1 || true
 docker logs netem-receiver > "$OUT/receiver.log" 2>&1 || true
 docker logs netem-source > "$OUT/source.log" 2>&1 || true
 docker rm -f netem-source >/dev/null; sleep 3; docker stop -t 3 netem-sink >/dev/null 2>&1 || true; docker rm -f netem-sink >/dev/null
+# Freeze the stats file before verify.py reads it, including during the offline decode.
+docker stop -t 2 netem-sender >/dev/null
+if [ "$MEDIA" = 1 ]; then
+  docker run --rm -v "$OUT:/out" --entrypoint ffmpeg netem-tools -nostdin -nostats -i /out/received.ts \
+    -vf scale=32:18,format=gray,showinfo \
+    -af astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=/out/audio.txt \
+    -f null - 2>"$OUT/decode.log"
+fi
 if [ "$SOURCE" != synth ]; then
   # Video timestamps for the gap check, and decode errors; verify.py does the arithmetic.
   docker run --rm -v "$OUT:/out" --entrypoint sh netem-tools -c '

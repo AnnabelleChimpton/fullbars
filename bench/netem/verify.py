@@ -197,6 +197,19 @@ def main(out):
             except ValueError:
                 res[k.strip()] = None
 
+    if meta.get("media_fixture") and meta.get("scenario") in ("tunnel", "stepdown"):
+        from media import decode_metrics
+        marker = "up" if meta["scenario"] == "tunnel" else "step"
+        res.update(decode_metrics((out / "decode.log").read_text(), (out / "audio.txt").read_text(),
+                                  int((out / (marker + ".offset")).read_text())))
+    if meta.get("feedback") in ("shadow", "active"):
+        decisions = re.findall(r"RECEIVER .*?advice=(\w+)", (out / "sender.log").read_text())
+        # A local cut can take priority on the poll tick, followed by a hold on a later tick.
+        # Count sampled active holds separately from advice at the instant of a fresh report.
+        res.update(receiver_hold_samples=sum(r.get("abr") == "hold (receiver skips)" for r in rows),
+                   receiver_intervals=len(decisions), receiver_holds=decisions.count("hold"),
+                   receiver_reductions=decisions.count("reduce"))
+
     # Our sender's view.
     if rows:
         last = rows[-1]

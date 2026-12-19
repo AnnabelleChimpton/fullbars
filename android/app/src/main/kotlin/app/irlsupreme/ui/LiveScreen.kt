@@ -851,7 +851,13 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                 flipSaid?.let { contentDescription = it }
             },
         )
-        if (pocketScreen) PocketScreenOverlay(pill, said, ending, cameraDropped = standIn == StandIn.DROPPED, onLeave = { pocketScreen = false })
+        if (pocketScreen) PocketScreenOverlay(
+            pill, said, ending, cameraDropped = standIn == StandIn.DROPPED,
+            onMark = if (ending || state.preview || state.privacyLocked || state.scene == Scene.PRIVACY || state.liveSinceMs == 0L) null else ({
+                if (app.irlsupreme.service.SessionMonitor.markMoment(engine)) FbHaptics.play(view, HapticPattern.KEY)
+            }),
+            onLeave = { pocketScreen = false },
+        )
     }
 }
 
