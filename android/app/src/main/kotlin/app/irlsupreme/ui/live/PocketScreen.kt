@@ -50,13 +50,13 @@ private const val POCKET_BRIGHTNESS = 0.01f
  * pocket shouldn't light the screen up again.
  */
 @Composable
-internal fun PocketScreenOverlay(pill: PillModel, health: Health, ending: Boolean, cameraDropped: Boolean = false, onMark: (() -> Unit)? = null, onLeave: () -> Unit) {
+internal fun PocketScreenOverlay(pill: PillModel, health: Health, ending: Boolean, cameraDropped: Boolean = false, attention: Boolean = false, onMark: (() -> Unit)? = null, onLeave: () -> Unit) {
     val view = LocalView.current
     val window = remember(view) { view.context.findActivity()?.window }
     // Read once, before the first dimming, so a switch to an alarm and back never records the dim level as the one to
     // put back.
     val before = remember(window) { window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE }
-    val alarm = pocketAlarm(health, ending, cameraDropped)
+    val alarm = attention || pocketAlarm(health, ending, cameraDropped)
     DisposableEffect(window, alarm) {
         window?.let { w -> w.attributes = w.attributes.apply { screenBrightness = if (alarm) before else POCKET_BRIGHTNESS } }
         onDispose { window?.let { w -> w.attributes = w.attributes.apply { screenBrightness = before } } }
@@ -85,11 +85,12 @@ internal fun PocketScreenOverlay(pill: PillModel, health: Health, ending: Boolea
         val lineW = 220.dp
         Column(
             Modifier
-                .offset(x = (maxWidth - lineW).coerceAtLeast(0.dp) * fx, y = (maxHeight - 56.dp).coerceAtLeast(0.dp) * fy)
+                .offset(x = (maxWidth - lineW).coerceAtLeast(0.dp) * fx, y = (maxHeight - (if (attention) 110.dp else 56.dp)).coerceAtLeast(0.dp) * fy)
                 .widthIn(max = lineW)
                 .clearAndSetSemantics {},
         ) {
-            Text(headline, style = FbLiveType.L2, color = if (alarm) OverVideo.text else OverVideo.text.copy(alpha = 0.35f), maxLines = 1)
+            Text(headline, style = FbLiveType.L2, color = if (alarm) OverVideo.text else OverVideo.text.copy(alpha = 0.35f), maxLines = if (alarm) 2 else 1)
+            if (attention) pill.second?.let { Text(it, style = FbLiveType.L3, color = OverVideo.text, maxLines = 2) }
             Text(if (onMark != null) "Hold to mark · Double tap to leave" else "Double tap to leave", style = FbLiveType.L3, color = OverVideo.text2.copy(alpha = if (alarm) 0.8f else 0.3f), maxLines = 1)
         }
     }

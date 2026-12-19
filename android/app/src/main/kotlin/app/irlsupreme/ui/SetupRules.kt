@@ -80,21 +80,24 @@ internal data class ReadyVerdict(val text: String, val ready: Boolean, val sugge
 internal fun readyVerdict(blocker: Blocker?, preflight: Preflight?, quality: Quality): ReadyVerdict = when {
     blocker != null -> ReadyVerdict(blocker.text, ready = false)
     preflight == null -> ReadyVerdict("Checking your setup…", ready = false)
-    preflight.verdict.level == Level.GOOD -> ReadyVerdict("Ready for ${quality.title}", ready = true)
+    preflight.verdict.level == Level.GOOD -> ReadyVerdict(
+        if (preflight.readings.brbPort != null) "Server reachable" else "Ready for ${quality.title}", ready = true,
+    )
     else -> ReadyVerdict(
         preflight.verdict.text, ready = false, suggest720 = preflight.verdict.suggest720 && quality == Quality.HD1080, warning = true,
     )
 }
 
-/**
- * A clean test: it reached Twitch, nothing dropped, the video never had to recover and nothing failed. Only
- * then does Home hand the streamer straight on to "Go live now"; any doubt and Test stays selected.
- */
 /** A stream closed from its preview: it never went live and nothing went wrong, so there's no recap to show. */
 internal fun cancelledPreview(s: SessionSummary): Boolean = s.liveSinceMs == 0L && s.lastError == null && s.bytesSent == 0L
 
-internal fun isCleanTest(s: SessionSummary, wasTest: Boolean): Boolean =
-    wasTest && s.liveDurationMs > 0 && s.recoveredDrops == 0 && s.encoderRecoveries == 0 && s.lastError == null
+/** Only a bonded private test with current server evidence may select Live automatically. */
+internal fun isCleanTest(
+    s: SessionSummary, wasTest: Boolean, bonded: Boolean = false,
+    report: app.irlsupreme.service.BondedReport? = null,
+): Boolean =
+    wasTest && s.liveDurationMs > 0 && s.recoveredDrops == 0 && s.encoderRecoveries == 0 && s.lastError == null &&
+        (!bonded || report?.check == app.irlsupreme.service.TestCheck.READY)
 
 /**
  * Combine on, Twitch chosen, but neither sign-in nor a key: the BRB server keeps whatever output it already has (set on

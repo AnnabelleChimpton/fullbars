@@ -4,8 +4,6 @@ import android.content.Context
 import android.util.Log
 import app.irlsupreme.engine.StreamEngine
 import app.irlsupreme.engine.ConnectionPhase
-import app.irlsupreme.engine.Health
-import app.irlsupreme.engine.Scene
 import app.irlsupreme.ui.theme.FbHaptics
 import app.irlsupreme.ui.theme.HapticPattern
 import kotlinx.coroutines.Dispatchers
@@ -53,14 +51,11 @@ internal class BondedSession(
                 val reading = monitor.observe(status, at, at - now)
                 val current = engine.state.value
                 if (current.running && !current.preview) {
-                    val reconnecting = current.connection == ConnectionPhase.FAILED ||
-                        current.liveSinceMs != 0L && current.connection != ConnectionPhase.LIVE
-                    val camera = current.scene == Scene.LIVE && !current.privacyLocked && !current.weakSignal &&
-                        current.health != Health.CAMERA_LOST
-                    val cue = cues.update(reading, at, reconnecting, camera)
+                    val operator = OperatorState(current, reading)
+                    val cue = cues.update(reading, at, operator.reconnecting, operator.camera, operator.micFault, operator.micOn)
                     // Stop and publication both run on Main. Cancellation discards a late poll from an old stream.
                     withContext(Dispatchers.Main.immediate) {
-                        mutableAir.value = reading
+                        mutableAir.value = reading.copy(monitoringLost = cues.monitoringLost, audioTrouble = cues.audioTrouble)
                         val live = current.connection == ConnectionPhase.LIVE
                         engine.reportReceiver(if (live) status?.receiverInput(
                             stream, reading, receivedAt, at - now, receiverAbr,
@@ -69,6 +64,9 @@ internal class BondedSession(
                             AirCue.STARTED -> HapticPattern.WENT_LIVE
                             AirCue.BACKUP -> HapticPattern.WORSE
                             AirCue.LOST -> HapticPattern.RECONNECTING
+                            AirCue.MONITOR -> HapticPattern.MONITOR_LOST
+                            AirCue.OUTPUT -> HapticPattern.OUTPUT_STALLED
+                            AirCue.MIC, AirCue.AUDIO -> HapticPattern.MIC_LOST
                             AirCue.RECOVERED -> HapticPattern.RECOVERED
                             null -> null
                         }

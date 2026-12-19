@@ -636,7 +636,7 @@ func TestStatusDistinguishesConfiguredRouteFromActualMedia(t *testing.T) {
 	c := &control{dir: dir}
 	var tracker airTracker
 	tracker.add("LIVE (session 1)")
-	media := mediaProgress{Stream: "streamAAAAAAAA", Generation: "one", Source: "live", VideoMs: 101, AudioMs: 102, PhoneAudioMs: 102}
+	media := mediaProgress{Primary: primaryProgress{State: "delayed", Overflows: 3}, Stream: "streamAAAAAAAA", Generation: "one", Source: "live", VideoMs: 101, AudioMs: 102, PhoneAudioMs: 102}
 	if !tracker.setKeeper(keeperStatus{Media: media}) {
 		t.Fatal("missing initial progress")
 	}

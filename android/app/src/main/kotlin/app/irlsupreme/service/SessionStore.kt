@@ -34,11 +34,21 @@ class SessionStore(private val context: Context) {
 
     fun timeline(): String? = prefs.getString("s_timeline", null)?.takeIf { it.isNotBlank() }
 
-    fun markEnded(summary: SessionSummary?, timeline: String? = null) {
+    fun bondedReport(): BondedReport? {
+        val check = TestCheck.entries.firstOrNull { it.name == prefs.getString("s_check", null) } ?: return null
+        return BondedReport(check, prefs.getLong("s_backup", 0), prefs.getBoolean("s_output", false), prefs.getBoolean("s_mic", false))
+    }
+
+    fun markEnded(summary: SessionSummary?, timeline: String? = null, report: BondedReport? = null) {
         prefs.edit {
             putBoolean(LIVE, false)
             if (summary != null) {
                 putString("s_timeline", timeline)
+                putString("s_check", report?.check?.name).putLong("s_backup", report?.backupMs ?: 0L)
+                    .putBoolean("s_output", report?.outputTrouble == true).putBoolean("s_mic", report?.micTrouble == true)
+                putString("s_rungs", summary.thermalRungMs.joinToString(","))
+                putInt("s_battery_start", summary.batteryStartPct).putInt("s_battery_end", summary.batteryEndPct)
+                    .putLong("s_battery_span", summary.batterySpanMs)
                 putLong("s_start", summary.startedAtMs).putLong("s_end", summary.endedAtMs)
                     .putLong("s_live", summary.liveSinceMs).putInt("s_drops", summary.recoveredDrops)
                     .putInt("s_enc", summary.encoderRecoveries).putLong("s_bytes", summary.bytesSent)
@@ -57,6 +67,9 @@ class SessionStore(private val context: Context) {
             encoderRecoveries = prefs.getInt("s_enc", 0), bytesSent = prefs.getLong("s_bytes", 0),
             peakThermalStatus = prefs.getInt("s_heat", 0), lowestBitrate = prefs.getInt("s_low", 0),
             lastError = prefs.getString("s_err", null),
+            thermalRungMs = prefs.getString("s_rungs", null)?.split(",")?.mapNotNull { it.toLongOrNull() }.orEmpty(),
+            batteryStartPct = prefs.getInt("s_battery_start", -1), batteryEndPct = prefs.getInt("s_battery_end", -1),
+            batterySpanMs = prefs.getLong("s_battery_span", 0),
         )
     }
 

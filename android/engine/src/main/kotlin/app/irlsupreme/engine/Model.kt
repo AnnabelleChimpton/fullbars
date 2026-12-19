@@ -360,6 +360,8 @@ data class EngineState(
     /** What the phone camera last reported doing (stabilisation, real frame rate, exposure); null when unknown. */
     val captureStats: CaptureStats? = null,
     val privacyLocked: Boolean = false,
+    /** The active music mixer is suppressing voice, independently of manual mute. */
+    val musicMicOff: Boolean = false,
 ) {
     /** The single health indicator the live screen shows. */
     val health: Health

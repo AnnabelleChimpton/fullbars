@@ -203,7 +203,7 @@ fun HomeScreen(c: SetupController, nav: Navigator) {
         LaunchedEffect(recap?.endedAtMs) {
             if (recap == null) return@LaunchedEffect
             scroll.scrollTo(0)
-            if (countUp) announce(view, recapAnnouncement(recap, c.lastStartWasTest, c.lastStartWasBonded))
+            if (countUp) announce(view, recapAnnouncement(recap, c.lastStartWasTest, c.lastStartWasBonded, c.recapReport))
         }
         Column(m.verticalScroll(scroll).padding(bottom = 24.dp)) {
             ServerStillOnAir(c)
@@ -452,7 +452,7 @@ private fun RecapSlot(c: SetupController, countUp: Boolean, reduced: Boolean, on
                 v.summary, wasTest = c.lastStartWasTest, bonded = c.lastStartWasBonded, links = c.recapLinks,
                 countUp = countUp, onOpenInspector = c::openInspector, onDone = onDone,
                 hear = if (c.lastStartWasTest && v.summary.liveDurationMs > 0) ({ HearTestStream(v.summary.endedAtMs) }) else null,
-                support = c.recapSupport, raid = c.recapRaid, timeline = c.recapTimeline, viaObs = c.lastStartWasObs,
+                support = c.recapSupport, raid = c.recapRaid, timeline = c.recapTimeline, report = c.recapReport, viaObs = c.lastStartWasObs,
             )
         }
     }

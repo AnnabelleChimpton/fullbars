@@ -183,7 +183,10 @@ import app.irlsupreme.ui.theme.FbMotion
 import app.irlsupreme.ui.theme.FbShape
 import app.irlsupreme.ui.theme.FbSpace
 import app.irlsupreme.ui.theme.LocalFbColors
-import app.irlsupreme.service.AirMode
+import app.irlsupreme.service.OperatorState
+import app.irlsupreme.service.SessionMonitor
+import app.irlsupreme.service.TestCheck
+import app.irlsupreme.service.AirReading
 import app.irlsupreme.service.BondedSession
 import app.irlsupreme.service.StreamSettings
 import app.irlsupreme.ui.theme.HapticPattern
@@ -550,12 +553,13 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
     val musicMicOff = remember(cardMusic, offeredScenes) {
         offeredScenes.filter { app.irlsupreme.service.CardMusicRules.micOff(it, cardMusic) }.toSet()
     }
+    val elapsed = android.os.SystemClock.elapsedRealtime()
+    val operator = OperatorState(state, if (bonded) serverAir.at(elapsed) else AirReading())
     val pill = pillModel(
-        state, said, isTest, bonded, ending, air = serverAir, elapsedMs = android.os.SystemClock.elapsedRealtime(),
-        musicMicOff = app.irlsupreme.service.CardMusicRules.micOff(state.scene, cardMusic),
+        state, said, isTest, bonded, ending, air = operator.air, elapsedMs = elapsed,
         standIn = standIn, cameraName = if (pocket != null) "Pocket 3" else "camera",
     )
-    val assertive = (pillAssertive(said) || bonded && serverAir.mode == AirMode.ERROR) && !ending
+    val assertive = (pillAssertive(said) || operator.needsAttention) && !ending
     val previous = rememberPrevious(said)
     val big = bigType(LocalDensity.current.fontScale)
 
@@ -574,10 +578,19 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         connecting = state.liveSinceMs == 0L,
         reconnecting = said == Health.RECONNECTING,
     )
-    val mic = micCell(state.micMuted, state.audioInput)
+    val mic = micCell(!operator.micOn, state.audioInput)
+    val testNotice = if (bonded && isTest && !state.preview && !ending) {
+        val check by SessionMonitor.testCheck.collectAsState()
+        when (check) {
+            TestCheck.READY -> "Server checks passed · End test to review"
+            TestCheck.SHORT -> "Checking sustained output…"
+            TestCheck.NO_MEDIA, null -> "Checking phone feed…"
+            else -> check?.message
+        }
+    } else null
     val noticeText = notice(
         holdHint = holdHintAt != 0L,
-        noAudio = if (state.micMuted) null else audioProblem(state.audioInput),
+        noAudio = if (operator.micFault) audioProblem(state.audioInput) else null,
         // On a card the pill already says "mic off"; the hint is for the camera, where nothing else does.
         firstMute = firstMuteAt != 0L && state.scene == Scene.LIVE,
         alert = alertNotice,
@@ -589,7 +602,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         micInput = micNoticeShown,
         pocketHint = pocketHintAt != 0L,
         battery = if (batteryNoticeAt != 0L) battery?.let(::batteryNotice) else null,
-    )
+    ) ?: testNotice
 
     val brb = state.scene != Scene.LIVE
     val actions = RailActions(
@@ -852,9 +865,9 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
             },
         )
         if (pocketScreen) PocketScreenOverlay(
-            pill, said, ending, cameraDropped = standIn == StandIn.DROPPED,
+            pill, said, ending, cameraDropped = standIn == StandIn.DROPPED, attention = operator.needsAttention,
             onMark = if (ending || state.preview || state.privacyLocked || state.scene == Scene.PRIVACY || state.liveSinceMs == 0L) null else ({
-                if (app.irlsupreme.service.SessionMonitor.markMoment(engine)) FbHaptics.play(view, HapticPattern.KEY)
+                if (SessionMonitor.markMoment(engine)) FbHaptics.play(view, HapticPattern.KEY)
             }),
             onLeave = { pocketScreen = false },
         )

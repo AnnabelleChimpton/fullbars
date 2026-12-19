@@ -162,6 +162,13 @@ class BrbClient(private val pairing: BrbPairing) {
                 ServerMedia(
                     m.optString("stream"), m.optString("generation"), m.optString("source"),
                     o.optLong("serverMs"), m.optLong("videoMs"), m.optLong("audioMs"), m.optLong("phoneAudioMs"),
+                    m.optJSONObject("primary")?.let { p ->
+                        PrimaryProgress(
+                            p.optString("state"), p.optLong("generation"), p.optLong("writtenMs"),
+                            p.optLong("queueAgeMs"), p.optLong("overflows"), p.optLong("restarts"),
+                            p.optBoolean("waitingKeyframe"),
+                        )
+                    },
                 )
             },
             state = o.optString("state", "unknown"),

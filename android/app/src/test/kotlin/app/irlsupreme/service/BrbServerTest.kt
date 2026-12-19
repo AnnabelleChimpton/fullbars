@@ -82,6 +82,18 @@ class BrbServerTest {
         assertEquals("Bearer $token", server.takeRequest().headers["Authorization"])
     }
 
+    @Test fun primaryProgressSurvivesThePinnedStatusCall() {
+        val cert = HeldCertificate.Builder().commonName("brb").build()
+        serve(cert)
+        server.enqueue(MockResponse.Builder().body(
+            """{"state":"live","stream":"s","serverMs":20000,"media":{"generation":"g","stream":"s",
+                "source":"live","primary":{"state":"delayed","generation":2,"writtenMs":19000,
+                "queueAgeMs":2100,"overflows":4,"restarts":1,"waitingKeyframe":true}}}"""
+        ).build())
+        val status = BrbClient(BrbPairing(server.hostName, server.port, token, pinOf(cert), null)).status()
+        assertEquals(PrimaryProgress("delayed", 2, 19000, 2100, 4, 1, true), status.media?.primary)
+    }
+
     @Test fun mediaEvidenceIsIndependentOfConfiguredStream() {
         val cert = HeldCertificate.Builder().commonName("brb").build()
         serve(cert)

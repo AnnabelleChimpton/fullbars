@@ -17,7 +17,7 @@ import android.view.View
  * The haptic vocabulary. Each pattern means one thing, so a streamer who can't look at the phone still
  * knows what happened: a click for their own toggle, a double low tick for "worse", three for a lost camera.
  */
-enum class HapticPattern { KEY, TOGGLE, WENT_LIVE, WORSE, CAMERA_LOST, RECONNECTING, RECOVERED, ALERT, HOLD_DONE, HOLD_RELEASED, COPIED, SIGNED_IN, ALERT_BIG, HYPE_TRAIN }
+enum class HapticPattern { KEY, TOGGLE, WENT_LIVE, MIC_LOST, OUTPUT_STALLED, MONITOR_LOST, WORSE, CAMERA_LOST, RECONNECTING, RECOVERED, ALERT, HOLD_DONE, HOLD_RELEASED, COPIED, SIGNED_IN, ALERT_BIG, HYPE_TRAIN }
 
 /**
  * Plays [HapticPattern]s with VibrationEffect.Composition primitives (crisper and more distinct than View constants)
@@ -35,6 +35,9 @@ object FbHaptics {
 
     /** The composition for [p]. Pure, so the vocabulary is unit-tested. */
     fun steps(p: HapticPattern): List<Step> = when (p) {
+        HapticPattern.MIC_LOST -> List(3) { Step(Composition.PRIMITIVE_CLICK, 1f, if (it == 0) 0 else 150) }
+        HapticPattern.OUTPUT_STALLED -> List(2) { Step(Composition.PRIMITIVE_THUD, 1f, if (it == 0) 0 else 220) }
+        HapticPattern.MONITOR_LOST -> List(2) { Step(Composition.PRIMITIVE_TICK, 0.8f, if (it == 0) 0 else 320) }
         HapticPattern.KEY -> listOf(Step(Composition.PRIMITIVE_TICK, 0.4f))
         HapticPattern.TOGGLE -> listOf(Step(Composition.PRIMITIVE_CLICK, 0.7f))
         HapticPattern.WENT_LIVE -> listOf(Step(Composition.PRIMITIVE_QUICK_RISE, 0.5f), Step(Composition.PRIMITIVE_CLICK, 1f, 90))
@@ -68,6 +71,7 @@ object FbHaptics {
         HapticPattern.KEY -> listOf(Fallback(HapticFeedbackConstants.KEYBOARD_TAP))
         HapticPattern.TOGGLE, HapticPattern.WENT_LIVE, HapticPattern.RECOVERED,
         HapticPattern.COPIED, HapticPattern.SIGNED_IN -> listOf(Fallback(HapticFeedbackConstants.CONFIRM))
+        HapticPattern.MIC_LOST, HapticPattern.MONITOR_LOST, HapticPattern.OUTPUT_STALLED,
         HapticPattern.WORSE, HapticPattern.CAMERA_LOST -> listOf(Fallback(HapticFeedbackConstants.REJECT))
         HapticPattern.RECONNECTING, HapticPattern.HOLD_DONE -> listOf(Fallback(HapticFeedbackConstants.LONG_PRESS))
         HapticPattern.ALERT -> listOf(Fallback(HapticFeedbackConstants.CONFIRM), Fallback(HapticFeedbackConstants.CONFIRM, 200))
@@ -108,6 +112,9 @@ object FbHaptics {
      * the View fallback's two ~45 ms clock ticks were all the OnePlus played for a 5-sub gift, and nobody felt them.
      */
     fun waveform(p: HapticPattern): LongArray = when (p) {
+        HapticPattern.MIC_LOST -> longArrayOf(0, 120, 150, 120, 150, 120)
+        HapticPattern.OUTPUT_STALLED -> longArrayOf(0, 230, 220, 230)
+        HapticPattern.MONITOR_LOST -> longArrayOf(0, 50, 320, 50)
         HapticPattern.WORSE -> longArrayOf(0, 70, 100, 70)
         HapticPattern.RECONNECTING -> longArrayOf(0, 250, 90, 70)
         HapticPattern.RECOVERED -> longArrayOf(0, 60, 80, 180)

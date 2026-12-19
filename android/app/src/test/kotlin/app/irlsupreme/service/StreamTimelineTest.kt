@@ -26,7 +26,7 @@ class StreamTimelineTest {
     }
 
     @Test fun timestampsOnlyWhileLiveAndOutsidePrivacy() {
-        val locked = live.copy(privacyLocked = true)
+        val locked = live.copy(privacyLocked = true, micMuted = true)
         timeline.observe(live.copy(scene = Scene.BRB), program, 1000)
         timeline.observe(locked, program, 5000)
         assertTrue(timeline.mark(live, 3000))

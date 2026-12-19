@@ -226,6 +226,7 @@ func main() {
 		k.ends = ends
 		k.appEnds = appCallsEnd(*dataDir)
 		k.outputChanged = out.changed
+		k.primary = func(now time.Time) primaryProgress { return out.primary.progress(now) }
 		k.selectRoute = func(id string) { out.expected = id }
 		k.endPending = func() (string, bool) {
 			e, ok := takeEndRequest(*dataDir)

@@ -1218,6 +1218,7 @@ class StreamEngine(private val context: Context) {
             usbCamera = comp.usbCamera,
             zoomRatio = comp.zoomRatio,
             micMuted = a?.muted == true,
+            musicMicOff = a?.music?.let { it.engaged && it.micOff } == true,
             liveSinceMs = liveSinceMs,
             targetVideoBitrate = targetBitrate,
             qualityCeiling = qualityCeiling(cfg),

@@ -339,6 +339,8 @@ class StreamService : Service() {
             }
             return START_NOT_STICKY
         }
+        // Snapshot the operator's actual mic and scene before our automatic mute and Ending card.
+        monitor.finishTimeline()
         val gen = lifecycle.beginEnd()
         sessionActive = false
         // On a deliberate end, viewers see the Ending card and hear nothing from here on: the last second or two while
@@ -394,7 +396,7 @@ class StreamService : Service() {
                 Log.e(TAG, "engine stop failed", t)
                 log?.essential("engine stop threw ${t.javaClass.simpleName}: ${t.message}")
             }
-            if (markEnded) SessionStore(this).markEnded(engine.lastSession.value, timeline?.recap())
+            if (markEnded) SessionStore(this).markEnded(engine.lastSession.value, timeline?.recap(), timeline?.report)
         }
         startedTarget = null
         if (log != null) {

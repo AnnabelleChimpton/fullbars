@@ -27,9 +27,10 @@ import (
 // full disk) is reported as an "OUTPUT ERROR" event and retried or dropped, while the keeper keeps the phone's
 // session and the slate running. An error here used to end the keeper, which dropped the phone's connection too.
 type sink struct {
-	dir      string // data dir: output.url, recordings
-	env      string // OUTPUT_URL fallback
-	recKeep  int    // recordings kept (the newest), counting the one being made
+	primary  *ffmpegOut // main push only, never OBS pull, recording or an extra destination
+	dir      string     // data dir: output.url, recordings
+	env      string     // OUTPUT_URL fallback
+	recKeep  int        // recordings kept (the newest), counting the one being made
 	events   func(string)
 	pull     func() (*pullServer, error) // the "My OBS" output's SRT server (started on demand)
 	w        io.Writer
@@ -99,6 +100,7 @@ func (s *sink) open() {
 	default:
 		o := newFFmpegOut(u, s.events)
 		s.w, s.close = o, o.Close
+		s.primary = o
 		mainOut.Store(o)
 		s.events("output: " + describeURL(u))
 	}
@@ -258,8 +260,15 @@ type ffmpegOut struct {
 	synced bool
 	tsTables
 	dropped time.Time // last "falling behind" event
+	syncID  int64     // changes on each keyframe resync, including within one ffmpeg run
 	behind  bool      // overflowed, and still waiting for the keyframe to resume on
 	closed  bool
+
+	// Completed pipe writes are independent of successful enqueue and process launch.
+	writtenSync   atomic.Int64
+	writtenMs     atomic.Int64
+	writingSince  atomic.Int64
+	deliveredFrom atomic.Int64
 
 	// Shared.
 	live   atomic.Int64               // the running ffmpeg's generation; 0 while there is none
@@ -298,8 +307,9 @@ func (o *ffmpegOut) counters() outputCounters {
 }
 
 type tsChunk struct {
-	gen  int64
-	data []byte
+	syncID, queuedMs int64
+	gen              int64
+	data             []byte
 }
 
 const (
@@ -387,6 +397,7 @@ func (o *ffmpegOut) Write(p []byte) (int, error) {
 		if o.behind {
 			o.droppedBytes.Add(int64(k))
 		}
+		o.syncID++
 		o.synced, o.behind = true, false
 	}
 	if o.queued.Load()+int64(len(out)) > maxQueueBytes {
@@ -394,7 +405,7 @@ func (o *ffmpegOut) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	select {
-	case o.ch <- tsChunk{gen: g, data: out}:
+	case o.ch <- tsChunk{gen: g, data: out, syncID: o.syncID, queuedMs: time.Now().UnixMilli()}:
 		if q := o.queued.Add(int64(len(out))); q > o.peakQueued.Load() {
 			o.peakQueued.Store(q) // only this side raises it
 		}
@@ -635,9 +646,16 @@ func (o *ffmpegOut) runOnce(gen int64, restarted bool) (reason string, err error
 			if c.gen != gen {
 				continue
 			}
+			o.writingSince.Store(c.queuedMs)
 			stall.Reset(o.stallKill)
 			_, werr := stdin.Write(c.data)
 			stall.Stop()
+			if werr == nil {
+				o.deliveredFrom.Store(c.queuedMs)
+				o.writtenMs.Store(time.Now().UnixMilli())
+				o.writtenSync.Store(c.syncID)
+			}
+			o.writingSince.Store(0)
 			if werr != nil { // ffmpeg is gone (or was killed for hanging)
 				kill()
 				return why(<-exited), nil

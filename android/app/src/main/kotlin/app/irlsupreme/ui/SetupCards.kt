@@ -53,6 +53,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.irlsupreme.engine.SessionSummary
+import app.irlsupreme.service.BondedReport
+import app.irlsupreme.service.TestCheck
 import app.irlsupreme.service.UnexpectedEnd
 import app.irlsupreme.ui.theme.FbMotion
 import app.irlsupreme.ui.theme.FbType
@@ -315,19 +317,34 @@ internal fun Readout(cells: List<ReadoutCell>, modifier: Modifier = Modifier, al
  */
 internal fun recapDropLines(drops: Int, bonded: Boolean): List<String> = when {
     drops == 0 -> listOf("No connection drops")
-    bonded -> listOf(if (drops == 1) "We kept you live through 1 connection drop" else "We kept you live through $drops connection drops")
+    bonded -> listOf(if (drops == 1) "Phone reconnected once" else "Phone reconnected $drops times")
     else -> listOf(
         (if (drops == 1) "Reconnected 1 time" else "Reconnected $drops times") + ". Viewers saw a pause each time.",
         "With your own server, viewers see your Signal lost card instead.",
     )
 }
 
-/**
- * The recap verdict, led by the mark: "Held the whole way." when nothing dropped; otherwise the honest
- * first line of [recapDropLines], as a sentence. The second line of a direct stream's drops stays as help under it.
- */
-internal fun recapVerdict(drops: Int, bonded: Boolean): String =
-    if (drops == 0) "Held the whole way." else recapDropLines(drops, bonded).first().let { if (it.endsWith(".")) it else "$it." }
+/** Reconnect counts alone say nothing about the server's outgoing stream. */
+internal fun recapVerdict(drops: Int, bonded: Boolean, report: BondedReport? = null): String = when {
+    bonded && report?.outputTrouble == true -> "Server output trouble."
+    bonded && report?.micTrouble == true -> "Microphone trouble."
+    bonded && (report?.backupMs ?: 0L) > 0L -> "Server backup used."
+    bonded && drops == 0 -> "No phone reconnects."
+    drops == 0 -> "Held the whole way."
+    else -> recapDropLines(drops, bonded).first().let { if (it.endsWith(".")) it else "$it." }
+}
+
+internal fun bondedDetails(s: SessionSummary, wasTest: Boolean, report: BondedReport?): String = buildList {
+    if (wasTest) {
+        add(report?.check?.message ?: "No server checks were recorded.")
+        if (!isCleanTest(s, true, true, report)) add("Test stays selected. You can choose Live manually.")
+    }
+    if (report != null) {
+        if (report.backupMs > 0) add("Server backup observed for about ${spokenDuration(report.backupMs.coerceAtLeast(1000))}.")
+        if (report.outputTrouble) add("The primary output stalled or restarted.")
+        if (report.micTrouble) add("The microphone reported a problem.")
+    }
+}.joinToString(" ")
 
 /**
  * The engine's last error in plain words for the recap, worded like the live screen's ([plainFailure]) so both screens
@@ -414,11 +431,12 @@ internal fun recapCells(s: SessionSummary, links: Int?, progress: Float = 1f, lo
  * The one polite announcement when the recap lands: "Held the whole way. Live for 1 hour 12 minutes. 0
  * drops, 1.4 GB sent."
  */
-internal fun recapAnnouncement(s: SessionSummary, wasTest: Boolean, bonded: Boolean): String {
+internal fun recapAnnouncement(s: SessionSummary, wasTest: Boolean, bonded: Boolean, report: BondedReport? = null): String {
     if (s.liveDurationMs == 0L) return "The stream didn't start" + (s.lastError?.let { ": " + recapFailure(it, bonded) } ?: ".")
     val drops = if (s.recoveredDrops == 1) "1 drop" else "${s.recoveredDrops} drops"
-    return recapVerdict(s.recoveredDrops, bonded) + " " + (if (wasTest) "Tested for " else "Live for ") +
-        spokenDuration(s.liveDurationMs) + ". " + drops + ", " + recapBytes(s.bytesSent) + " sent."
+    return recapVerdict(s.recoveredDrops, bonded, report) + " " + (if (wasTest) "Tested for " else "Live for ") +
+        spokenDuration(s.liveDurationMs) + ". " + drops + ", " + recapBytes(s.bytesSent) + " sent." +
+        if (bonded) bondedDetails(s, wasTest, report).let { if (it.isEmpty()) "" else " $it" } else ""
 }
 
 /** The recap folded by DONE: "0:01:22 · no drops", "0:31:40 · 2 drops", or "didn't start". */
@@ -459,6 +477,7 @@ fun RecapCard(
     /** How it ended, if with a raid. */
     raid: String? = null,
     timeline: String? = null,
+    report: BondedReport? = null,
     /** It went through the streamer's own OBS, which keeps broadcasting to Twitch until they stop it there. */
     viaObs: Boolean = false,
 ) {
@@ -485,7 +504,7 @@ fun RecapCard(
                 Spacer(Modifier.width(12.dp))
                 Text(
                     buildAnnotatedString {
-                        append(recapVerdict(s.recoveredDrops, bonded))
+                        append(recapVerdict(s.recoveredDrops, bonded, report))
                         append("  ")
                         withStyle(SpanStyle(fontFamily = JetMono, fontWeight = FontWeight.Medium, color = c.text2)) {
                             append(formatDuration((s.liveDurationMs * p.toDouble()).roundToLong()))
@@ -493,12 +512,18 @@ fun RecapCard(
                     },
                     style = FbType.displayS, color = c.text,
                     modifier = Modifier.clearAndSetSemantics {
-                        contentDescription = recapVerdict(s.recoveredDrops, bonded) + " " + spokenDuration(s.liveDurationMs)
+                        contentDescription = recapVerdict(s.recoveredDrops, bonded, report) + " " + spokenDuration(s.liveDurationMs)
                     },
                 )
             }
             recapDropLines(s.recoveredDrops, bonded).getOrNull(1)?.let { HelpText(it, Modifier.padding(top = 4.dp)) }
             encoderLine(s.encoderRecoveries)?.let { HelpText(it) }
+            if (bonded) bondedDetails(s, wasTest, report).takeIf { it.isNotEmpty() }?.let { HelpText(it) }
+            val limited = s.thermalRungMs.drop(1).sum()
+            if (limited >= 1000) HelpText("Heat limits active for ${spokenDuration(limited)}.")
+            if (s.batterySpanMs > 0 && s.batteryStartPct >= 0 && s.batteryEndPct >= 0) {
+                HelpText("Battery ${s.batteryStartPct}% → ${s.batteryEndPct}% (includes charging).")
+            }
             Readout(recapCells(s, links, p), Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
             raid?.let { HelpText(it, Modifier.padding(top = 8.dp)) }
             if (viaObs) InlineError("Fullbars stopped sending to your OBS. OBS is still streaming to Twitch until you stop it there.")

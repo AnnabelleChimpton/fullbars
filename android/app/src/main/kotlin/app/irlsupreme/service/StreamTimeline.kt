@@ -1,7 +1,5 @@
 package app.irlsupreme.service
 
-import app.irlsupreme.engine.AudioInput
-import app.irlsupreme.engine.CameraPhase
 import app.irlsupreme.engine.ConnectionPhase
 import app.irlsupreme.engine.EngineState
 import app.irlsupreme.engine.Scene
@@ -12,30 +10,34 @@ internal class StreamTimeline(private val bonded: Boolean) {
     private val changes = mutableListOf<Pair<Long, String>>()
     private val marks = mutableListOf<Long>()
     private var truncated = false
+    private val checks = if (bonded) BondedChecks() else null
+    val currentCheck get() = checks?.check
+    private var ended = false
+    @Volatile var report: BondedReport? = null
+        private set
 
     @Synchronized
-    fun observe(state: EngineState, air: AirReading, now: Long) {
-        if (!state.running || state.preview || state.liveSinceMs == 0L) return
-        val picture = when {
-            state.privacyLocked || state.scene == Scene.PRIVACY -> "Privacy"
-            state.scene == Scene.BRB -> "Manual BRB"
-            state.scene != Scene.LIVE -> "Selected scene"
-            !bonded -> "Direct stream"
-            air.mode == AirMode.BACKUP -> "Server backup"
-            air.mode == AirMode.WEAK || state.weakSignal -> "Weak signal screen"
-            air.mode != AirMode.PROGRAM -> "Picture unconfirmed"
-            state.camera != CameraPhase.LIVE -> "Camera unavailable"
-            else -> "Camera confirmed"
-        }
-        val sound = when {
-            state.privacyLocked || state.scene == Scene.PRIVACY || state.micMuted -> "muted"
-            state.audioInput != AudioInput.OK -> "mic problem"
-            !bonded -> "mic on"
-            air.phoneAudioAt != null || air.mode == AirMode.PROGRAM && air.audio -> "phone audio advancing"
-            else -> "phone audio unconfirmed"
+    fun finish(nowElapsed: Long) {
+        if (ended) return
+        ended = true
+        report = checks?.finish(nowElapsed)
+    }
+
+    @Synchronized
+    fun observe(state: EngineState, air: AirReading, now: Long, elapsed: Long = now) {
+        if (ended || !state.running || state.preview || state.liveSinceMs == 0L) return
+        val op = OperatorState(state, air.at(elapsed))
+        checks?.observe(op, elapsed)
+        val picture = op.picture(bonded)
+        val sound = op.sound(bonded)
+        val backup = if (bonded && op.air.backup && (op.privacy || state.scene != Scene.LIVE)) "Server backup" else null
+        val output = when {
+            !bonded -> null
+            op.air.mode == AirMode.ERROR -> "Server output error"
+            else -> op.air.push.label
         }
         val link = if (state.connection == ConnectionPhase.LIVE) "connected" else "reconnecting"
-        val label = "$picture · $sound · $link"
+        val label = listOfNotNull(picture, sound, link, backup, output).joinToString(" · ")
         if (changes.lastOrNull()?.second == label) return
         if (changes.size >= 500) {
             truncated = true
@@ -46,7 +48,7 @@ internal class StreamTimeline(private val bonded: Boolean) {
 
     @Synchronized
     fun mark(state: EngineState, now: Long): Boolean {
-        if (!state.running || state.preview || state.liveSinceMs <= 0 || state.privacyLocked ||
+        if (ended || !state.running || state.preview || state.liveSinceMs <= 0 || state.privacyLocked ||
             state.scene == Scene.PRIVACY || state.scene == Scene.ENDING || marks.size >= 100
         ) return false
         marks += (now - state.liveSinceMs).coerceAtLeast(0)

@@ -223,6 +223,7 @@ type keeper struct {
 	counters   *keeperCounters
 	status     func(keeperStatus) // called when what the app polls changes (state.json); nil = nobody listens
 	lastStatus keeperStatus
+	primary    func(time.Time) primaryProgress
 	media      mediaProgress
 	nextMedia  time.Time
 	slateSize  string // picture size of the BRB slate, from its SPS ("" if unreadable)
@@ -236,12 +237,13 @@ type keeper struct {
 // mediaProgress follows successful mux writes, not incoming packets, route configuration,
 // or downstream player playback. All timestamps use the keeper host's clock.
 type mediaProgress struct {
-	Stream       string `json:"stream"`
-	Generation   string `json:"generation"`
-	Source       string `json:"source"` // live (phone program), slate or weak
-	VideoMs      int64  `json:"videoMs"`
-	AudioMs      int64  `json:"audioMs"`
-	PhoneAudioMs int64  `json:"phoneAudioMs"` // excludes slate loops and generated silence
+	Primary      primaryProgress `json:"primary,omitzero"`
+	Stream       string          `json:"stream"`
+	Generation   string          `json:"generation"`
+	Source       string          `json:"source"` // live (phone program), slate or weak
+	VideoMs      int64           `json:"videoMs"`
+	AudioMs      int64           `json:"audioMs"`
+	PhoneAudioMs int64           `json:"phoneAudioMs"` // excludes slate loops and generated silence
 }
 
 // keeperStatus is what the app polls besides the events (state.json, then /v1/status).
@@ -679,6 +681,9 @@ func (k *keeper) publishStatus(now time.Time) {
 	st.Media = k.lastStatus.Media
 	if !now.Before(k.nextMedia) || k.media.Source != st.Media.Source || k.media.Stream != st.Media.Stream {
 		st.Media = k.media
+		if k.primary != nil {
+			st.Media.Primary = k.primary(now)
+		}
 		k.nextMedia = now.Add(time.Second)
 	}
 	if st != k.lastStatus {

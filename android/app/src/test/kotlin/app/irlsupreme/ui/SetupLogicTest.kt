@@ -15,6 +15,26 @@ import app.irlsupreme.engine.SessionSummary
 import java.util.Locale
 
 class SetupLogicTest {
+    @Test fun bondedTestHandoffRequiresPositiveOutputEvidence() {
+        assertFalse(isCleanTest(summary(), true, bonded = true))
+        for (check in app.irlsupreme.service.TestCheck.entries) {
+            val report = app.irlsupreme.service.BondedReport(check, 0, false, false)
+            val ready = check == app.irlsupreme.service.TestCheck.READY
+            assertEquals(ready, isCleanTest(summary(), true, true, report))
+            assertEquals(!ready, bondedDetails(summary(), true, report).contains("Test stays selected"))
+            assertFalse(isCleanTest(summary(drops = 1), true, true, report))
+        }
+        assertTrue(isCleanTest(summary(), true))
+        val backup = app.irlsupreme.service.BondedReport(app.irlsupreme.service.TestCheck.BACKUP, 3500, false, false)
+        assertEquals("Server backup used.", recapVerdict(0, true, backup))
+        assertTrue(recapAnnouncement(summary(), false, true, backup).contains("3 seconds"))
+    }
+
+    @Test fun pairedReachabilityDoesNotClaimAnOutputTest() {
+        val v = readyVerdict(null, preflight(readings(brbPort = 5000)), Quality.HD1080)
+        assertEquals("Server reachable", v.text)
+    }
+
     private fun blocker(
         combine: Boolean = false,
         paired: Boolean = false,
@@ -102,7 +122,7 @@ class SetupLogicTest {
 
     @Test fun `the recap only takes credit for drops the BRB server covered`() {
         assertEquals(listOf("No connection drops"), recapDropLines(0, bonded = false))
-        assertEquals(listOf("We kept you live through 2 connection drops"), recapDropLines(2, bonded = true))
+        assertEquals(listOf("Phone reconnected 2 times"), recapDropLines(2, bonded = true))
         val direct = recapDropLines(1, bonded = false)
         assertEquals("Reconnected 1 time. Viewers saw a pause each time.", direct[0])
         assertTrue(direct[1].contains("Signal lost card"))
@@ -329,10 +349,10 @@ class SetupLogicTest {
     }
 
     @Test fun `the verdict leads with the honest drop line`() {
-        assertEquals("Held the whole way.", recapVerdict(0, bonded = true))
+        assertEquals("No phone reconnects.", recapVerdict(0, bonded = true))
         assertEquals("Held the whole way.", recapVerdict(0, bonded = false))
-        assertEquals("We kept you live through 2 connection drops.", recapVerdict(2, bonded = true))
-        assertEquals("We kept you live through 1 connection drop.", recapVerdict(1, bonded = true))
+        assertEquals("Phone reconnected 2 times.", recapVerdict(2, bonded = true))
+        assertEquals("Phone reconnected once.", recapVerdict(1, bonded = true))
         assertEquals("Reconnected 3 times. Viewers saw a pause each time.", recapVerdict(3, bonded = false))
     }
 
@@ -373,7 +393,7 @@ class SetupLogicTest {
 
     @Test fun `the announcement says the verdict, the time and the totals`() {
         assertEquals(
-            "Held the whole way. Live for 1 minute 22 seconds. 0 drops, 48 MB sent.",
+            "No phone reconnects. Live for 1 minute 22 seconds. 0 drops, 48 MB sent.",
             recapAnnouncement(summary(), wasTest = false, bonded = true),
         )
         assertTrue(recapAnnouncement(summary(liveMs = 0, error = "stream key rejected"), wasTest = true, bonded = false).startsWith("The stream didn't start"))

@@ -19,6 +19,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
@@ -39,12 +42,23 @@ internal class SessionMonitor(
     fun start(log: SessionLog, bonded: Boolean) {
         timeline = StreamTimeline(bonded)
         active = WeakReference(this)
+        check.value = timeline.currentCheck
         startLogging(log)
         startDeviceWatch(log)
     }
 
+    fun finishTimeline() {
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        timeline.observe(engine.state.value, BondedSession.air.value, System.currentTimeMillis(), elapsed)
+        timeline.finish(elapsed)
+    }
+
     fun stop() {
-        if (active?.get() === this) active = null
+        finishTimeline()
+        if (active?.get() === this) {
+            active = null
+            check.value = null
+        }
         logJob?.cancel(); logJob = null
         eventsJob?.cancel(); eventsJob = null
         stopDeviceWatch()
@@ -69,10 +83,14 @@ internal class SessionMonitor(
             launch {
                 var prev: EngineState? = null
                 engine.state.collect { st ->
-                    val air = BondedSession.air.value.at(android.os.SystemClock.elapsedRealtime())
-                    session.observe(st, air, System.currentTimeMillis())
                     SessionLogText.changes(prev, st).forEach(log::line)
                     prev = st
+                }
+            }
+            launch {
+                engine.state.combine(BondedSession.air) { st, air -> st to air }.collect { (st, air) ->
+                    session.observe(st, air, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
+                    if (isActive) check.value = session.currentCheck
                 }
             }
             launch { PocketStatus.state.collect { s -> s?.let { log.line("pocket: ${it.label}") } } }
@@ -217,6 +235,8 @@ internal class SessionMonitor(
 
     companion object {
         // Set and cleared on Main by the service. Never mark an outgoing session from a stale UI.
+        private val check = MutableStateFlow<TestCheck?>(null)
+        val testCheck = check.asStateFlow()
         private var active: WeakReference<SessionMonitor>? = null
 
         fun markMoment(engine: StreamEngine): Boolean {

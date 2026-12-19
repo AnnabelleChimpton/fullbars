@@ -2,6 +2,9 @@ package app.irlsupreme.ui.live
 
 import app.irlsupreme.service.AirMode
 import app.irlsupreme.service.AirReading
+import app.irlsupreme.service.OperatorState
+import app.irlsupreme.service.PushState
+import app.irlsupreme.ui.audioProblem
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
@@ -130,7 +133,7 @@ internal fun pillModel(
     isTest: Boolean,
     bonded: Boolean,
     ending: Boolean,
-    musicMicOff: Boolean = false,
+    musicMicOff: Boolean = state.musicMicOff,
     standIn: StandIn? = null,
     cameraName: String = "camera",
     air: AirReading = AirReading(),
@@ -138,7 +141,9 @@ internal fun pillModel(
 ): PillModel {
     val local = localPill(state, health, isTest, bonded, ending, musicMicOff, standIn, cameraName)
     if (ending || state.preview || !state.running) return local
-    val reading = air.at(elapsedMs)
+    val reading = if (bonded) air.at(elapsedMs) else AirReading()
+    val operator = OperatorState(state, reading, musicMicOff)
+    val micProblem = audioProblem(state.audioInput).takeIf { operator.micFault }
     val prefix = if (isTest) "Test · " else ""
     val audio = when {
         state.micMuted -> "Mic off"
@@ -157,24 +162,42 @@ internal fun pillModel(
     }
     // Local Privacy is authoritative even while the network is down or the announced health lags.
     if (state.privacyLocked || state.scene == Scene.PRIVACY && bonded) {
-        val micOn = !state.micMuted && !musicMicOff
+        val micOn = operator.micOn
         val title = if (state.privacyLocked) "Privacy locked" else "Privacy"
         val mic = if (micOn) "Mic ON" else "Mic off"
-        val server = status.takeIf { bonded }
+        val server = micProblem ?: (if (reading.mode == AirMode.ERROR) status else reading.push.label ?: status).takeIf { bonded }
         return PillModel(
             if (micOn) PillLook.PRIVACY_MIC_ON else PillLook.PRIVACY, PillGlyph.EYE_OFF,
             "$prefix$title · $mic", server, listOfNotNull(prefix + title, mic, server).joinToString(". "),
         )
     }
+    if (micProblem != null) {
+        val detail = if (bonded) reading.push.label ?: status else "Check your microphone"
+        return PillModel(PillLook.FAILED, PillGlyph.MIC_OFF, prefix + micProblem, detail, "$prefix$micProblem. $detail")
+    }
     if (!bonded || state.liveSinceMs == 0L) return local
     val reconnect = health == Health.RECONNECTING || health == Health.CONNECTING
     fun serverPill(look: PillLook, glyph: PillGlyph, title: String, detail: String?, spoken: String? = detail) =
         PillModel(look, glyph, prefix + title, detail, listOfNotNull(prefix + title, spoken).joinToString(". "))
+    if (reading.mode != AirMode.ERROR && reading.outputProblem) {
+        return serverPill(PillLook.FAILED, PillGlyph.X, reading.push.label ?: status, status)
+    }
+    if (reading.audioTrouble && operator.micOn && !reconnect) {
+        return serverPill(PillLook.WEAK, PillGlyph.MIC_OFF, "Phone audio unconfirmed", status)
+    }
+    if (reading.monitoringLost && !reconnect) {
+        return serverPill(PillLook.WEAK, PillGlyph.ARROWS, "Monitoring interrupted", "Check the server connection")
+    }
     return when (reading.mode) {
         AirMode.ERROR -> serverPill(PillLook.FAILED, PillGlyph.X, status, "Check the BRB server")
         AirMode.BACKUP, AirMode.WEAK -> serverPill(
             PillLook.WEAK, PillGlyph.CARD, status,
-            if (reconnect) "Phone reconnecting" else if (reading.audio) "Backup audio" else "Audio unconfirmed",
+            when {
+                reconnect -> "Phone reconnecting"
+                reading.phoneAudio -> "Phone audio advancing"
+                reading.audio -> "Backup audio"
+                else -> "Audio unconfirmed"
+            },
         )
         AirMode.RESTORING, AirMode.WAITING -> serverPill(PillLook.CONNECTING, PillGlyph.ARROWS, status,
             if (reconnect) "Phone reconnecting" else "Checking server feed")
@@ -195,7 +218,9 @@ internal fun pillModel(
             reconnect || health == Health.FAILED -> serverPill(PillLook.RECONNECTING, PillGlyph.ARROWS, local.headline, status)
             state.scene != Scene.LIVE -> serverPill(PillLook.SCENE, PillGlyph.CARD, sceneName(state.scene), "$status · $audio")
             health == Health.WEAK_SCREEN -> serverPill(PillLook.WEAK, PillGlyph.METER_ONE, "Phone · Weak signal", audio)
-            health == Health.CAMERA_LOST -> serverPill(PillLook.CAMERA_LOST, PillGlyph.CAM_OFF, "Camera lost", status)
+            operator.cameraLost || health == Health.CAMERA_LOST -> serverPill(PillLook.CAMERA_LOST, PillGlyph.CAM_OFF, "Camera lost", status)
+            reading.push == PushState.UNKNOWN || reading.push == PushState.SYNCING ->
+                serverPill(PillLook.WEAK, PillGlyph.ARROWS, requireNotNull(reading.push.label), "$status · $audio")
             (health == Health.GREAT && standIn == null || health == Health.BRB) -> serverPill(
                 if (reading.audio || state.micMuted) PillLook.GREAT else PillLook.WEAK, PillGlyph.METER_FULL, status, audio,
             )

@@ -185,6 +185,7 @@ class SetupController internal constructor(private val ctx: Context, private val
     /** The last stream's support, for the recap's Thanks to; null when nobody gave or did anything. */
     var recapSupport by mutableStateOf<app.irlsupreme.service.SupportSummary?>(null); private set
     /** "Raided Sam with 34 viewers" when the last stream ended with a raid. */
+    var recapReport by mutableStateOf<app.irlsupreme.service.BondedReport?>(null); private set
     var recapTimeline by mutableStateOf<String?>(null); private set
     var recapRaid by mutableStateOf<String?>(null); private set
     /**
@@ -289,7 +290,7 @@ class SetupController internal constructor(private val ctx: Context, private val
 
     /** A clean test's recap is on screen and the bus is on LIVE: the CTA reads "Go live now". */
     val cleanTestHandoff: Boolean
-        get() = audienceApplies && !testMode && recap?.let { isCleanTest(it, lastStartWasTest) } == true
+        get() = audienceApplies && !testMode && recap?.let { isCleanTest(it, lastStartWasTest, lastStartWasBonded, recapReport) } == true
 
     val mainLabel: String
         get() = when {
@@ -345,6 +346,7 @@ class SetupController internal constructor(private val ctx: Context, private val
         val r = session.unseenSummary()?.takeUnless { cancelledPreview(it) }
         recap = r
         recapSupport = if (r != null) session.support() else null
+        recapReport = if (r != null && lastStartWasBonded) session.bondedReport() else null
         recapTimeline = if (r != null) session.timeline() else null
         recapRaid = if (r != null) session.raidLine() else null
         recapLinks = when {
@@ -353,9 +355,9 @@ class SetupController internal constructor(private val ctx: Context, private val
             else -> null
         }
         if (r != null) lastStream = null
-        if (afterStream && r != null && audienceApplies && isCleanTest(r, lastStartWasTest)) {
-            testMode = false
-            handoffToLive = true
+        if (afterStream && r != null && audienceApplies && lastStartWasTest) {
+            handoffToLive = isCleanTest(r, true, lastStartWasBonded, recapReport)
+            testMode = !handoffToLive
         }
     }
 

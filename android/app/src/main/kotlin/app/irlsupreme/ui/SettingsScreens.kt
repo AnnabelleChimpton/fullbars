@@ -942,7 +942,7 @@ fun ConnectionsPage(c: SetupController, nav: Navigator) = PageScaffold("Combine 
         var serverCues by remember { mutableStateOf(StreamSettings.serverCues(ctx)) }
         SwitchRow(
             "Vibrate on server changes",
-            supporting = "Feel a backup or lost connection, then a different vibration when video and audio return. Works with the screen off.",
+            supporting = "Three pulses for audio trouble, two heavy pulses for output trouble, two spaced taps for lost monitoring. A rising cue confirms recovery. Works with the screen off.",
             checked = serverCues,
             onCheckedChange = { serverCues = it; StreamSettings.setServerCues(ctx, it) },
         )

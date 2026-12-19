@@ -116,7 +116,7 @@ class ServerAirTest {
         val cues = AirCues()
         cues.update(AirReading(AirMode.PROGRAM, true), 0, false, true)
         assertNull(cues.update(AirReading(), 100, false, true))
-        assertEquals(AirCue.LOST, cues.update(AirReading(), 4_100, false, true))
+        assertEquals(AirCue.MONITOR, cues.update(AirReading(), 4_100, false, true))
         assertNull(cues.update(AirReading(), 6_000, true, true))
         assertNull(cues.update(AirReading(AirMode.BACKUP), 7_000, false, true))
     }
