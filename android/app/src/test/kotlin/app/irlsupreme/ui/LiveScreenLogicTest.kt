@@ -7,6 +7,8 @@ import app.irlsupreme.engine.Health
 import app.irlsupreme.engine.LinkInfo
 import app.irlsupreme.engine.Scene
 import app.irlsupreme.engine.Facing
+import app.irlsupreme.service.AirMode
+import app.irlsupreme.service.AirReading
 import app.irlsupreme.service.ChatFeed
 import app.irlsupreme.service.ChatLine
 import app.irlsupreme.twitch.ChatMessage
@@ -420,6 +422,34 @@ class LiveScreenLogicTest {
         assertNull(sceneConsequence(Scene.LIVE, muted = false, musicMicOff = true))
     }
 
+    @Test fun serverEvidenceOverridesLocalGreatAndExpires() {
+        fun pill(air: AirReading) = pillModel(live(), Health.GREAT, false, true, false, air = air, elapsedMs = 9_000)
+        assertEquals("Server output error", pill(AirReading(AirMode.ERROR)).headline)
+        assertEquals("Waiting for picture", pill(AirReading(AirMode.RESTORING)).headline)
+        assertEquals("Backup audio", pill(AirReading(AirMode.WEAK, true)).second)
+        assertEquals("Audio unconfirmed", pill(AirReading(AirMode.PROGRAM)).second)
+        val expired = pill(AirReading(AirMode.PROGRAM, true, 3_000, 7_000))
+        assertEquals("Server unconfirmed", expired.headline)
+        assertEquals("Last confirmed 6s ago", expired.second)
+        assertFalse(expired.spoken.contains("6s"))
+    }
+
+    @Test fun lockedPrivacyAndMicWarningSurviveReconnectAndStaleServerFeed() {
+        val locked = live().copy(scene = Scene.PRIVACY, privacyLocked = true, micMuted = true)
+        val pill = pillModel(locked, Health.RECONNECTING, false, true, false, air = AirReading(AirMode.PROGRAM, true))
+        assertEquals("Privacy locked · Mic off", pill.headline)
+        val talk = pillModel(locked.copy(micMuted = false), Health.GREAT, false, true, false)
+        assertEquals(PillLook.PRIVACY_MIC_ON, talk.look)
+        assertFalse(talk.spoken.contains("Viewers"))
+    }
+
+    @Test fun localRecoveryDoesNotDuplicateServerHaptic() {
+        assertNull(hapticFor(Health.RECONNECTING, Health.GREAT, false, bonded = true))
+        assertNull(hapticFor(Health.GREAT, Health.RECONNECTING, false, bonded = true, serverCues = true))
+        assertNull(hapticFor(Health.CONNECTING, Health.GREAT, false, bonded = true, serverCues = true))
+        assertEquals(HapticPattern.RECONNECTING, hapticFor(Health.GREAT, Health.RECONNECTING, false, bonded = true))
+    }
+
     private fun live(vararg links: LinkInfo) = EngineState(running = true, connection = ConnectionPhase.LIVE, liveSinceMs = 1, links = links.toList())
 
     @Test fun `the pill grows to the full slot only for trouble, and speaks losses assertively`() {
@@ -434,7 +464,7 @@ class LiveScreenLogicTest {
         assertTrue(PillLook.RECONNECTING.fullSlot)
         assertFalse(PillLook.SCENE.fullSlot)
         val reconnecting = pillModel(live(att), Health.RECONNECTING, false, bonded = true, ending = false)
-        assertEquals("Viewers see your Signal lost card", reconnecting.second)
+        assertEquals("Server unconfirmed", reconnecting.second)
         assertTrue(pillAssertive(Health.RECONNECTING))
         assertTrue(pillAssertive(Health.CAMERA_LOST))
         assertFalse(pillAssertive(Health.WEAK))

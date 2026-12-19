@@ -223,6 +223,8 @@ type keeper struct {
 	counters   *keeperCounters
 	status     func(keeperStatus) // called when what the app polls changes (state.json); nil = nobody listens
 	lastStatus keeperStatus
+	media      mediaProgress
+	nextMedia  time.Time
 	slateSize  string // picture size of the BRB slate, from its SPS ("" if unreadable)
 	liveSize   string // ...and of the live video, from its last checked keyframe
 	slateMatch string
@@ -231,8 +233,20 @@ type keeper struct {
 	nextMem    time.Time
 }
 
+// mediaProgress follows successful mux writes, not incoming packets, route configuration,
+// or downstream player playback. All timestamps use the keeper host's clock.
+type mediaProgress struct {
+	Stream       string `json:"stream"`
+	Generation   string `json:"generation"`
+	Source       string `json:"source"` // live (phone program), slate or weak
+	VideoMs      int64  `json:"videoMs"`
+	AudioMs      int64  `json:"audioMs"`
+	PhoneAudioMs int64  `json:"phoneAudioMs"` // excludes slate loops and generated silence
+}
+
 // keeperStatus is what the app polls besides the events (state.json, then /v1/status).
 type keeperStatus struct {
+	Media mediaProgress
 	// NeedKeyframe: the keeper is waiting for a live keyframe to put the phone back on air, and the phone is sending.
 	// The app asks its encoder for one, instead of viewers waiting out the rest of a 2 s GOP.
 	NeedKeyframe bool   `json:"needKeyframe,omitempty"`
@@ -661,6 +675,12 @@ func (k *keeper) publishStatus(now time.Time) {
 		SlateSize:   k.slateSize,
 		LiveSize:    k.liveSize,
 	}
+	// Keep the 5 ms tick cheap. Publish media once a second or on a source/session switch.
+	st.Media = k.lastStatus.Media
+	if !now.Before(k.nextMedia) || k.media.Source != st.Media.Source || k.media.Stream != st.Media.Stream {
+		st.Media = k.media
+		k.nextMedia = now.Add(time.Second)
+	}
 	if st != k.lastStatus {
 		k.lastStatus = st
 		if k.status != nil {
@@ -911,6 +931,7 @@ func (k *keeper) onLive(ev liveEvent, now time.Time) error {
 		if k.selectRoute != nil {
 			k.selectRoute(ev.route)
 		}
+		k.media = mediaProgress{Stream: ev.route, Generation: k.media.Generation}
 		k.session = ev.session
 		k.liveEnded = false
 		k.liveSynced = false
@@ -1256,6 +1277,24 @@ func (k *keeper) emit(a *au, pts, dts int64, now time.Time, live bool) (ok bool,
 	if err := k.out.write(a, pts, dts); err != nil {
 		log.Printf("write: %v", err)
 		return false, err
+	}
+	switch a.kind {
+	case kindVideo:
+		source := "slate"
+		if live {
+			source = "live"
+		} else if k.onWeak {
+			source = "weak"
+		}
+		if source != k.media.Source {
+			k.media.AudioMs, k.media.PhoneAudioMs = 0, 0
+		}
+		k.media.Source, k.media.VideoMs = source, now.UnixMilli()
+	case kindAudio:
+		k.media.AudioMs = now.UnixMilli()
+		if live {
+			k.media.PhoneAudioMs = k.media.AudioMs
+		}
 	}
 	return true, nil
 }

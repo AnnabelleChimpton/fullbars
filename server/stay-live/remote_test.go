@@ -240,19 +240,34 @@ func TestModRemoteShowsTheSlateDuringADropout(t *testing.T) {
 	c := &control{dir: dir, events: filepath.Join(dir, "events.jsonl")}
 	c.handler() // wires the remote to the keeper's state
 	t0 := time.Unix(1000, 0)
-	c.remote.poll(remoteStatus{Live: true, Scene: "LIVE", Mic: true}, t0)
-
-	_ = os.WriteFile(filepath.Join(dir, stateFile), []byte(`{"state":"live"}`), 0o644)
+	st := liveRemote(t, c.remote, t0)
+	write := func(source string, at time.Time) {
+		b, err := json.Marshal(airState{State: source, Media: mediaProgress{Stream: st.Stream, Generation: "keeper", Source: source, VideoMs: at.UnixMilli()}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, stateFile), b, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("live", t0)
 	if s := c.remote.snapshot(t0.Add(time.Second)); s["online"] != true || s["air"] != "live" {
 		t.Fatalf("live: %v", s)
 	}
-	_ = os.WriteFile(filepath.Join(dir, stateFile), []byte(`{"state":"slate","detail":"SLATE: feed stalled > 1.5s"}`), 0o644)
-	s := c.remote.snapshot(t0.Add(time.Minute)) // the phone stopped polling a while ago
+	write("slate", t0.Add(time.Minute))
+	s := c.remote.snapshot(t0.Add(time.Minute))
 	if s["online"] != false || s["live"] != false || s["air"] != "slate" {
 		t.Fatalf("dropout: %v", s)
 	}
-	if !strings.Contains(remotePage, "Viewers see the") || !strings.Contains(remotePage, "reconnecting; scene buttons come back when it does") {
-		t.Fatal("the page must explain the BRB screen during a dropout")
+	if s := c.remote.snapshot(t0.Add(time.Minute + 4*time.Second)); s["air"] != "unknown" || s["canEnd"] != true {
+		t.Fatalf("stale output: %v", s)
+	}
+	setStreamID(dir, "streamBBBBBBBB")
+	if s := c.remote.snapshot(t0.Add(time.Minute)); s["air"] != "unknown" {
+		t.Fatalf("old stream: %v", s)
+	}
+	if !strings.Contains(remotePage, "Server · ") || !strings.Contains(remotePage, "Phone · ") {
+		t.Fatal("the page must distinguish the keeper from the phone")
 	}
 	if s := (&remote{dir: dir}).snapshot(t0); s["air"] != "unknown" {
 		t.Fatalf("no keeper wired: %v", s)
@@ -438,7 +453,7 @@ func TestModRemoteEndStream(t *testing.T) {
 func TestModRemoteEndReachesOnlyTheEndedStream(t *testing.T) {
 	dir := t.TempDir()
 	air := "slate"
-	rm := &remote{dir: dir, keeper: func() string { return air }}
+	rm := &remote{dir: dir, keeper: func() airState { return airState{State: air} }}
 	t0 := time.Unix(1000, 0)
 	setStreamID(dir, "streamAAAAAAAA")
 	yes := true
@@ -508,7 +523,7 @@ func TestModRemoteEndReachesOnlyTheEndedStream(t *testing.T) {
 // taken for an older app that never said.
 func TestModsCanEndIsKept(t *testing.T) {
 	dir := t.TempDir()
-	keeper := func() string { return "slate" }
+	keeper := func() airState { return airState{State: "slate"} }
 	rm := &remote{dir: dir, keeper: keeper}
 	t0 := time.Unix(1000, 0)
 	no := false

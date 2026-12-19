@@ -183,6 +183,9 @@ import app.irlsupreme.ui.theme.FbMotion
 import app.irlsupreme.ui.theme.FbShape
 import app.irlsupreme.ui.theme.FbSpace
 import app.irlsupreme.ui.theme.LocalFbColors
+import app.irlsupreme.service.AirMode
+import app.irlsupreme.service.BondedSession
+import app.irlsupreme.service.StreamSettings
 import app.irlsupreme.ui.theme.HapticPattern
 import app.irlsupreme.ui.theme.OverVideo
 import kotlinx.coroutines.Dispatchers
@@ -302,6 +305,15 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
     }
     LaunchedEffect(config.orientation) { view.display?.let { engine.setDisplayRotation(it.rotation * 90) } }
 
+    // The engine says whether the stream goes through the BRB server. Remembered too: once a stream has had bonded
+    // links it's a bonded stream, even in a snapshot from an engine that is between outputs.
+    var hadLinks by remember { mutableStateOf(false) }
+    LaunchedEffect(state.links.isNotEmpty()) { if (state.links.isNotEmpty()) hadLinks = true }
+    val bonded = state.bonded || hadLinks
+
+    val serverAir by BondedSession.air.collectAsState()
+    val serverCues = remember(bonded) { bonded && StreamSettings.serverCues(ctx) }
+
     // Haptics, TalkBack and the pill itself follow the *announced* health, not every 500 ms snapshot: a quality dip
     // that clears within 3 s says nothing, while losing the connection, the camera or the scene is felt at once
     // (announceAtOnce). Each kind of change has its own pattern (hapticFor), so you know what happened without looking.
@@ -319,7 +331,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         if (!announceAtOnce(prev, now)) delay(3_000)
         // Played on its own scope so a quick next change doesn't cut a pattern in half. Going live lands at +400ms,
         // after the END band has wiped in; with reduce motion it fires on the lock frame.
-        hapticFor(prev, now, ownTap)?.let { p ->
+        hapticFor(prev, now, ownTap, bonded, serverCues)?.let { p ->
             scope.launch {
                 if (p == HapticPattern.WENT_LIVE && !reduced) delay(400)
                 FbHaptics.play(view, p)
@@ -328,12 +340,6 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         if (pillAssertive(now)) lastAssertiveAt = System.currentTimeMillis()
         announced = now
     }
-
-    // The engine says whether the stream goes through the BRB server. Remembered too: once a stream has had bonded
-    // links it's a bonded stream, even in a snapshot from an engine that is between outputs.
-    var hadLinks by remember { mutableStateOf(false) }
-    LaunchedEffect(state.links.isNotEmpty()) { if (state.links.isNotEmpty()) hadLinks = true }
-    val bonded = state.bonded || hadLinks
 
     // Timed notices: the hold hint after an early release, and "Viewers can't hear you" on the first mute.
     var holdHintAt by remember { mutableLongStateOf(0L) }
@@ -545,9 +551,11 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         offeredScenes.filter { app.irlsupreme.service.CardMusicRules.micOff(it, cardMusic) }.toSet()
     }
     val pill = pillModel(
-        state, said, isTest, bonded, ending, musicMicOff = app.irlsupreme.service.CardMusicRules.micOff(state.scene, cardMusic),
+        state, said, isTest, bonded, ending, air = serverAir, elapsedMs = android.os.SystemClock.elapsedRealtime(),
+        musicMicOff = app.irlsupreme.service.CardMusicRules.micOff(state.scene, cardMusic),
         standIn = standIn, cameraName = if (pocket != null) "Pocket 3" else "camera",
     )
+    val assertive = (pillAssertive(said) || bonded && serverAir.mode == AirMode.ERROR) && !ending
     val previous = rememberPrevious(said)
     val big = bigType(LocalDensity.current.fontScale)
 
@@ -747,7 +755,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                         Slots(
-                            pill = { slot -> HealthPill(pill, said, previous, pillAssertive(said) && !ending, slot, details, reduced, onClick = { details = !details }) },
+                            pill = { slot -> HealthPill(pill, said, previous, assertive, slot, details, reduced, onClick = { details = !details }) },
                             details = details,
                             detailsContent = { m -> LiveDetails(state, pocket?.label, hotspot, helperProblem, onSecretShown, m) },
                             showChat = showChat,
@@ -786,7 +794,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                 Row(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f).fillMaxHeight().clipToBounds()) {
                         Slots(
-                            pill = { slot -> HealthPill(pill, said, previous, pillAssertive(said) && !ending, slot, details, reduced, onClick = { details = !details }) },
+                            pill = { slot -> HealthPill(pill, said, previous, assertive, slot, details, reduced, onClick = { details = !details }) },
                             details = details,
                             detailsContent = { m -> LiveDetails(state, pocket?.label, hotspot, helperProblem, onSecretShown, m) },
                             showChat = showChat,
@@ -1014,7 +1022,12 @@ internal fun announceAtOnce(prev: Health, now: Health): Boolean =
  * streamer just picked a scene on this screen, whose own TOGGLE is enough (no second buzz). A mod's scene change is
  * news, so it gets the TOGGLE click itself.
  */
-internal fun hapticFor(prev: Health, now: Health, ownSceneTap: Boolean): HapticPattern? = when {
+internal fun hapticFor(
+    prev: Health, now: Health, ownSceneTap: Boolean, bonded: Boolean = false, serverCues: Boolean = false,
+): HapticPattern? = when {
+    // The service owns bonded loss and recovery cues, including when the screen is locked.
+    serverCues && (prev == Health.CONNECTING || now == Health.RECONNECTING || now == Health.WEAK_SCREEN || now == Health.FAILED) -> null
+    bonded && now == Health.GREAT && prev != Health.CONNECTING -> null
     prev == now || now == Health.OFF || now == Health.CONNECTING -> null
     now == Health.CAMERA_LOST -> HapticPattern.CAMERA_LOST
     now == Health.RECONNECTING || now == Health.FAILED -> HapticPattern.RECONNECTING

@@ -1,5 +1,7 @@
 package app.irlsupreme.ui.live
 
+import app.irlsupreme.service.AirMode
+import app.irlsupreme.service.AirReading
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
@@ -118,12 +120,9 @@ internal data class PillModel(
 )
 
 /**
- * The pill for [health] (the announced health; see LiveScreen). On a card the headline keeps saying Test or Live and
- * names the card ("Live · Starting soon"), and the second line says what the camera and the sound are doing ("Not on
- * camera · they hear you"): cards hide the camera, never the mic, so a pill must not imply silence it isn't giving.
- * Privacy (its look and its name) is only for the Privacy card; a mute on another card keeps that card's name, with
- * the mic-off glyph. TalkBack gets the whole sentence ("Viewers see your BRB card and hear you").
- * [musicMicOff]: the card on air has music that turns the mic off, so viewers hear the music and not you.
+ * Local controls and safety warnings take precedence. A paired keeper confirms the phone's
+ * encoded program, not the particular frame, audible speech, or a downstream viewer's player.
+ * [elapsedMs] is the phone's monotonic clock. Ages stay out of TalkBack announcements.
  */
 internal fun pillModel(
     state: EngineState,
@@ -134,6 +133,80 @@ internal fun pillModel(
     musicMicOff: Boolean = false,
     standIn: StandIn? = null,
     cameraName: String = "camera",
+    air: AirReading = AirReading(),
+    elapsedMs: Long = 0,
+): PillModel {
+    val local = localPill(state, health, isTest, bonded, ending, musicMicOff, standIn, cameraName)
+    if (ending || state.preview || !state.running) return local
+    val reading = air.at(elapsedMs)
+    val prefix = if (isTest) "Test · " else ""
+    val audio = when {
+        state.micMuted -> "Mic off"
+        musicMicOff -> "Mic off · Music"
+        reading.audio -> "Audio flowing"
+        else -> "Audio unconfirmed"
+    }
+    val status = when (reading.mode) {
+        AirMode.ERROR -> "Server output error"
+        AirMode.BACKUP -> "Server · Signal lost card"
+        AirMode.WEAK -> "Server · Weak signal card"
+        AirMode.RESTORING -> "Waiting for picture"
+        AirMode.WAITING -> "Server waiting"
+        AirMode.UNCONFIRMED -> "Server unconfirmed"
+        AirMode.PROGRAM -> "Server · Phone feed"
+    }
+    // Local Privacy is authoritative even while the network is down or the announced health lags.
+    if (state.privacyLocked || state.scene == Scene.PRIVACY && bonded) {
+        val micOn = !state.micMuted && !musicMicOff
+        val title = if (state.privacyLocked) "Privacy locked" else "Privacy"
+        val mic = if (micOn) "Mic ON" else "Mic off"
+        val server = status.takeIf { bonded }
+        return PillModel(
+            if (micOn) PillLook.PRIVACY_MIC_ON else PillLook.PRIVACY, PillGlyph.EYE_OFF,
+            "$prefix$title · $mic", server, listOfNotNull(prefix + title, mic, server).joinToString(". "),
+        )
+    }
+    if (!bonded || state.liveSinceMs == 0L) return local
+    val reconnect = health == Health.RECONNECTING || health == Health.CONNECTING
+    fun serverPill(look: PillLook, glyph: PillGlyph, title: String, detail: String?, spoken: String? = detail) =
+        PillModel(look, glyph, prefix + title, detail, listOfNotNull(prefix + title, spoken).joinToString(". "))
+    return when (reading.mode) {
+        AirMode.ERROR -> serverPill(PillLook.FAILED, PillGlyph.X, status, "Check the BRB server")
+        AirMode.BACKUP, AirMode.WEAK -> serverPill(
+            PillLook.WEAK, PillGlyph.CARD, status,
+            if (reconnect) "Phone reconnecting" else if (reading.audio) "Backup audio" else "Audio unconfirmed",
+        )
+        AirMode.RESTORING, AirMode.WAITING -> serverPill(PillLook.CONNECTING, PillGlyph.ARROWS, status,
+            if (reconnect) "Phone reconnecting" else "Checking server feed")
+        AirMode.UNCONFIRMED -> {
+            val age = reading.confirmedAt?.let { "Last confirmed ${((elapsedMs - it) / 1000).coerceAtLeast(0)}s ago" }
+            val title = when {
+                reconnect -> "Reconnecting"
+                health == Health.FAILED -> "Connection failed"
+                health == Health.HOT -> "Phone is hot"
+                health == Health.CAMERA_LOST -> "Camera lost"
+                state.scene != Scene.LIVE -> sceneName(state.scene)
+                else -> null
+            }
+            if (title == null) serverPill(PillLook.WEAK, PillGlyph.ARROWS, status, age, spoken = null)
+            else serverPill(PillLook.RECONNECTING, PillGlyph.ARROWS, title, status).copy(third = age)
+        }
+        AirMode.PROGRAM -> when {
+            reconnect || health == Health.FAILED -> serverPill(PillLook.RECONNECTING, PillGlyph.ARROWS, local.headline, status)
+            state.scene != Scene.LIVE -> serverPill(PillLook.SCENE, PillGlyph.CARD, sceneName(state.scene), "$status · $audio")
+            health == Health.WEAK_SCREEN -> serverPill(PillLook.WEAK, PillGlyph.METER_ONE, "Phone · Weak signal", audio)
+            health == Health.CAMERA_LOST -> serverPill(PillLook.CAMERA_LOST, PillGlyph.CAM_OFF, "Camera lost", status)
+            (health == Health.GREAT && standIn == null || health == Health.BRB) -> serverPill(
+                if (reading.audio || state.micMuted) PillLook.GREAT else PillLook.WEAK, PillGlyph.METER_FULL, status, audio,
+            )
+            else -> local.copy(third = status, spoken = "${local.spoken}. $status")
+        }
+    }
+}
+
+private fun localPill(
+    state: EngineState, health: Health, isTest: Boolean, bonded: Boolean, ending: Boolean,
+    musicMicOff: Boolean, standIn: StandIn?, cameraName: String,
 ): PillModel {
     if (ending) return PillModel(PillLook.ENDING, PillGlyph.STOP, "Ending…", null, "Ending the stream")
     val live = if (isTest) "Test" else "Live"
@@ -210,9 +283,7 @@ internal fun pillModel(
         Health.RECONNECTING ->
             if (state.liveSinceMs == 0L) notLiveYet()
             else {
-                // Bonded: the BRB server shows the Signal lost card this phone uploaded (BondedOutput.sendSlateOnce), not
-                // the BRB card, which would tell viewers you chose to step away.
-                val sees = if (bonded) "Viewers see your Signal lost card" else "Viewers see a frozen frame"
+                val sees = if (bonded) "Server unconfirmed" else "Viewers see a frozen frame"
                 PillModel(PillLook.RECONNECTING, PillGlyph.ARROWS, "Reconnecting", sees, "Reconnecting. $sees")
             }
         Health.FAILED -> PillModel(

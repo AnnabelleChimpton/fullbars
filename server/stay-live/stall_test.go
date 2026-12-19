@@ -419,3 +419,34 @@ func TestDropoutsAfterADayStayOnWallClock(t *testing.T) {
 		t.Fatalf("output drifted %.3f s from the wall clock", s.worst)
 	}
 }
+
+func TestMediaProgressTracksMuxedSourceAndAudio(t *testing.T) {
+	s := newPhoneSim(t)
+	s.k.media.Generation = "keeper"
+	s.run(2 * time.Second)
+	first := s.status.Media
+	if first.Source != "live" || first.VideoMs == 0 || first.PhoneAudioMs == 0 || first.Generation != "keeper" {
+		t.Fatalf("first: %+v", first)
+	}
+	s.run(1100 * time.Millisecond)
+	second := s.status.Media
+	if second.VideoMs <= first.VideoMs || second.PhoneAudioMs <= first.PhoneAudioMs {
+		t.Fatalf("frozen: %+v", second)
+	}
+	s.sendA = false
+	s.run(2100 * time.Millisecond)
+	if s.status.Media.VideoMs <= second.VideoMs || s.status.Media.PhoneAudioMs > second.PhoneAudioMs+200 {
+		t.Fatalf("audio advanced: %+v", s.status.Media)
+	}
+	s.sendV = false
+	s.run(3 * time.Second)
+	backup := s.status.Media
+	if backup.Source != "slate" || backup.PhoneAudioMs != 0 || backup.AudioMs <= second.AudioMs {
+		t.Fatalf("backup: %+v", backup)
+	}
+	s.forceKF, s.sendV, s.sendA = true, true, true
+	s.run(2 * time.Second)
+	if s.status.Media.Source != "live" || s.status.Media.PhoneAudioMs <= backup.AudioMs {
+		t.Fatalf("recovery: %+v", s.status.Media)
+	}
+}

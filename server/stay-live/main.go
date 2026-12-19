@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -184,6 +185,7 @@ func main() {
 	if saved {
 		k.useSavedSlate(defaultSlate)
 	}
+	k.media.Generation = rand.Text()
 	k.status = func(ks keeperStatus) {
 		evMu.Lock()
 		defer evMu.Unlock()

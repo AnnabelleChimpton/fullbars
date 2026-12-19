@@ -62,7 +62,7 @@ type remote struct {
 	nextID    int
 	status    remoteStatus
 	seen      time.Time // last poll from the phone
-	keeper    func() string
+	keeper    func() airState
 	// modsCanEnd: the streamer's "mods can end the stream" setting, as the phone last reported it (modsFile); nil =
 	// never reported (an older app). Read from disk on first use.
 	modsCanEnd *bool
@@ -346,9 +346,9 @@ func (rm *remote) routes(mux *http.ServeMux, auth func(http.HandlerFunc) http.Ha
 }
 
 // air is the keeper's state ("unknown" without one wired up).
-func (rm *remote) air() string {
+func (rm *remote) air() airState {
 	if rm.keeper == nil {
-		return "unknown"
+		return airState{State: "unknown"}
 	}
 	return rm.keeper() // a file read: never with rm.mu held
 }
@@ -388,7 +388,7 @@ func (rm *remote) canEndLocked(now time.Time) (bool, string) {
 func (rm *remote) end(now time.Time) (int, string) {
 	routeMu.Lock()
 	defer routeMu.Unlock()
-	if !onAir(rm.air()) {
+	if !onAir(rm.air().State) {
 		return http.StatusConflict, "Nothing is on air to end."
 	}
 	stream := readStreamID(rm.dir)
@@ -538,14 +538,32 @@ func (rm *remote) poll(st remoteStatus, now time.Time) []remoteCmd {
 	return out
 }
 
-// snapshot is what the page shows. "air" is the keeper's own view of what viewers see (live, slate, weak, waiting,
-// error, unknown): during a dropout the phone can't poll, but viewers are watching the BRB slate, and the page
-// should say so rather than "isn't live". "canEnd": End stream would work now (the page only offers it then).
+// The page may claim a source only for recent output from the active route.
+// Keep End available even when confirmation fails: this is when a mod may need it most.
+func (a airState) confirmedSource(stream string, now time.Time) string {
+	m := a.Media
+	if stream == "" || stream != m.Stream || m.Generation == "" {
+		return "unknown"
+	}
+	if a.State == "error" || a.State == "waiting" {
+		return a.State
+	}
+	age := now.UnixMilli() - m.VideoMs
+	if m.Source != a.State || m.VideoMs <= 0 || age < 0 || age >= 4000 {
+		return "unknown"
+	}
+	if a.NeedKeyframe {
+		return "restoring"
+	}
+	return a.State
+}
+
 func (rm *remote) snapshot(now time.Time) map[string]any {
 	air := rm.air()
+	stream := readStreamID(rm.dir)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	online := rm.onlineLocked(now)
+	online := rm.onlineLocked(now) && (rm.status.Stream == "" || rm.status.Stream == stream)
 	scenes := rm.status.Scenes
 	if scenes == nil {
 		scenes = []remoteScene{}
@@ -563,8 +581,8 @@ func (rm *remote) snapshot(now time.Time) map[string]any {
 		}
 	}
 	return map[string]any{"revision": rm.status.Revision, "privacyLocked": rm.status.PrivacyLocked,
-		"scenePick": scene, "sceneResult": state, "online": online, "live": online && rm.status.Live, "scene": rm.status.Scene, "mic": rm.status.Mic, "air": air, "scenes": scenes, "raid": raid,
-		"canEnd": canEnd && onAir(air)}
+		"scenePick": scene, "sceneResult": state, "online": online, "live": online && rm.status.Live, "scene": rm.status.Scene, "mic": rm.status.Mic, "air": air.confirmedSource(stream, now), "scenes": scenes, "raid": raid,
+		"canEnd": canEnd && onAir(air.State)}
 }
 
 // remoteGone is what a mod is told once the streamer has made a new link (or the address was never one): before, the
@@ -631,10 +649,9 @@ function show(s){render(s.scenes);var on=s.online&&s.live;revision=s.revision;
 var label={queued:'Queued',applied:'Applied on phone',expired:'Expired without confirmation',rejected:'Declined by phone',superseded:'Superseded'};
 delivery.textContent=s.scenePick?nameOf(s.scenePick)+' · '+label[s.sceneResult]:'';
 if(on&&(!revision||s.privacyLocked))delivery.textContent=s.privacyLocked?'Privacy locked on phone':'Update the phone to control scenes';
-var held=s.air==='slate'||s.air==='weak',screen=s.air==='weak'?'Weak signal':'BRB';
-st.textContent=!s.online?(held?'Viewers see the '+screen+' screen. The streamer\'s phone is reconnecting; scene buttons come back when it does.':s.air==='error'?'The stream\'s output has a problem, and the streamer\'s phone isn\'t connected.':'The streamer isn\'t live (or their phone can\'t reach the server).')
-:s.air==='weak'?'Live · viewers see the Weak signal screen until the connection steadies'
-:'Live · viewers see '+nameOf(s.scene)+(s.mic?'':' · mic off');
+var source={slate:'Signal lost card',weak:'Weak signal card',live:'Phone feed',restoring:'Waiting for picture',error:'Output error',waiting:'Waiting'};
+var phone=on?nameOf(s.scene)+(s.mic?'':' · mic off'):s.online?'Not live':'Disconnected';
+st.textContent='Server · '+(source[s.air]||'Unconfirmed')+' / Phone · '+phone;
 document.querySelectorAll('button:not(.end)').forEach(function(b){b.disabled=!on||!!b.dataset.s&&(!revision||s.privacyLocked);b.classList.toggle('on',on&&b.dataset.s===s.scene)});
 endbox.hidden=!s.canEnd;if(!s.canEnd)askEnd(false);
 var raid=s.raid||'';document.getElementById('raidst').textContent=raid;document.getElementById('unraid').hidden=!/^(Raiding|Starting)/.test(raid)}

@@ -170,7 +170,7 @@ class StreamService : Service() {
                         if (started) {
                             startSideFeatures(config, broadcasterId)
                             monitor.start(log)
-                            if (config.target is OutputTarget.Bonded) bond.startKeyframeBackstop(log)
+                            if (target is OutputTarget.Bonded) bond.startKeyframeBackstop(log, target.streamId)
                         } else {
                             failedStart()
                         }

@@ -364,6 +364,7 @@ data class EngineState(
     val micInput: ActiveInput? = null,
     /** What the phone camera last reported doing (stabilisation, real frame rate, exposure); null when unknown. */
     val captureStats: CaptureStats? = null,
+    val privacyLocked: Boolean = false,
 ) {
     /** The single health indicator the live screen shows. */
     val health: Health

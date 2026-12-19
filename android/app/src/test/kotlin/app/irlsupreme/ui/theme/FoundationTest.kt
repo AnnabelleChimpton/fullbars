@@ -59,6 +59,11 @@ class FoundationTest {
 
     // --- Haptics ---
 
+    @Test fun serverCuesStayDistinctWithoutHapticPrimitives() {
+        val cues = listOf(HapticPattern.WORSE, HapticPattern.RECONNECTING, HapticPattern.RECOVERED)
+        assertEquals(3, cues.map { FbHaptics.waveform(it).toList() }.distinct().size)
+    }
+
     @Test fun `each pattern keeps its composition`() {
         fun s(p: Int, scale: Float, delay: Int = 0) = FbHaptics.Step(p, scale, delay)
         assertEquals(listOf(s(Composition.PRIMITIVE_TICK, 0.4f)), FbHaptics.steps(HapticPattern.KEY))

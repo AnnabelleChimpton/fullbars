@@ -629,3 +629,35 @@ func TestPruneRecordingsKeepsNewest(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusDistinguishesConfiguredRouteFromActualMedia(t *testing.T) {
+	dir := t.TempDir()
+	setStreamID(dir, "streamBBBBBBBB")
+	c := &control{dir: dir}
+	var tracker airTracker
+	tracker.add("LIVE (session 1)")
+	media := mediaProgress{Stream: "streamAAAAAAAA", Generation: "one", Source: "live", VideoMs: 101, AudioMs: 102, PhoneAudioMs: 102}
+	if !tracker.setKeeper(keeperStatus{Media: media}) {
+		t.Fatal("missing initial progress")
+	}
+	media.VideoMs++
+	if !tracker.setKeeper(keeperStatus{Media: media}) {
+		t.Fatal("no refresh during steady streaming")
+	}
+	b, err := json.Marshal(tracker.state())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, stateFile), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	c.status(rr, httptest.NewRequest("GET", "/v1/status", nil))
+	var st statusReply
+	if err := json.Unmarshal(rr.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Stream != "streamBBBBBBBB" || st.Media != media || st.ServerMs <= media.VideoMs || rr.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status: %s", rr.Body)
+	}
+}

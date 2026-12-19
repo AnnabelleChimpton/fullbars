@@ -108,6 +108,9 @@ object FbHaptics {
      * the View fallback's two ~45 ms clock ticks were all the OnePlus played for a 5-sub gift, and nobody felt them.
      */
     fun waveform(p: HapticPattern): LongArray = when (p) {
+        HapticPattern.WORSE -> longArrayOf(0, 70, 100, 70)
+        HapticPattern.RECONNECTING -> longArrayOf(0, 250, 90, 70)
+        HapticPattern.RECOVERED -> longArrayOf(0, 60, 80, 180)
         HapticPattern.ALERT -> longArrayOf(0, 80, 90, 80, 90, 80)
         // Long, then three firm pulses: about a second, unmistakable through a pocket.
         HapticPattern.ALERT_BIG -> longArrayOf(0, 300, 120, 100, 90, 100, 90, 100)

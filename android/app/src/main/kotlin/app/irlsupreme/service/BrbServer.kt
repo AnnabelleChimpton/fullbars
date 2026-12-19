@@ -118,6 +118,7 @@ data class BrbStatus(
     val slateSize: String? = null,
     val liveSize: String? = null,
     val stream: String? = null,
+    val media: ServerMedia? = null,
 ) {
     val outputLabel: String get() = when (outputKind) {
         "twitch" -> if (outputTest) "Twitch (test stream)" else "Twitch"
@@ -154,6 +155,12 @@ class BrbClient(private val pairing: BrbPairing) {
         val out = o.optJSONObject("output") ?: JSONObject()
         return BrbStatus(
             stream = o.optString("stream").ifBlank { null },
+            media = o.optJSONObject("media")?.let { m ->
+                ServerMedia(
+                    m.optString("stream"), m.optString("generation"), m.optString("source"),
+                    o.optLong("serverMs"), m.optLong("videoMs"), m.optLong("audioMs"), m.optLong("phoneAudioMs"),
+                )
+            },
             state = o.optString("state", "unknown"),
             outputKind = out.optString("kind", "record"),
             outputHost = out.optString("host").ifBlank { null },

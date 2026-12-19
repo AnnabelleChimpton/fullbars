@@ -33,6 +33,7 @@ enum class AudioQuality(val bitrate: Int, val title: String, val detail: String)
  */
 object StreamSettings {
     private const val KEY_FPS = "stream_fps"
+    private const val KEY_SERVER_CUES = "server_recovery_cues"
     private const val KEY_DELAY = "stream_delay"
     private const val KEY_AUDIO = "audio_quality"
     private const val KEY_AV_OFFSET = "av_offset_ms"
@@ -43,6 +44,9 @@ object StreamSettings {
 
     fun fps(ctx: Context): Int = prefs(ctx).getInt(KEY_FPS, 30).takeIf { it in StreamConfig.FPS_CHOICES } ?: 30
     fun setFps(ctx: Context, fps: Int) = prefs(ctx).edit { putInt(KEY_FPS, fps) }
+
+    fun serverCues(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_SERVER_CUES, false)
+    fun setServerCues(ctx: Context, enabled: Boolean) = prefs(ctx).edit { putBoolean(KEY_SERVER_CUES, enabled) }
 
     fun delay(ctx: Context): StreamDelay = MicSettings.enumOr(prefs(ctx).getString(KEY_DELAY, null), StreamDelay.BALANCED)
     fun setDelay(ctx: Context, d: StreamDelay) = prefs(ctx).edit { putString(KEY_DELAY, d.name) }

@@ -3,6 +3,15 @@ package app.irlsupreme.service
 import android.content.Context
 import android.util.Log
 import app.irlsupreme.engine.StreamEngine
+import app.irlsupreme.engine.ConnectionPhase
+import app.irlsupreme.engine.Health
+import app.irlsupreme.engine.Scene
+import app.irlsupreme.ui.theme.FbHaptics
+import app.irlsupreme.ui.theme.HapticPattern
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -21,28 +30,61 @@ internal class BondedSession(
      * status carries the server's slate checks: they are logged, and a refused or mismatched slate is sent again
      * ([SlateRetry]).
      */
-    fun startKeyframeBackstop(log: SessionLog) {
-        keyframeJob?.cancel()
+    fun startKeyframeBackstop(log: SessionLog, streamId: String) {
+        stopBackstop()
         keyframeJob = scope.launch {
             val pairing = BrbPairingStore(SecretStore(ctx)).load() ?: return@launch
             val client = brbClient(pairing)
             val backstop = KeyframeBackstop()
             val slates = SlateRetry()
-            var wasOnSlate = false
+            val stream = streamId.removePrefix("live/${pairing.publishId}-")
+            val monitor = AirMonitor(stream)
+            val cues = AirCues()
+            val vibrate = StreamSettings.serverCues(ctx)
+            var lastReport: Pair<AirMode, Boolean>? = null
             var slateReport = ""
             while (isActive) {
-                val st = engine.state.value
                 val now = android.os.SystemClock.elapsedRealtime()
-                backstop.phone(now, trouble = st.connection != app.irlsupreme.engine.ConnectionPhase.LIVE || st.weakSignal)
-                runCatching { client.status(timeoutMs = KEYFRAME_POLL_TIMEOUT_MS) }.getOrNull()?.let { s ->
-                    val at = android.os.SystemClock.elapsedRealtime()
+                val status = runCatching { client.status(timeoutMs = KEYFRAME_POLL_TIMEOUT_MS) }.getOrNull()
+                if (!isActive) return@launch
+                val at = android.os.SystemClock.elapsedRealtime()
+                val reading = monitor.observe(status, at, at - now)
+                val current = engine.state.value
+                if (current.running && !current.preview) {
+                    val reconnecting = current.connection == ConnectionPhase.FAILED ||
+                        current.liveSinceMs != 0L && current.connection != ConnectionPhase.LIVE
+                    val camera = current.scene == Scene.LIVE && !current.privacyLocked && !current.weakSignal &&
+                        current.health != Health.CAMERA_LOST
+                    val cue = cues.update(reading, at, reconnecting, camera)
+                    // Stop and publication both run on Main. Cancellation discards a late poll from an old stream.
+                    withContext(Dispatchers.Main.immediate) {
+                        mutableAir.value = reading
+                        val pattern = when (cue) {
+                            AirCue.STARTED -> HapticPattern.WENT_LIVE
+                            AirCue.BACKUP -> HapticPattern.WORSE
+                            AirCue.LOST -> HapticPattern.RECONNECTING
+                            AirCue.RECOVERED -> HapticPattern.RECOVERED
+                            null -> null
+                        }
+                        if (vibrate && pattern != null) {
+                            // A vibrator failure must never stop polling or keyframe repair.
+                            runCatching { FbHaptics.play(ctx, pattern) }.onFailure { Log.w(TAG, "Server cue unavailable", it) }
+                        }
+                    }
+                    if (cue != null) log.line("BRB server transition: $cue")
+                    val report = reading.mode to reading.audio
+                    if (lastReport != report) {
+                        lastReport = report
+                        log.line("BRB server: ${reading.mode}, audio advancing=${reading.audio}")
+                    }
+                }
+                backstop.phone(at, trouble = current.connection != ConnectionPhase.LIVE || current.weakSignal)
+                // Keep keyframe and slate repair compatible with servers predating media evidence.
+                status?.takeIf { (it.stream == null || it.stream == stream) &&
+                    (it.media == null || it.media.stream.isEmpty() || it.media.stream == stream) }?.let { s ->
                     if (backstop.onStatus(at, s.state, s.needKeyframe)) {
                         engine.requestKeyframe()
                         log.line("server waits for a keyframe: asked the encoder (${backstop.requests} this stream)")
-                    }
-                    if (backstop.serverOnSlate != wasOnSlate) {
-                        wasOnSlate = backstop.serverOnSlate
-                        log.line("server ${if (wasOnSlate) (if (s.state == "weak") "shows its Weak signal slate" else "shows its slate") else "is back on the camera"}")
                     }
                     val report = slateReport(s)
                     if (report != slateReport) {
@@ -54,7 +96,7 @@ internal class BondedSession(
                         log.line("server slate ${if (s.slateRejected != null) "refused" else "doesn't match the live picture"}: sending it again (${slates.tries} this stream)")
                     }
                 }
-                delay(backstop.nextPollMs(android.os.SystemClock.elapsedRealtime()))
+                delay(if (reading.mode == AirMode.RESTORING && !current.preview) 400L else backstop.nextPollMs(at))
             }
         }
     }
@@ -172,10 +214,14 @@ internal class BondedSession(
 
     fun stopBackstop() {
         keyframeJob?.cancel(); keyframeJob = null
+        mutableAir.value = AirReading()
     }
 
-    private companion object {
-        const val TAG = "Engine"
+    companion object {
+        private val mutableAir = MutableStateFlow(AirReading())
+        val air = mutableAir.asStateFlow()
+
+        private const val TAG = "Engine"
         /** A keyframe poll gives up after this: the next one is due soon anyway. */
         private const val KEYFRAME_POLL_TIMEOUT_MS = 1_500L
     }

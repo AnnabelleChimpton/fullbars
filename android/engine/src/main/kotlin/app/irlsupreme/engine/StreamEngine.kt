@@ -556,7 +556,7 @@ class StreamEngine(private val context: Context) {
     private val sceneLock = Any()
     private var mute = SceneMute()
 
-    private var sceneControl = SceneControl()
+    @Volatile private var sceneControl = SceneControl()
 
     fun sceneSnapshot() = synchronized(sceneLock) { (compositor?.scene ?: Scene.LIVE) to sceneControl }
 
@@ -1195,6 +1195,7 @@ class StreamEngine(private val context: Context) {
             reconnectAttempt = out.reconnectAttempt,
             camera = comp.cameraPhase,
             scene = comp.scene,
+            privacyLocked = sceneControl.privacyLocked,
             weakSignal = comp.weakSignal,
             audioInput = a?.audioInput ?: AudioInput.OK,
             thermalRung = comp.thermalRung,

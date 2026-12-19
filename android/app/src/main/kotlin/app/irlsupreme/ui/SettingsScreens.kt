@@ -96,6 +96,7 @@ import app.irlsupreme.service.BrbStatus
 import app.irlsupreme.service.ExternalCamera
 import app.irlsupreme.service.UsbCameras
 import app.irlsupreme.service.StreamDelay
+import app.irlsupreme.service.StreamSettings
 import app.irlsupreme.service.HelperState
 import app.irlsupreme.service.HelperStatus
 import app.irlsupreme.service.CaptionSettings
@@ -937,6 +938,14 @@ fun ConnectionsPage(c: SetupController, nav: Navigator) = PageScaffold("Combine 
     if (c.combine) RouteReadout(c, state, check)
 
     if (c.combine) {
+        val ctx = LocalContext.current
+        var serverCues by remember { mutableStateOf(StreamSettings.serverCues(ctx)) }
+        SwitchRow(
+            "Vibrate on server changes",
+            supporting = "Feel a backup or lost connection, then a different vibration when video and audio return. Works with the screen off.",
+            checked = serverCues,
+            onCheckedChange = { serverCues = it; StreamSettings.setServerCues(ctx, it) },
+        )
         SectionHeader("Delay")
         Column(Modifier.selectableGroup()) {
             StreamDelay.entries.forEach { d ->

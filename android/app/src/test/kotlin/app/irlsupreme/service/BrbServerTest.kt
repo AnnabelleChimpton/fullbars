@@ -82,6 +82,17 @@ class BrbServerTest {
         assertEquals("Bearer $token", server.takeRequest().headers["Authorization"])
     }
 
+    @Test fun mediaEvidenceIsIndependentOfConfiguredStream() {
+        val cert = HeldCertificate.Builder().commonName("brb").build()
+        serve(cert)
+        server.enqueue(MockResponse.Builder().body(
+            """{"state":"live","stream":"new","serverMs":1000,"media":{"generation":"g","stream":"old","source":"live","videoMs":900,"audioMs":850,"phoneAudioMs":820}}"""
+        ).build())
+        val status = BrbClient(BrbPairing(server.hostName, server.port, token, pinOf(cert), null)).status()
+        assertEquals(ServerMedia("old", "g", "live", 1000, 900, 850, 820), status.media)
+        assertEquals(AirMode.UNCONFIRMED, AirMonitor("new").observe(status, 10).mode)
+    }
+
     @Test fun requireMatchingSessionAcknowledgement() {
         val cert = HeldCertificate.Builder().commonName("brb").build()
         serve(cert)

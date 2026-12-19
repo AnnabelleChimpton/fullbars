@@ -37,14 +37,16 @@ type control struct {
 }
 
 type statusReply struct {
-	Version string         `json:"version"`
-	State   string         `json:"state"` // waiting | live | slate | weak | error | unknown
-	Detail  string         `json:"detail,omitempty"`
-	Updated time.Time      `json:"updated,omitzero"`
-	Output  outputSummary  `json:"output"`
-	Slate   string         `json:"slate"` // phone | default: whether a phone slate is saved here
-	Stream  string         `json:"stream,omitempty"`
-	Extras  []extraSummary `json:"extras"` // "Also stream to" destinations (names and hosts, never keys)
+	Media    mediaProgress  `json:"media"`
+	ServerMs int64          `json:"serverMs"`
+	Version  string         `json:"version"`
+	State    string         `json:"state"` // waiting | live | slate | weak | error | unknown
+	Detail   string         `json:"detail,omitempty"`
+	Updated  time.Time      `json:"updated,omitzero"`
+	Output   outputSummary  `json:"output"`
+	Slate    string         `json:"slate"` // phone | default: whether a phone slate is saved here
+	Stream   string         `json:"stream,omitempty"`
+	Extras   []extraSummary `json:"extras"` // "Also stream to" destinations (names and hosts, never keys)
 
 	// NeedKeyframe: the keeper is waiting for a live keyframe to put the phone back on air and the phone is sending.
 	// While a slate is on air the app polls this and asks its encoder for a keyframe when it is set.
@@ -83,7 +85,7 @@ func (c *control) handler() http.Handler {
 		c.remote = &remote{dir: c.dir}
 	}
 	if c.remote.keeper == nil {
-		c.remote.keeper = func() string { return readAirState(c.dir, c.events).State }
+		c.remote.keeper = func() airState { return readAirState(c.dir, c.events) }
 	}
 	c.remote.routes(mux, c.auth)
 	return mux
@@ -105,6 +107,8 @@ func (c *control) status(w http.ResponseWriter, r *http.Request) {
 	st := statusReply{Version: version, Slate: "default"}
 	air := readAirState(c.dir, c.events)
 	st.State, st.Detail, st.Updated = air.State, air.Detail, air.At
+	st.Media, st.ServerMs = air.Media, time.Now().UnixMilli()
+	w.Header().Set("Cache-Control", "no-store")
 	if _, err := os.Stat(filepath.Join(c.dir, "slate-phone.ts")); err == nil {
 		st.Slate = "phone"
 	}
@@ -246,6 +250,7 @@ type airTracker struct {
 }
 
 type airState struct {
+	Media  mediaProgress     `json:"media"`
 	State  string            `json:"state"` // waiting | live | slate | weak | error | unknown
 	Detail string            `json:"detail,omitempty"`
 	At     time.Time         `json:"at,omitzero"`
@@ -261,7 +266,7 @@ type airState struct {
 
 // same reports whether two states show the same thing (At aside).
 func (a airState) same(b airState) bool {
-	if a.State != b.State || a.Detail != b.Detail || len(a.Extras) != len(b.Extras) ||
+	if a.Media != b.Media || a.State != b.State || a.Detail != b.Detail || len(a.Extras) != len(b.Extras) ||
 		a.NeedKeyframe != b.NeedKeyframe || a.SlateMatch != b.SlateMatch || a.SlateSource != b.SlateSource ||
 		a.SlateSize != b.SlateSize || a.LiveSize != b.LiveSize || a.SlateRejected != b.SlateRejected {
 		return false
@@ -328,7 +333,7 @@ func (t *airTracker) state() airState {
 			extras[k] = v
 		}
 	}
-	st := airState{State: t.air, Detail: t.airDetail, Extras: extras,
+	st := airState{Media: t.keeper.Media, State: t.air, Detail: t.airDetail, Extras: extras,
 		SlateMatch: t.keeper.SlateMatch, SlateSource: t.keeper.SlateSource, SlateSize: t.keeper.SlateSize,
 		LiveSize: t.keeper.LiveSize, SlateRejected: t.slateRejected}
 	switch {
