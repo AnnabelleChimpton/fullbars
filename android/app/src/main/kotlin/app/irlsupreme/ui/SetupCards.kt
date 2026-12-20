@@ -29,7 +29,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +55,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.irlsupreme.engine.SessionSummary
+import app.irlsupreme.service.FieldReport
+import app.irlsupreme.service.WINDOW_MS
+import app.irlsupreme.service.WindowStats
+import app.irlsupreme.service.momentTime
 import app.irlsupreme.service.BondedReport
 import app.irlsupreme.service.TestCheck
 import app.irlsupreme.service.UnexpectedEnd
@@ -516,19 +522,28 @@ fun RecapCard(
                     },
                 )
             }
+            val history = remember(timeline) { timeline?.takeIf { it.startsWith("{") } }
+            val fieldReport = androidx.compose.runtime.key(history) {
+                produceState<FieldReport?>(null, history) {
+                    if (history != null) value = withContext(Dispatchers.Default) { FieldReport.decode(history) }
+                }.value
+            }
+            if (fieldReport != null) MomentList(fieldReport)
             recapDropLines(s.recoveredDrops, bonded).getOrNull(1)?.let { HelpText(it, Modifier.padding(top = 4.dp)) }
             encoderLine(s.encoderRecoveries)?.let { HelpText(it) }
             if (bonded) bondedDetails(s, wasTest, report).takeIf { it.isNotEmpty() }?.let { HelpText(it) }
             val limited = s.thermalRungMs.drop(1).sum()
             if (limited >= 1000) HelpText("Heat limits active for ${spokenDuration(limited)}.")
             if (s.batterySpanMs > 0 && s.batteryStartPct >= 0 && s.batteryEndPct >= 0) {
-                HelpText("Battery ${s.batteryStartPct}% → ${s.batteryEndPct}% (includes charging).")
+                HelpText("Battery ${s.batteryStartPct}% → ${s.batteryEndPct}%.")
             }
             Readout(recapCells(s, links, p), Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
             raid?.let { HelpText(it, Modifier.padding(top = 8.dp)) }
             if (viaObs) InlineError("Fullbars stopped sending to your OBS. OBS is still streaming to Twitch until you stop it there.")
             support?.let { RecapThanks(it) }
-            timeline?.let { lines ->
+            if (fieldReport != null) FieldRecap(fieldReport)
+            // Older installs saved preformatted lines. Never display raw structured data.
+            timeline?.takeUnless { it.startsWith("{") }?.let { lines ->
                 var expanded by remember(s.endedAtMs) { mutableStateOf(false) }
                 FbButton(if (expanded) "Hide timeline" else "Stream timeline", onClick = { expanded = !expanded }, kind = FbButtonKind.Text)
                 if (expanded) {
@@ -620,3 +635,70 @@ fun UnexpectedEndCard(e: UnexpectedEnd, onFix: () -> Unit, onDismiss: () -> Unit
 const val SCREEN_OFF_TEXT = "Your phone stops background apps about 5 minutes after the screen turns off. " +
     "Open settings › Battery usage › turn on “Allow background activity”."
 
+
+@Composable
+private fun MomentList(report: FieldReport) {
+    if (report.marks.isEmpty()) return
+    var all by remember(report) { mutableStateOf(false) }
+    SectionHeader("Moments", top = 8.dp)
+    report.marks.take(if (all) report.marks.size else 3).forEachIndexed { index, ms ->
+        val time = momentTime(ms)
+        Row(Modifier.fillMaxWidth().padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            HelpText("Moment ${index + 1} · $time", Modifier.weight(1f))
+            CopyKey(time, label = "Moment ${index + 1}")
+        }
+    }
+    if (report.marks.size > 3) FbButton(
+        if (all) "Show fewer moments" else "All ${report.marks.size} moments",
+        onClick = { all = !all }, kind = FbButtonKind.Text,
+    )
+}
+
+internal fun WindowStats.summary(bonded: Boolean): String {
+    val queue = peakQueueMs?.let { "${it} ms" } ?: "unknown"
+    return "${momentTime(heatMs)} heat limited · $drops dropped frames · $routes mic changes" +
+        if (bonded) " · peak server queue age $queue" else ""
+}
+
+@Composable
+private fun FieldRecap(report: FieldReport) {
+    with(report.coverage) {
+        if (chargingMs + batteryMs > 0) HelpText("Charging ${momentTime(chargingMs)} · On battery ${momentTime(batteryMs)}")
+        if (report.bonded) {
+            HelpText("Camera confirmed ${momentTime(cameraMs)} · Cards selected ${momentTime(cardMs)}")
+            HelpText("Server backup ${momentTime(backupMs)} · Picture unconfirmed ${momentTime(unknownMs)}")
+            HelpText("Phone audio unconfirmed ${momentTime(audioUnknownMs)} while mic on. Packet status can’t tell whether speech was lost.")
+        }
+    }
+    if (report.durationMs >= 2 * WINDOW_MS) {
+        SectionHeader("Outing comparison", top = 8.dp)
+        HelpText("First 20 min · " + report.first.summary(report.bonded))
+        HelpText("Last 20 min · " + report.last.summary(report.bonded))
+    } else if (report.durationMs <= WINDOW_MS) {
+        HelpText(report.first.summary(report.bonded))
+    } else {
+        HelpText("Last 20 min · " + report.last.summary(report.bonded))
+    }
+    var expanded by remember(report) { mutableStateOf(false) }
+    FbButton(if (expanded) "Hide timeline" else "Stream timeline", onClick = { expanded = !expanded }, kind = FbButtonKind.Text)
+    if (!expanded) return
+    HelpText("Times are approximate. Selected cards can overlap server backup.")
+    if (report.truncated) HelpText("Only the latest status changes are shown. Totals and moments cover the whole stream.")
+    val incidents = remember(report) { report.incidents() }
+    if (incidents.isNotEmpty()) {
+        SectionHeader("Recovery", top = 8.dp)
+        HistoryPages(incidents, 5)
+    }
+    SectionHeader("Status changes", top = 8.dp)
+    HistoryPages(remember(report) { report.lines() }, 20)
+}
+
+@Composable
+private fun HistoryPages(lines: List<String>, size: Int) {
+    var page by remember(lines) { mutableIntStateOf(0) }
+    HelpText(lines.drop(page * size).take(size).joinToString("\n"), Modifier.padding(top = 8.dp))
+    if (lines.size > size) Row {
+        FbButton("Previous", { page-- }, kind = FbButtonKind.Text, enabled = page > 0)
+        FbButton("Next", { page++ }, kind = FbButtonKind.Text, enabled = (page + 1) * size < lines.size)
+    }
+}

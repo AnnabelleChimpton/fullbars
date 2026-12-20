@@ -31,6 +31,16 @@ class BondedChecksTest {
         assertFalse(cues.monitoringLost)
     }
 
+    @Test fun queueAgeIsOnlyTakenFromTheMatchingPrimary() {
+        sample(0)
+        val response = status(101000)
+        val media = requireNotNull(response.media)
+        val delayed = response.copy(media = media.copy(primary = media.primary!!.copy(queueAgeMs = 2345)))
+        assertEquals(2345L, monitor.observe(delayed, 1000).queueAgeMs)
+        assertNull(monitor.observe(delayed.copy(stream = "other"), 1000).queueAgeMs)
+        assertNull(monitor.observe(delayed.copy(outputKind = "record"), 1000).queueAgeMs)
+    }
+
     @Test fun oneMissedPollDoesNotBuzz() {
         val cues = AirCues()
         val events = (0..5).mapNotNull { i ->
@@ -121,6 +131,6 @@ class BondedChecksTest {
         assertEquals(3000L, timeline.report?.backupMs)
         assertEquals(TestCheck.BACKUP, timeline.report?.check)
         assertFalse(timeline.report!!.outputTrouble)
-        assertFalse(timeline.mark(live, 12000))
+        assertNull(timeline.mark(live, 12000))
     }
 }

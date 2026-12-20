@@ -396,7 +396,7 @@ class StreamService : Service() {
                 Log.e(TAG, "engine stop failed", t)
                 log?.essential("engine stop threw ${t.javaClass.simpleName}: ${t.message}")
             }
-            if (markEnded) SessionStore(this).markEnded(engine.lastSession.value, timeline?.recap(), timeline?.report)
+            if (markEnded) SessionStore(this).markEnded(engine.lastSession.value, timeline?.history?.encode(), timeline?.report)
         }
         startedTarget = null
         if (log != null) {

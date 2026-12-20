@@ -23,24 +23,35 @@ internal class OperatorState(
 
     val needsAttention = micFault || air.outputProblem || air.backup || air.monitoringLost || air.audioTrouble && micOn
 
-    fun picture(bonded: Boolean): String = when {
-        privacy -> "Privacy"
-        state.scene == Scene.BRB -> "Manual BRB"
-        state.scene != Scene.LIVE -> "Selected scene"
-        !bonded -> "Direct stream"
-        air.mode == AirMode.BACKUP -> "Server backup"
-        air.mode == AirMode.WEAK || state.weakSignal -> "Weak signal screen"
-        air.mode != AirMode.PROGRAM -> "Picture unconfirmed"
-        !cameraAvailable -> "Camera unavailable"
-        else -> "Camera confirmed"
+    fun picture(bonded: Boolean): Picture = when {
+        privacy -> Picture.PRIVACY
+        state.scene == Scene.BRB -> Picture.BRB
+        state.scene != Scene.LIVE -> Picture.CARD
+        !bonded -> Picture.DIRECT
+        air.mode == AirMode.BACKUP -> Picture.BACKUP
+        air.mode == AirMode.WEAK || state.weakSignal -> Picture.WEAK
+        air.mode != AirMode.PROGRAM -> Picture.UNKNOWN
+        !cameraAvailable -> Picture.MISSING
+        else -> Picture.CAMERA
     }
 
-    fun sound(bonded: Boolean): String = when {
-        state.micMuted -> "muted"
-        musicMicOff -> "music · mic off"
-        micFault -> "mic problem"
-        !bonded -> "mic on"
-        else -> (if (privacy) "mic on · " else "") +
-            if (air.phoneAudio) "phone audio advancing" else "phone audio unconfirmed"
+    fun sound(bonded: Boolean): Sound = when {
+        state.micMuted -> Sound.MUTED
+        musicMicOff -> Sound.MUSIC
+        micFault -> Sound.FAULT
+        !bonded -> Sound.ON
+        air.phoneAudio -> Sound.ADVANCING
+        else -> Sound.UNKNOWN
     }
+}
+
+internal enum class Picture(val label: String) {
+    PRIVACY("Privacy"), BRB("Manual BRB"), CARD("Selected scene"), DIRECT("Direct stream"),
+    BACKUP("Server backup"), WEAK("Weak signal screen"), UNKNOWN("Picture unconfirmed"),
+    MISSING("Camera unavailable"), CAMERA("Camera confirmed"),
+}
+
+internal enum class Sound(val label: String) {
+    MUTED("muted"), MUSIC("music · mic off"), FAULT("mic problem"), ON("mic on"),
+    ADVANCING("phone audio advancing"), UNKNOWN("phone audio unconfirmed"),
 }

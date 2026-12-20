@@ -47,6 +47,11 @@ connection. For bonding and staying live through dropouts, set up a BRB server.
   protocol, so Moblin can be the helper, and a Fullbars phone can help a Moblin streamer.
 - **Preview before you go live.** Start opens the camera, the mic meter and the connections first. Nothing is sent
   until you tap GO LIVE, on your camera or on your Starting soon card.
+- **Mark a moment.** Tap **Mark** while live or hold the Pocket screen. Copy the timestamp from the recap to
+  find it in your VOD. The timeline keeps up to 100 marks separately from the latest 500 status changes.
+  On streams of 40 minutes or longer, compare the first and last 20 minutes for heat limits, dropped frames,
+  mic changes and, when available, server queue age. Server observations describe packet flow. They can't
+  confirm what a viewer heard or saw.
 - **DJI Pocket 3 as a wireless camera** (Settings › Camera, unofficial). Fullbars starts the Pocket's stream over
   Bluetooth and takes it in over Wi‑Fi. Other cameras that stream RTMP work too.
 - **Your mic, your level.** A live level meter, a sound check you can play back, a level fader from -20 to +30 dB, a

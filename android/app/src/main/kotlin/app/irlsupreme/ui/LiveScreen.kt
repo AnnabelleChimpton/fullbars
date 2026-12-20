@@ -657,6 +657,16 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
             }
         }
     }
+    val markMoment: (() -> Unit)? = if (ending || state.preview || state.privacyLocked ||
+        state.scene == Scene.PRIVACY || state.scene == Scene.ENDING || state.liveSinceMs == 0L
+    ) null else ({
+        val at = SessionMonitor.markMoment(engine)
+        val message = if (at != null) {
+            FbHaptics.play(view, HapticPattern.KEY)
+            "Moment saved · " + app.irlsupreme.service.momentTime(at)
+        } else "Couldn’t mark this moment"
+        android.widget.Toast.makeText(ctx, message, android.widget.Toast.LENGTH_SHORT).show()
+    })
     // On a card the camera isn't on air, so the flip key goes (the Scenes sheet's Flip row still sets it for the return).
     val flipButton: (() -> Unit)? = if (phoneCamera && !ending && state.scene == Scene.LIVE) ({ flip(true) }) else null
     // The portrait plate's height, so the picture can stop above it (0 in landscape, where the plate is a side column).
@@ -773,7 +783,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                             detailsContent = { m -> LiveDetails(state, pocket?.label, hotspot, helperProblem, onSecretShown, m) },
                             showChat = showChat,
                             onChat = onChat,
-                            flip = flipButton,
+                            flip = flipButton, mark = markMoment,
                             notice = noticeText,
                             noticeHeight = noticeHeight(big).dp,
                             onNotice = onNotice,
@@ -812,7 +822,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
                             detailsContent = { m -> LiveDetails(state, pocket?.label, hotspot, helperProblem, onSecretShown, m) },
                             showChat = showChat,
                             onChat = onChat,
-                            flip = flipButton,
+                            flip = flipButton, mark = markMoment,
                             notice = noticeText,
                             noticeHeight = noticeHeight(big).dp,
                             bottom = bottomPad,
@@ -866,9 +876,7 @@ fun LiveScreen(engine: StreamEngine, state: EngineState, isTest: Boolean = false
         )
         if (pocketScreen) PocketScreenOverlay(
             pill, said, ending, cameraDropped = standIn == StandIn.DROPPED, attention = operator.needsAttention,
-            onMark = if (ending || state.preview || state.privacyLocked || state.scene == Scene.PRIVACY || state.liveSinceMs == 0L) null else ({
-                if (SessionMonitor.markMoment(engine)) FbHaptics.play(view, HapticPattern.KEY)
-            }),
+            onMark = markMoment,
             onLeave = { pocketScreen = false },
         )
     }
@@ -892,6 +900,7 @@ private fun Slots(
     showChat: Boolean,
     onChat: (() -> Unit)?,
     flip: (() -> Unit)?,
+    mark: (() -> Unit)?,
     notice: String?,
     noticeHeight: Dp,
     bottom: Dp = 0.dp,
@@ -904,13 +913,25 @@ private fun Slots(
             .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = bottom),
     ) {
-        val slot = pillSlot(maxWidth.value + 24f, if (flip != null) FLIP_RESERVE_DP else 0f).dp
+        val buttons = (if (flip != null) 1 else 0) + (if (mark != null) 1 else 0)
+        val slot = pillSlot(maxWidth.value + 24f, buttons * FLIP_RESERVE_DP).dp
         // At most 40 % of the width, but never narrower than a readable line on a small or portrait screen.
         val chatMax = maxOf(maxWidth * 0.4f, minOf(280.dp, maxWidth))
         Column(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 pill(slot)
-                if (flip != null) FlipButton(flip)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (mark != null) Box(
+                        Modifier.size(FbSpace.target).clip(FbShape.medium).background(OverVideo.scrim)
+                            .border(FbShape.stroke, OverVideo.keyOutline, FbShape.medium)
+                            .clickable(role = Role.Button, onClickLabel = "Mark this moment", onClick = mark)
+                            .semantics { contentDescription = "Mark this moment" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("Mark", style = FbLiveType.L3, color = OverVideo.text, maxLines = 1)
+                    }
+                    if (flip != null) FlipButton(flip)
+                }
             }
             Spacer(Modifier.height(8.dp))
             Box(Modifier.weight(1f).fillMaxWidth()) {

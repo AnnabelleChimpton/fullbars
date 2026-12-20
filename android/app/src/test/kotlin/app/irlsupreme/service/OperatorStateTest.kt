@@ -25,12 +25,13 @@ class OperatorStateTest {
         timeline.observe(talk, AirReading(), 2000)
         timeline.observe(talk.copy(micMuted = true), program, 3000)
         assertEquals(PillLook.PRIVACY_MIC_ON, pill(talk, AirReading()).look)
+        timeline.finish(3000)
         assertEquals(listOf(
             "0:00:00  Privacy · mic on · phone audio advancing · connected",
             "0:00:01  Privacy · mic on · phone audio unconfirmed · connected",
             "0:00:02  Privacy · muted · connected",
-        ), timeline.recap().lines())
-        assertFalse(timeline.mark(talk, 4000))
+        ), timeline.history!!.lines())
+        assertNull(timeline.mark(talk, 4000))
     }
 
     @Test fun silencedAndMissingInputsOverrideEncodedAudioButIntentionalMuteIsQuiet() {
@@ -42,7 +43,7 @@ class OperatorStateTest {
             assertFalse(OperatorState(broken.copy(micMuted = true), program).needsAttention)
             val music = broken.copy(scene = Scene.BRB, musicMicOff = true)
             assertFalse(OperatorState(music, program).needsAttention)
-            assertEquals("music · mic off", OperatorState(music, program).sound(true))
+            assertEquals("music · mic off", OperatorState(music, program).sound(true).label)
         }
     }
 
@@ -70,7 +71,7 @@ class OperatorStateTest {
         assertFalse(lost.camera)
         assertEquals(PillLook.CAMERA_LOST,
             pillModel(live.copy(activeSource = "none"), live.health, false, true, false, air = program).look)
-        assertEquals("Camera unavailable", lost.picture(true))
+        assertEquals("Camera unavailable", lost.picture(true).label)
         assertTrue(OperatorState(live.copy(activeSource = "phone"), program).camera)
     }
 

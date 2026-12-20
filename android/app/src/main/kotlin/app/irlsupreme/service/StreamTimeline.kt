@@ -3,65 +3,73 @@ package app.irlsupreme.service
 import app.irlsupreme.engine.ConnectionPhase
 import app.irlsupreme.engine.EngineState
 import app.irlsupreme.engine.Scene
-import java.util.Locale
 
-/** Transitions on the live timer. Keep only fixed labels and offsets, never media or user content. */
 internal class StreamTimeline(private val bonded: Boolean) {
-    private val changes = mutableListOf<Pair<Long, String>>()
+    private val changes = ArrayDeque<FieldEvent>()
     private val marks = mutableListOf<Long>()
+    private val metrics = FieldMetrics(bonded)
     private var truncated = false
     private val checks = if (bonded) BondedChecks() else null
     val currentCheck get() = checks?.check
+    private var origin: Long? = null
+    private var latest = 0L
     private var ended = false
+    @Volatile var history: FieldReport? = null
+        private set
     @Volatile var report: BondedReport? = null
         private set
+
+    // Anchor once to the live timer. Subsequent wall clock changes cannot move a mark.
+    private fun offset(state: EngineState, now: Long, elapsed: Long): Long {
+        val start = origin ?: (elapsed - (now - state.liveSinceMs).coerceAtLeast(0)).also { origin = it }
+        return (elapsed - start).coerceAtLeast(0)
+    }
 
     @Synchronized
     fun finish(nowElapsed: Long) {
         if (ended) return
         ended = true
         report = checks?.finish(nowElapsed)
+        origin?.let {
+            history = metrics.report(maxOf(latest, nowElapsed - it), marks.toList(), changes.toList(), truncated)
+        }
     }
 
     @Synchronized
     fun observe(state: EngineState, air: AirReading, now: Long, elapsed: Long = now) {
         if (ended || !state.running || state.preview || state.liveSinceMs == 0L) return
-        val op = OperatorState(state, air.at(elapsed))
+        val at = offset(state, now, elapsed)
+        if (at < latest) return
+        latest = at
+        val op = OperatorState(state, if (bonded) air.at(elapsed) else AirReading())
         checks?.observe(op, elapsed)
-        val picture = op.picture(bonded)
-        val sound = op.sound(bonded)
-        val backup = if (bonded && op.air.backup && (op.privacy || state.scene != Scene.LIVE)) "Server backup" else null
-        val output = when {
-            !bonded -> null
-            op.air.mode == AirMode.ERROR -> "Server output error"
-            else -> op.air.push.label
-        }
-        val link = if (state.connection == ConnectionPhase.LIVE) "connected" else "reconnecting"
-        val label = listOfNotNull(picture, sound, link, backup, output).joinToString(" · ")
-        if (changes.lastOrNull()?.second == label) return
-        if (changes.size >= 500) {
+        metrics.device(state)
+        val observation = Observation(
+            op.picture(bonded), op.sound(bonded), state.connection == ConnectionPhase.LIVE,
+            if (bonded && state.links.isNotEmpty()) state.links.count { it.up } else -1,
+            op.air.mode, op.air.push,
+            when {
+                state.phoneBatteryPct !in 0..100 -> Power.UNKNOWN
+                state.batteryCharging -> Power.CHARGING
+                else -> Power.BATTERY
+            }, state.thermalRung, metrics.routes,
+        )
+        metrics.observe(at, elapsed, observation, op.air)
+        if (changes.lastOrNull()?.state == observation) return
+        if (changes.size >= EVENT_LIMIT) {
             truncated = true
-            return
+            changes.removeFirst()
         }
-        changes += maxOf(now - state.liveSinceMs, changes.lastOrNull()?.first ?: 0L) to label
+        changes.addLast(FieldEvent(at, observation))
     }
 
     @Synchronized
-    fun mark(state: EngineState, now: Long): Boolean {
+    fun mark(state: EngineState, now: Long, elapsed: Long = now): Long? {
         if (ended || !state.running || state.preview || state.liveSinceMs <= 0 || state.privacyLocked ||
-            state.scene == Scene.PRIVACY || state.scene == Scene.ENDING || marks.size >= 100
-        ) return false
-        marks += (now - state.liveSinceMs).coerceAtLeast(0)
-        return true
-    }
-
-    @Synchronized
-    fun recap(): String {
-        val entries = changes + marks.mapIndexed { i, at -> at to "Moment ${i + 1}" }
-        val lines = entries.sortedBy { it.first }.map { (ms, label) ->
-            val t = ms / 1000
-            String.format(Locale.US, "%d:%02d:%02d  %s", t / 3600, t / 60 % 60, t % 60, label)
-        }
-        return (if (truncated) lines + "Later status changes omitted" else lines).joinToString("\n")
+            state.scene == Scene.PRIVACY || state.scene == Scene.ENDING || marks.size >= MARK_LIMIT
+        ) return null
+        val at = offset(state, now, elapsed)
+        marks += at
+        return at
     }
 }

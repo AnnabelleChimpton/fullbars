@@ -40,6 +40,7 @@ internal data class AirReading(
     val pushGeneration: Long? = null,
     val overflows: Long = 0,
     val restarts: Long = 0,
+    val queueAgeMs: Long? = null,
 ) {
     val backup: Boolean get() = mode == AirMode.BACKUP || mode == AirMode.WEAK
     val outputProblem: Boolean get() = mode == AirMode.ERROR || push == PushState.DELAYED || push == PushState.RECONNECTING
@@ -115,6 +116,7 @@ internal class AirMonitor(private val stream: String) {
             push = push, writeAt = lastWrite.takeIf { push == PushState.FLOWING },
             testOutput = status.outputTest && status.outputKind == "twitch",
             slateMatches = status.slateMatches?.takeIf { status.slateRejected == null },
+            queueAgeMs = p?.queueAgeMs?.takeIf { it >= 0 && push != PushState.NONE },
             keeper = m.generation, pushGeneration = p?.generation, overflows = p?.overflows ?: 0, restarts = p?.restarts ?: 0,
         ).at(now)
     }

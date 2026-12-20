@@ -239,9 +239,9 @@ internal class SessionMonitor(
         val testCheck = check.asStateFlow()
         private var active: WeakReference<SessionMonitor>? = null
 
-        fun markMoment(engine: StreamEngine): Boolean {
-            val session = active?.get()?.takeIf { it.engine === engine } ?: return false
-            return session.timeline.mark(engine.state.value, System.currentTimeMillis())
+        fun markMoment(engine: StreamEngine): Long? {
+            val session = active?.get()?.takeIf { it.engine === engine } ?: return null
+            return session.timeline.mark(engine.state.value, System.currentTimeMillis(), android.os.SystemClock.elapsedRealtime())
         }
 
         private const val TAG = "Engine"
