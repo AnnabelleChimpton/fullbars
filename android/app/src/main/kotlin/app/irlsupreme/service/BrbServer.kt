@@ -169,6 +169,7 @@ class BrbClient(private val pairing: BrbPairing) {
                             p.optBoolean("waitingKeyframe"),
                         )
                     },
+                    voiceSession = m.optLong("voiceSession"),
                 )
             },
             state = o.optString("state", "unknown"),

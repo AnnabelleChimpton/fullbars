@@ -38,6 +38,7 @@ internal class BondedSession(
             val stream = streamId.removePrefix("live/${pairing.publishId}-")
             val monitor = AirMonitor(stream)
             val cues = AirCues()
+            val weakAudio = StreamSettings.weakAudio(ctx)
             val vibrate = StreamSettings.serverCues(ctx)
             val receiverAbr = StreamSettings.receiverAbr(ctx)
             var lastReport: Pair<AirMode, Boolean>? = null
@@ -57,6 +58,10 @@ internal class BondedSession(
                     withContext(Dispatchers.Main.immediate) {
                         mutableAir.value = reading.copy(monitoringLost = cues.monitoringLost, audioTrouble = cues.audioTrouble)
                         val live = current.connection == ConnectionPhase.LIVE
+                        // A missed poll leaves the existing short lease to expire.
+                        if (weakAudio && status != null) engine.allowWeakAudio(
+                            if (live) status.voiceSessionFor(stream) else 0L,
+                        )
                         engine.reportReceiver(if (live) status?.receiverInput(
                             stream, reading, receivedAt, at - now, receiverAbr,
                         ) else null)
@@ -219,6 +224,7 @@ internal class BondedSession(
     fun stopBackstop() {
         keyframeJob?.cancel(); keyframeJob = null
         mutableAir.value = AirReading()
+        engine.allowWeakAudio(0)
         engine.reportReceiver(null)
     }
 

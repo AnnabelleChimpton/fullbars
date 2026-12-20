@@ -183,6 +183,7 @@ class StreamEngine(private val context: Context) {
     fun start(config: StreamConfig): Boolean {
         if (compositor != null) return true
         synchronized(sceneLock) {
+            allowWeakAudio(0)
             mute = SceneMute()
             sceneControl = SceneControl()
         }
@@ -562,6 +563,11 @@ class StreamEngine(private val context: Context) {
     fun setDisplayRotation(degrees: Int) = compositor?.setDisplayRotation(degrees)
 
     private val sceneLock = Any()
+    private val weakAudio = WeakAudio()
+
+    /** Only the paired service can renew this short-lived server session. */
+    fun allowWeakAudio(session: Long) = weakAudio.renew(session, System.nanoTime() / 1000)
+
     private var mute = SceneMute()
 
     @Volatile private var sceneControl = SceneControl()
@@ -580,6 +586,7 @@ class StreamEngine(private val context: Context) {
 
     private fun changeScene(scene: Scene, next: SceneControl): Boolean {
         val comp = compositor ?: return false
+        weakAudio.cut(System.nanoTime() / 1000)
         sceneControl = next
         val muted = mute.enter(scene)
         if (muted) applyMute(true)
@@ -874,6 +881,7 @@ class StreamEngine(private val context: Context) {
     }
 
     private fun applyMute(muted: Boolean) {
+        weakAudio.cut(System.nanoTime() / 1000)
         audio?.muted = muted
         if (muted) captions?.clear()
     }
@@ -935,7 +943,16 @@ class StreamEngine(private val context: Context) {
         override fun onAudioFrame(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
             val out = output ?: return
             val i = rebased(info) ?: return
-            out.sendAudio(buffer, i)
+            val tagged = if (out is BondedOutput && weakAudio.enabled) {
+                val a = audio
+                val eligible = running && out.phase == ConnectionPhase.LIVE && WeakAudio.eligible(
+                    compositor?.scene, sceneControl.privacyLocked, a?.muted != false, a?.audioInput,
+                    a?.music?.let { it.engaged && it.micOff } == true,
+                )
+                weakAudio.tag(buffer, info.presentationTimeUs, System.nanoTime() / 1000, eligible)
+            } else null
+            if (tagged != null) i.set(0, tagged.remaining(), i.presentationTimeUs, i.flags)
+            out.sendAudio(tagged ?: buffer, i)
             if (out !is RtmpOutput && out.phase == ConnectionPhase.LIVE) bytesSent.addAndGet(i.size.toLong())
         }
     }

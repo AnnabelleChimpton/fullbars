@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,6 +41,11 @@ func encodeTS(t *testing.T, path, video, audio string, secs int) {
 }
 
 func TestIntegrationOutputDecodesCleanly(t *testing.T) {
+	t.Run("default", func(t *testing.T) { checkOutput(t, false) })
+	t.Run("weak voice", func(t *testing.T) { checkOutput(t, true) })
+}
+
+func checkOutput(t *testing.T, voice bool) {
 	for _, tool := range []string{"ffmpeg", "ffprobe"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s not found", tool)
@@ -54,6 +60,28 @@ func TestIntegrationOutputDecodesCleanly(t *testing.T) {
 	live, err := loadSlate(livePath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if voice {
+		// Model the phone: one raw AAC access unit per PES, interleaved by DTS.
+		var split []*au
+		for _, a := range live {
+			if a.kind == kindVideo {
+				split = append(split, a)
+				continue
+			}
+			pts := a.pts
+			for b := a.data; len(b) > 0; {
+				n := frameLength(b)
+				if n == 0 {
+					t.Fatal("invalid AAC fixture")
+				}
+				split = append(split, &au{kind: kindAudio, pts: pts, dts: pts, dur: voiceStep, data: b[:n]})
+				b = b[n:]
+				pts += voiceStep
+			}
+		}
+		sort.SliceStable(split, func(i, j int) bool { return split[i].dts < split[j].dts })
+		live = split
 	}
 	slate, err := loadSlate(slatePath)
 	if err != nil {
@@ -92,7 +120,14 @@ func TestIntegrationOutputDecodesCleanly(t *testing.T) {
 			for next < len(live) && live[next].dts <= clock {
 				if sending {
 					c := *live[next]
-					if err := k.onLive(liveEvent{session: session, a: &c}, now); err != nil {
+					route := ""
+					if voice {
+						route = "paired"
+						if c.kind == kindAudio && k.session == session {
+							c.data = permitFrame(c.data, k.media.VoiceSession, c.pts)
+						}
+					}
+					if err := k.onLive(liveEvent{session: session, a: &c, route: route}, now); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -115,6 +150,12 @@ func TestIntegrationOutputDecodesCleanly(t *testing.T) {
 	step(3 * time.Second) // ...and reconnects: a new session, live at its first keyframe
 	k.onQuality(qualityEvent{session: 2, weak: true, lost: 30}, now)
 	step(2 * time.Second) // Weak signal slate
+	if voice && (k.media.Source != "weak" || k.media.PhoneAudioMs < now.Add(-50*time.Millisecond).UnixMilli()) {
+		t.Fatalf("no phone audio on weak: %+v", k.media)
+	}
+	if !voice && k.media.PhoneAudioMs != 0 {
+		t.Fatal("unexpected phone audio without opt-in")
+	}
 	k.onQuality(qualityEvent{session: 2, weak: false}, now)
 	step(1500 * time.Millisecond) // live again
 	if err := o.Close(); err != nil {

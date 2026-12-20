@@ -100,11 +100,11 @@ class BrbServerTest {
         server.enqueue(MockResponse.Builder().body(
             """{"state":"live","stream":"new","serverMs":1000,
                 "receiver":{"stream":"old","generation":"g","session":1,"sequence":3,"elapsedMs":3000,
-                "atMs":900,"received":500,"lost":7},"media":{"generation":"g","stream":"old","source":"live","videoMs":900,"audioMs":850,"phoneAudioMs":820}}"""
+                "atMs":900,"received":500,"lost":7},"media":{"generation":"g","stream":"old","source":"live","videoMs":900,"audioMs":850,"phoneAudioMs":820,"voiceSession":42}}"""
         ).build())
         val status = BrbClient(BrbPairing(server.hostName, server.port, token, pinOf(cert), null)).status()
         assertEquals(7L, status.receiver?.lost)
-        assertEquals(ServerMedia("old", "g", "live", 1000, 900, 850, 820), status.media)
+        assertEquals(ServerMedia("old", "g", "live", 1000, 900, 850, 820, voiceSession = 42), status.media)
         assertEquals(AirMode.UNCONFIRMED, AirMonitor("new").observe(status, 10).mode)
     }
 

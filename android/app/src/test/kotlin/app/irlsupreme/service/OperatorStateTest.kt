@@ -46,6 +46,15 @@ class OperatorStateTest {
         }
     }
 
+    @Test fun weakAudioFollowsConfirmedPhoneFramesAndLocalCutsWinImmediately() {
+        val weak = AirReading(AirMode.WEAK, audio = true, phoneAudioAt = 100)
+        assertTrue(pill(live, weak).spoken.contains("Phone audio advancing"))
+        assertTrue(pill(live, weak.copy(phoneAudioAt = null)).spoken.contains("Backup audio"))
+        assertTrue(pill(live.copy(micMuted = true), weak).spoken.contains("Mic off"))
+        assertFalse(pill(live.copy(scene = Scene.BRB), weak).spoken.contains("Phone audio advancing"))
+        assertEquals(PillLook.PRIVACY_MIC_ON, pill(live.copy(privacyLocked = true), weak).look)
+    }
+
     @Test fun outputFailureWakesPocketEvenWithHealthyLocalLinks() {
         for (air in listOf(AirReading(AirMode.ERROR), program.copy(push = PushState.DELAYED),
             program.copy(push = PushState.RECONNECTING))) {

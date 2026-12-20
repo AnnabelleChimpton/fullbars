@@ -29,6 +29,21 @@ class ServerAirTest {
         assertNull(reply.receiverInput("current", live.at(6000), 6000, 0, true))
     }
 
+    @Test fun weakAudioLeaseIsBoundToTheCurrentProgramAndConnection() {
+        val st = status(100000, "weak")
+        val weak = st.copy(media = st.media!!.copy(voiceSession = 42))
+        assertEquals(0L, st.voiceSessionFor("current"))
+        assertEquals(42L, weak.voiceSessionFor("current"))
+        assertEquals(42L, weak.copy(needKeyframe = true).voiceSessionFor("current"))
+        assertEquals(0L, weak.voiceSessionFor("old"))
+        assertEquals(0L, weak.copy(stream = "old").voiceSessionFor("current"))
+        assertEquals(0L, weak.copy(state = "slate").voiceSessionFor("current"))
+        monitor.observe(weak, 0)
+        val next = status(101000, "weak")
+        val reconnect = next.copy(media = next.media!!.copy(voiceSession = 43))
+        assertEquals(AirMode.RESTORING, monitor.observe(reconnect, 1000).mode)
+    }
+
     @Test fun backupAudioLoopDoesNotRenewPhoneAudio() {
         monitor.observe(status(100_000, "weak", phone = 0), 0)
         val loop = monitor.observe(status(101_000, "weak", phone = 0), 1000)

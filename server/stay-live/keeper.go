@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"strconv"
@@ -125,9 +126,11 @@ type slateUpdate struct {
 }
 
 type keeper struct {
-	out    auWriter
-	vSlate track
-	aSlate track
+	voice      voiceState
+	voiceTrack track
+	out        auWriter
+	vSlate     track
+	aSlate     track
 	// The phone's Weak signal slate, shown while packets keep getting lost on the way (lossDetector), if it sent one.
 	vWeak, aWeak track
 	hasWeak      bool
@@ -135,7 +138,7 @@ type keeper struct {
 	// The slate on air (or last on air): the BRB slate or the Weak signal one.
 	curV, curA   *track
 	onWeak       bool
-	weakHeld     bool // the feed is arriving damaged: stay on the Weak signal slate, ignore live data
+	weakHeld     bool // hold the Weak signal picture until the feed is clean
 	noWeakWarned bool
 	frameDur     int64
 	stall        time.Duration
@@ -237,6 +240,7 @@ type keeper struct {
 // mediaProgress follows successful mux writes, not incoming packets, route configuration,
 // or downstream player playback. All timestamps use the keeper host's clock.
 type mediaProgress struct {
+	VoiceSession int64           `json:"voiceSession,omitempty"`
 	Primary      primaryProgress `json:"primary,omitzero"`
 	Stream       string          `json:"stream"`
 	Generation   string          `json:"generation"`
@@ -481,6 +485,7 @@ func (k *keeper) installWeak(slate []*au) {
 		return
 	}
 	k.vWeak, k.aWeak, k.hasWeak = v, a, true
+	k.voiceTrack = voiceFallback(a)
 	k.events(fmt.Sprintf("weak signal slate installed: video %.3fs, audio %.3fs", float64(v.dur)/90000, float64(a.dur)/90000))
 }
 
@@ -669,7 +674,7 @@ func (k *keeper) holdExpired(now time.Time) bool {
 func (k *keeper) publishStatus(now time.Time) {
 	st := keeperStatus{
 		// Waiting for a keyframe to splice live in (on a slate, or a new session that hasn't sent one yet), and the
-		// phone is sending: ask it for one. Not on the Weak signal slate, which ignores live data on purpose.
+		// phone is sending: ask it for one. Not on the Weak signal slate, which deliberately holds the picture.
 		NeedKeyframe: k.st != stateWaiting && !k.liveSynced && !k.weakHeld && k.session > 0 &&
 			!k.lastLiveAt.IsZero() && now.Sub(k.lastLiveAt) <= keyframeWanted,
 		SlateMatch:  k.slateMatch,
@@ -679,7 +684,7 @@ func (k *keeper) publishStatus(now time.Time) {
 	}
 	// Keep the 5 ms tick cheap. Publish media once a second or on a source/session switch.
 	st.Media = k.lastStatus.Media
-	if !now.Before(k.nextMedia) || k.media.Source != st.Media.Source || k.media.Stream != st.Media.Stream {
+	if !now.Before(k.nextMedia) || k.media.Source != st.Media.Source || k.media.Stream != st.Media.Stream || k.media.VoiceSession != st.Media.VoiceSession {
 		st.Media = k.media
 		if k.primary != nil {
 			st.Media.Primary = k.primary(now)
@@ -937,6 +942,10 @@ func (k *keeper) onLive(ev liveEvent, now time.Time) error {
 			k.selectRoute(ev.route)
 		}
 		k.media = mediaProgress{Stream: ev.route, Generation: k.media.Generation}
+		k.voice = voiceState{}
+		if ev.route != "" {
+			k.media.VoiceSession = 1 + rand.Int64N(1<<52)
+		}
 		k.session = ev.session
 		k.liveEnded = false
 		k.liveSynced = false
@@ -957,8 +966,17 @@ func (k *keeper) onLive(ev liveEvent, now time.Time) error {
 	if a.kind == kindVideo {
 		k.noteStep(dts)
 	}
+	if a.kind == kindAudio && k.media.VoiceSession != 0 {
+		var stamp int64
+		a, stamp = untagVoice(a, k.media.VoiceSession)
+		// Track all input timestamps, including unmarked mute and scene boundaries.
+		fresh := k.voice.observe(stamp, pts)
+		if k.st == stateSlate && k.onWeak && fresh && ev.route == k.media.Stream && k.voice.session == k.session {
+			return k.weakVoice(a, pts, now)
+		}
+	}
 	if k.weakHeld && k.st != stateLive {
-		return nil // on the Weak signal slate until the feed is clean again
+		return nil // hold video until the feed is clean again
 	}
 	if !k.liveSynced {
 		if a.kind != kindVideo || !a.key {
@@ -1144,6 +1162,10 @@ func (k *keeper) enterSlateAt(now time.Time, why string, weak, backfill bool) {
 			k.pendingWeak = nil
 		}
 		k.curV, k.curA = &k.vWeak, &k.aWeak
+		k.voice.session = k.session
+		if k.voice.lastStamp > 0 && len(k.voiceTrack.aus) > 0 {
+			k.curA = &k.voiceTrack
+		}
 	} else {
 		if k.pendingSlate != nil {
 			k.installSlate(k.pendingSlate)
@@ -1203,6 +1225,10 @@ func (k *keeper) pumpSlate(now time.Time) error {
 		var ats int64 = 1 << 62
 		if len(k.curA.aus) > 0 {
 			ats = k.curA.loopBase + k.curA.next().pts
+			// A two-frame jitter margin for audio only. Never hold up a video frame.
+			if k.curA == &k.voiceTrack && k.voice.permitted && ats > target-2*voiceStep {
+				ats = 1 << 62
+			}
 		}
 		// Emit in timestamp order across both tracks, up to the wall-clock target.
 		if vts <= ats {
@@ -1299,6 +1325,8 @@ func (k *keeper) emit(a *au, pts, dts int64, now time.Time, live bool) (ok bool,
 		k.media.AudioMs = now.UnixMilli()
 		if live {
 			k.media.PhoneAudioMs = k.media.AudioMs
+		} else if k.st == stateSlate && k.onWeak {
+			k.media.PhoneAudioMs = 0
 		}
 	}
 	return true, nil

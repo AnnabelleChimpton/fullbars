@@ -7,6 +7,7 @@ data class ServerMedia(
     val stream: String, val generation: String, val source: String,
     val serverMs: Long, val videoMs: Long, val audioMs: Long, val phoneAudioMs: Long,
     val primary: PrimaryProgress? = null,
+    val voiceSession: Long = 0,
 )
 
 data class PrimaryProgress(
@@ -57,6 +58,16 @@ internal data class AirReading(
     }
 }
 
+/** Keep a valid session across the first Weak poll and the wait for the
+ * recovery keyframe. Neither state is evidence that the microphone is on. */
+internal fun BrbStatus.voiceSessionFor(expected: String): Long {
+    val m = media ?: return 0
+    if (expected.isBlank() || stream != expected || m.stream != expected || m.generation.isBlank() ||
+        state != m.source || (state != "live" && state != "weak")
+    ) return 0
+    return m.voiceSession.takeIf { it > 0 } ?: 0
+}
+
 /** One serial poller per stream. Never compare the server wall clock with the handset clock. */
 internal class AirMonitor(private val stream: String) {
     private var previous: ServerMedia? = null
@@ -74,7 +85,7 @@ internal class AirMonitor(private val stream: String) {
         if (m == null || stream.isBlank() || status.stream != stream || m.stream != stream ||
             m.generation.isBlank() || m.serverMs <= 0
         ) return interrupt(AirMode.UNCONFIRMED)
-        val old = previous?.takeIf { it.generation == m.generation && it.source == m.source }
+        val old = previous?.takeIf { it.generation == m.generation && it.source == m.source && it.voiceSession == m.voiceSession }
         val reading = observeMedia(status, m, old, now, requestMs)
         if (reading.mode == AirMode.UNCONFIRMED) return reading
         val p = m.primary

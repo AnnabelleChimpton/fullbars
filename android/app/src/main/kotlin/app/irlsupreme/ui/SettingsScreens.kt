@@ -946,6 +946,13 @@ fun ConnectionsPage(c: SetupController, nav: Navigator) = PageScaffold("Combine 
             checked = serverCues,
             onCheckedChange = { serverCues = it; StreamSettings.setServerCues(ctx, it) },
         )
+        var weakAudio by remember { mutableStateOf(StreamSettings.weakAudio(ctx)) }
+        SwitchRow(
+            "Keep talking on Weak signal (experimental)",
+            supporting = "From the next stream, let an updated server use live audio over its Weak signal card. Mute, Privacy, other scenes and missing audio switch to backup sound. Try a private test first.",
+            checked = weakAudio,
+            onCheckedChange = { weakAudio = it; StreamSettings.setWeakAudio(ctx, it) },
+        )
         var receiverAbr by remember { mutableStateOf(StreamSettings.receiverAbr(ctx)) }
         SwitchRow(
             "Adapt to server loss (experimental)",

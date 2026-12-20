@@ -39,8 +39,10 @@ connection. For bonding and staying live through dropouts, set up a BRB server.
   own BRB server. If one connection drops, the others carry the stream, and a connection too slow to help is left
   out instead of holding the others back.
 - **Stays live through dropouts.** If every connection goes, your BRB server puts your Signal lost card on stream
-  after 1.5 seconds and holds the Twitch stream for up to 10 minutes. When you're back, your camera returns. When the
-  connection is too weak for a moving picture, viewers see your Weak signal card and still hear you.
+  after 1.5 seconds and holds the Twitch stream for up to 10 minutes. When you're back, your camera returns.
+  The phone can keep sending audio over its Weak signal card. If the server puts up its own Weak signal card,
+  **Keep talking on Weak signal (experimental)** lets it use fresh phone audio too. This is off by default
+  and requires an updated [BRB server](server/README.md).
 - **Helper phones.** A spare phone in your pocket adds its mobile data to the stream. It speaks Moblin's Moblink
   protocol, so Moblin can be the helper, and a Fullbars phone can help a Moblin streamer.
 - **Preview before you go live.** Start opens the camera, the mic meter and the connections first. Nothing is sent

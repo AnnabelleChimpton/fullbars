@@ -194,7 +194,9 @@ internal fun pillModel(
             PillLook.WEAK, PillGlyph.CARD, status,
             when {
                 reconnect -> "Phone reconnecting"
-                reading.phoneAudio -> "Phone audio advancing"
+                !operator.micOn -> "Mic off"
+                reading.phoneAudio && state.scene == Scene.LIVE -> "Phone audio advancing"
+                reading.phoneAudio -> "Checking backup audio"
                 reading.audio -> "Backup audio"
                 else -> "Audio unconfirmed"
             },
